@@ -1636,8 +1636,8 @@ partial known-UID baseline nor write a folder cursor. The engine owns backfill
 progress persistence. Composed DAV scopes delegate both planning and partition
 requests to their owning account. These windows preserve the orchestrator's
 existing inventory-versus-live publication ordering limitation: epoch validation
-does not suppress stale inventory after a live removal (see `reference/sync.md`,
-`LiveSupersedes`). Higher UID windows mean later-assigned mail, with server-defined
+does not suppress stale inventory after a live removal (see `reference/sync/backfill.md`, "Completion
+integrity across consumer replacement", `LiveSupersedes`). Higher UID windows mean later-assigned mail, with server-defined
 response order within each window, rather than strict message-date ordering.
 
 Every inventory page and completion, full walk or UID window, carries
@@ -1652,7 +1652,8 @@ generation is `0xFE`, the view code, then the UIDVALIDITY big-endian
 (`viewed_identity_generation`); a retained selection's is `0xFF` plus its
 128-bit generation; state written before views were recorded classifies to
 the bare four-byte UIDVALIDITY (`identity_generation`). These feed the
-consumer retirement contract in `reference/sync.md` ("Identity generations").
+consumer retirement contract in `reference/sync/stream.md` ("Identity
+generations").
 
 ### Message views (`envelope::WireView`)
 

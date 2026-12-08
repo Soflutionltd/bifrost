@@ -49,11 +49,8 @@ The shared checkpoint, partition, priority, and invalidation hint vocabulary
 remains in `bifrost-types` because protocol and transport code also uses it.
 
 `Control::pause` and `Control::checkpoint_now` return
-`Result<DurableCheckpointSet, AccountError>`. The set covers all durable change
-scopes and backfill partitions for the account. It keeps the last checkpoint
-per durable lane, compares independently of lane order, and is empty before
-any checkpoint becomes durable. Its private lane identity helper lives with it.
-The full control contract is "Control" in
+`Result<DurableCheckpointSet, AccountError>`; the full control contract,
+including what the set holds, is "Control" in
 [lifecycle.md](sync/lifecycle.md).
 
 While a boundary is outstanding, an individual checkpoint store call that
@@ -200,7 +197,6 @@ only inside the one repair pass that minted it (its `outstanding` map). The
 ledger persists it solely as audit detail inside
 `DischargeEvidence::RepairedAndPublished`, and neither the discharge
 fingerprint (evidence kind only) nor any reader compares it across passes or
-restarts. A reused value after a restart therefore cannot pair with a stale
-attempt. If a durable reader ever keys on it, give it an identity that
-survives a restart the way publication receipts carry a random issuer; a
-process-local instance segment does not, since it restarts at zero too.
+restarts, so a reused value after a restart cannot pair with a stale
+attempt. A durable reader keying on it would need a restart-surviving
+identity, as publication receipts have with their random issuer.

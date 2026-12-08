@@ -139,7 +139,7 @@ in `reference/net.md`. Installing the context authorizes that propagation.
 synchronously and restores it on each poll of the delegated future.
 `scope_optional` restores saved provenance, including the absence of context.
 The engine uses these helpers for one-to-one provider handoffs described in
-`reference/sync.md`. A tracing span alone does not install a wire context.
+`reference/sync/observability.md` ("Spans and metrics"). A tracing span alone does not install a wire context.
 `TraceContext`'s `Debug` hides the `tracestate` value.
 
 ## Closed-account stream policy
@@ -216,7 +216,7 @@ targets while allowing the active inner stream to finish publishing.
 
 The sync engine trips the handle on detach, releases its guards and polls
 for verdicts for up to one `detach_timeout` independently of provider close
-(`reference/sync.md`).
+(`reference/sync/lifecycle.md`, "Lifecycle").
 
 ## Account trait tiers
 
@@ -255,7 +255,8 @@ stands for everything the consumer was told, so no continuation proof can
 rest on it. The engine records the verdict on the registry entry, refuses
 certificates for it, reopens a repaired scope holding it while an account
 rebaseline is owed, and refuses to complete a repair whose rebased cursor
-already has it (`reference/sync.md`, "Continuation certificates"). Graph
+already has it (`reference/sync/rebaseline.md`, "Rebaseline sweeps", continuation
+certificates). Graph
 answers it for public-folder cursors.
 
 Push, contacts and directory, calendar, filters, and settings are genuinely
@@ -607,7 +608,7 @@ membership can change without keyword state changing.
 Consumers receive entries as `Change::Inventory` on the sync engine's walk
 pages. The variant is engine-only (a provider's `changes_stream` never yields
 it) and is an observation at walk time with no freshness claim;
-`reference/sync.md` ("Inventory entries") states what a consumer may and may
+`reference/sync/stream.md` ("Inventory entries") states what a consumer may and may
 not do with it.
 
 ## Mutation outcomes

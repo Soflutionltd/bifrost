@@ -313,19 +313,16 @@ engine block's forwarded `OperatorOverrideRequired` pauses this very account,
 and parking would wait for a consumer resume before returning anything; an
 Outlook user expects the operation to finish and name what it could not
 confirm. A read-back already admitted completes, since the pause waits for its
-activity. Pinned by
-`tests/readback_guard.rs::a_campaign_paused_by_its_own_directive_returns_without_a_resume`.
-The directive hand-off never waits on the reopen channel either
+activity. The directive hand-off never waits on the reopen channel either
 (`DirectiveForwarder` in `engine/bulk.rs`): a directive is enqueued with
 `try_send` while the channel has room, keeping the acceptance point a direct
 send had, and from the first `Full` on, that directive and every later one of
 the campaign go in order to one spawned forwarder that waits on the channel in
 the campaign's place, so a listener parked under a pause with a saturated
-channel cannot keep the partial report from returning. A cancelled send would
-have silently lost the directive. The spill is bounded by the directives the
-campaign computed, gives up at shutdown, and does not hold the directives'
-order against other producers, which a blocked send did not hold either.
-Pinned by `a_paused_saturated_listener_does_not_hold_a_campaign_hand_off`.
+channel cannot keep the partial report from returning, and no directive is
+lost to a cancelled send. The spill is bounded by the directives the campaign
+computed, gives up at shutdown, and does not order the directives against
+other producers.
 The deferred-attach worker can wait for capacity to send `EstablishIfAbsent`.
 That wait selects shutdown and holds no admission, activity or lease.
 Lifecycle transitions use the account slot's FIFO, which retains
@@ -334,7 +331,6 @@ supervisor takes a lifecycle entry once it can dispatch it, alternating
 with the bounded worker route when both have work. Detach closes the inbox
 with the supervisor. Material folder transitions can accumulate during a
 stall so a delete and subsequent create still reach the supervisor in order.
-Pinned by `lifecycle_ingress_retires_later_deletions_with_a_saturated_listener`.
 Detach cancellation interrupts admission, readiness waits, mutation
 streams, and read-back and records `Error::ShuttingDown` in
 `MutationReport::error` unless an earlier error is already being preserved.

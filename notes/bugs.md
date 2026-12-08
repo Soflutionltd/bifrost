@@ -122,34 +122,35 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-252 - JMAP draft replacement residuals
+## BUG-920 - JMAP draft update validates uploaded handles after staging cleanup
 
-**Reported by:** the JMAP draft replacement work (spar).
+**Reported by:** the inline-resource removal work (lateral, codex spar).
 
-Two limits of the JMAP `draft_update` replacement flow
-(`crates/jmap/src/sync/pim/draft_update.rs`, `draft_edit.rs`). Each needs a
-public addition to `crates/types`; neither can be closed honestly inside
-bifrost-jmap. The product answer is settled by the yardstick (an Outlook user
-who deletes an inline image expects it not sent; one whose save went
-unanswered expects no duplicate draft), so what remains is building the API.
+`draft_update` (`crates/jmap/src/sync/pim/draft_update.rs`) now plans the
+rebuilt body before `settle_stagings` and any upload, but the caller's
+`attachments_uploaded` handles are decoded and route-checked only inside
+`body::attachment_parts`, after the staging cleanup and after the inline
+uploads. A malformed handle, or one whose source account left the session,
+refuses the edit with the cleanup and uploads already done. Decoding and the
+session route check are local and could join the preflight; the `Blob/copy`
+itself must stay a write. Separately, a cleanup that advances the Email state
+forces a re-read and the inline bytes are uploaded again on the next attempt.
 
-- A named inline resource (a Content-ID or Content-Location, no attachment
-  disposition) cannot be removed. A full attachment list always keeps it,
-  because no reading of the HTML proves it unused, so an image the user
-  deleted from the body stays as a hidden part. `DraftPatch` cannot tell
-  "keep this named part" from "remove it", and reinterpreting the list would
-  silently drop resources callers rely on keeping. Needs an explicit removal
-  keyed to stored part identity, with a defined answer for an ambiguous
-  selector.
-- An uncertain replacement create records a Blocking `Created` with unknown
-  targets. The Message-ID minted for the replacement (`mint_message_id`) is
-  not in the evidence, so a consumer cannot find a replacement that may have
-  landed except by hand. No partial-commit record has a typed slot for a
-  client correlation value, and `ErrorScope::Message` names a server
-  ObjectId, so it cannot carry one. Needs that slot on the uncertain create
-  leg. (JMAP could also query by the Message-ID itself to recover a positive
-  match, but an empty answer cannot authorize replay while the write may
-  still land, so the slot is still needed.)
+## BUG-875 - DedupeByClientId is projected where no client id is carried
+
+**Reported by:** BUG-252 spar (lateral).
+
+`reference/error-model.md` projects `DedupeByClientId` from any unresolved
+Blocking `Created` or `Submitted` effect (`crates/types/src/error/partial.rs`),
+but until `StepTargets::correlation` existed no record carried a client id,
+and today only the JMAP draft replacement sets one. The guidance tells a
+consumer to dedupe by a value most records do not hold. The projection should
+distinguish duplicate risk (still gated) from whether the effect carries a
+usable lookup, and stay effect-specific: a Message-ID that locates a created
+Email does not establish that a later submission of it was accepted. A JMAP
+per-operation keyword (written with the create, found by `hasKeyword`) is a
+correlation that survives server header repair, at the cost of persistent
+mailbox metadata; not built.
 
 ## BUG-405 - Graph REST ErrorItemNotFound on a shared mailbox may mask denial
 
@@ -279,55 +280,33 @@ the hit as a lone message. Neither provider has been observed sending such a
 hit.
 
 
-## BUG-544 - Opaque composite attachments and signed entities are not checked against their container
+## BUG-860 - A pooled IMAP session's view is checked once, at dial
 
-**Reported by:** the owned outbound Content-Type grammar (cold reviews and
-codex spar of T-mime4, lateral). Needs a product ruling, not only a fix.
+**Reported by:** codex cold review of the message-view change (source-traced;
+pre-existing).
 
-- The renderer (`attachment_encoding`, `crates/mime/src/render.rs`) emits a
-  declared `multipart/*` or ordinary `message/*` attachment as its own bytes
-  in 7bit when they are 7bit-legal. It now requires one plain legal boundary
-  on a multipart, but does not walk the bytes: a body that never uses its
-  boundary (or closes before it opens) reaches the recipient as a multipart
-  with no part, and an ASCII child declaring `binary` makes the SMTP wire
-  scan refuse the send on DATA. A byte scan was tried and dropped after three
-  review rounds found new holes in it. The ruling needed is between an
-  explicit structured MIME-entity input backed by a shared validator, and
-  always sending such attachments as `application/octet-stream` (which drops
-  recipient-side MIME interpretation, such as verifying an attached
-  `multipart/signed`, and so is a capability question). The metadata rule
-  also narrowed one case: a multipart attachment whose boundary is given only
-  in RFC 2231 form now goes as octet-stream.
-- `bifrost-smtp` builds a `multipart/signed` (PGP/MIME) whose signed part has
-  raw UTF-8 headers (an EAI `Reply-To` written by the address writer), now
-  correctly labelled 8bit on the wrapper. RFC 3156 sections 3 and 5 require
-  the signed data, MIME headers included, to be 7bit, so a gateway may
-  re-encode it and break the signature. Whether the Message gate should
-  refuse 8bit content below a PGP/MIME signature is unruled.
+`Pool::dial` compares a new member's `Utf8View` with the account's after
+initialization, and never again. The driver keeps adopting live CAPABILITY
+responses, and `SessionCapabilities::utf8_mode` derives rev2 mode from them,
+so a rev2 session without `UTF8=ACCEPT` whose later CAPABILITY changes what
+is active could leave UTF-8 mode while every account lane still admits and
+mints ids under the pinned `Rev2` view (`envelope::WireView`). Whether any
+server does this is unprobed; a fix re-checks the view where a checkout is
+handed out, or freezes the wire mode once the account view is pinned.
 
-## BUG-561 - IMAP cursors and cached messages are not tied to the UTF8=ACCEPT view
+## BUG-861 - A UID partition window carries no message view
 
-**Reported by:** codex spar of T-imapcid (RFC-traced; opened by that change).
+**Reported by:** codex spar and cold review of the message-view change
+(source-traced).
 
-The account now enables `UTF8=ACCEPT` at open and pins every pool member to
-the primed session's view (`pool::Utf8View` in `crates/imap/src/account/pool.rs`),
-so one open account never mixes views. Across opens nothing records the view.
-RFC 6855 Section 7 lets a server show a legacy session a different message set
-(hidden messages, surrogates, or a legacy-only notification with its own UID)
-and asks an upgraded client to discard its downloaded message cache even
-when UIDVALIDITY is unchanged.
-
-- Upgrade (legacy cursors, account now UTF-8): cached surrogate
-  representations are kept; a legacy-only notification UID would read as
-  removed.
-- Reopen into the other view (server granted ENABLE once, refuses it now):
-  messages hidden from legacy sessions read as removed by `changes.rs`.
-
-A fix records the view in the cursor envelope (`account/envelope.rs`) and
-treats a mismatch as a baseline reset plus a cache invalidation signal the
-engine can act on. That is a cursor format change and wants its own ruling.
-Failing the open when advertised `UTF8=ACCEPT` is refused was considered and
-rejected: it would make every server that advertises but refuses unusable.
+`bifrost_types::UidWindow` and the IMAP `InventoryPartitioning::UidRange` plan
+carry UIDVALIDITY and a bound but no view, so the partition stream checks only
+UIDVALIDITY and stickiness. Engine-owned windows are safe: a reopen in another
+view relists under a new generation, the new lineage purges backfill rows, and
+a completion stamped with another generation fails. A caller that keeps a raw
+window across a view change can still run it to completion under the new view
+with bounds observed in the old one. A fix needs a view (or an opaque
+generation) in the shared window type, which is a `crates/types` change.
 
 ## BUG-687 - Graph `$search` escaping is unprobed
 
@@ -359,18 +338,6 @@ restriction), which would misreport a rule that deletes or forwards. Whether
 Gmail ever returns such a criterion, and what it matches, needs a live probe;
 the probe's answer decides between canonicalizing on read and keeping it as a
 native-field-only value.
-
-## BUG-810 - JMAP draft send selects an author from only the last From field
-
-`draft_send` in `crates/jmap/src/sync/pim/submission.rs` treats a singleton
-`Email.from` as proof that the saved draft has one author. RFC 8621 projects
-only the last From field into that property. A stored draft with multiple raw
-From fields can pass this check, select the last author's submission
-identity, and use that author for a scheduled send's envelope. When a send
-requests an origination stamp, `restamp_draft` also uses that author to mint a
-Message-ID even though the splice carries the other From fields. Check the
-full set of fields before selecting the author or staging the send. This is
-source-traced.
 
 ## BUG-642 - A Graph reply threads for its recipients but not in the sender's own conversation
 
@@ -542,43 +509,95 @@ MOVE dropped mid-flight, and a 207 it cannot read, with
 tell a landed move from a delete elsewhere, so a consumer reconciling has to
 reconstruct the destination itself, wrongly after a redirect.
 
-## BUG-852 - The shared Multi-Status parser accepts text after the root closes
+## BUG-905 - DAV collection markers can use the suffix after child markup
 
-**Reported by:** cold review of BUG-731, lateral. Read from source, not run.
+**Reported by:** DAV status and href fix, lateral. Verified from source.
 
-`parse_multistatus` (`crates/dav-core/src/multistatus.rs`) accumulates
-character data with an empty element stack and returns `Ok` at EOF, since it
-checks only that a root was seen and the stack is empty. A body such as
-`...</d:multistatus>garbage` is not well-formed XML yet parses as complete for
-every listing lane. The MOVE verdict guards itself (the body must end at a
-closing tag); the parser does not.
+The shared XML readers still reset the text accumulator at child elements
+inside ordinary property values. For example,
+`<D:sync-token>stale<D:x/>fresh</D:sync-token>` under a successful propstat
+feeds `fresh` to CalDAV through `parse_collection_property_in_namespace`.
+The collection-property test pins the same suffix behavior for `getctag`.
+An invented marker can suppress changes or establish the wrong sync frontier.
+Audit other text-only properties before changing their decoding.
 
-## BUG-851 - A DAV DELETE answered 207 Multi-Status is taken as done without reading the body
+## BUG-657 - JMAP cannot change the attendee list of a single edited occurrence
 
-**Reported by:** scout of BUG-731, lateral. Read from source, not run.
+**Reported by:** T-joverride (bz bifrost#18), residue of the landed occurrence writes.
 
-`DavDispatch::delete_resource` (`crates/dav-core/src/dispatch.rs`) treats any
-2xx as success, so a 207 whose body names a failed member (RFC 4918 section
-9.6.1: a DELETE that failed for some member answers 207, for example 423
-Locked) reports a delete that did not happen. MOVE reads its 207
-(`move_multistatus_verdict`); DELETE and the PUT paths do not.
+Update, delete and RSVP of a JMAP occurrence id `{native}#{key}` now write its
+`recurrenceOverrides` entry (`update_occurrence` and siblings in
+`crates/jmap/src/sync/calendar_ops.rs`). A changed attendee list on one
+occurrence is still refused `Unsupported`: the attendee encoder
+(`reconcile_participants`) replaces the whole participant map, and stored on
+one occurrence that map would stop every later series RSVP from reaching it. Writing per-participant pointers
+against the effective map, keeping participant ids, would lift the refusal.
+Also: the `ScriptedQueryTransport` double acknowledges `/set` only for id
+`one`, so the occurrence write tests inspect the request and discard the
+result; they cannot catch a write that is encoded right but always reports
+failure.
 
-## BUG-657 - JMAP cannot update, delete or answer a single edited occurrence
+## BUG-917 - Non-mailto JMAP attendees have no shared representation
 
-**Reported by:** T-joverride (bz bifrost#18), residue of the landed read side.
+JMAP keeps participants with non-mailto scheduling URIs and no email in
+the stored participant map, but omits them from the shared attendee list.
+`EventAttendee.email` cannot represent a native scheduling URI. Add a
+shared identity representation so an Outlook user can see and edit these
+attendees without treating their scheduling URI as an email address.
 
-JMAP now lists each edited occurrence of a series as `{native}#{key}`, but
-`update`, `delete` and `rsvp` on that id are refused `Unsupported` before any
-I/O (`refuse_occurrence_write` in `crates/jmap/src/sync/calendar_ops.rs`). An
-Outlook user cannot decline or delete one meeting of a series. JMAP can express
-all three in one patch on the master: `recurrenceOverrides/{key}/...` pointers
-for an edit or a participant's `participationStatus`, and for a delete either
-`recurrenceOverrides/{key}` set to `{"excluded": true}` (an occurrence the rule
-generates) or the entry removed (an added occurrence), which needs RRULE
-expansion to tell apart. Each must be guarded by the read's state, and the
-scheduling side (`sendSchedulingMessages`, an attendee's delete versus the
-organizer's cancellation) needs its own ruling. CalDAV refuses the same
-delete and RSVP for the same reason.
+## BUG-930 - JMAP event create can write two participants for one organizer
+
+`participants_from_event_create` writes an explicit organizer and every
+attendee as separate participants. A caller creating a meeting with the
+organizer also listed as a chair can send two participants with the same
+`calendarAddress`. RSVP selection then refuses that identity as ambiguous.
+Reconcile matching organizer and attendee entries at create while keeping
+the organizer role and the attendee's participation information.
+
+## BUG-931 - JMAP attendee edits refuse an unchanged missing status
+
+The read path projects an absent `participationStatus` as `Unknown`.
+`validate_shared_attendees` refuses that value on every series attendee
+patch, even when the stored participant matched and its status would stay
+untouched. Editing one invitee can therefore fail because a different
+invitee has no stored status. Allow matched unknown values to survive
+unchanged while refusing unsupported values on new participants.
+
+## BUG-866 - JMAP update allows organizer-only edits on a received invitation
+
+**Reported by:** codex spar of BUG-657, latent defect.
+
+JMAP Calendars draft-26 s5.9 says a client must not edit non-per-user
+properties (title, time, attendees, ...) of an event whose `isOrigin` is
+false; only per-user ones (`freeBusyStatus`, alerts, keywords, ...) and the
+user's own participation. `update` in `crates/jmap/src/sync/calendar_ops.rs`
+sends any edit, series or occurrence, without looking at `isOrigin`. An
+Outlook attendee cannot retitle the organizer's meeting either; the edit
+should be refused before the write, per field.
+
+## BUG-867 - JMAP override reader applies pointers JSCalendarbis tells servers to ignore
+
+**Reported by:** codex spar of BUG-657, latent defect.
+
+`IGNORED_OVERRIDE_PROPERTIES` in `crates/jmap/src/sync/calendar_mapping.rs`
+is RFC 8984's list, matched on the first token only. Draft-26 builds on
+JSCalendarbis-10, whose s4.3.4 ignored paths include deeper ones such as
+`participants/*/calendarAddress`. The reader applies such a pointer, so a
+projected occurrence can show a value the server does not. The occurrence
+RSVP refuses that case; the reader itself still needs one dialect, applied on
+both the read and the write side.
+
+## BUG-869 - Deleting a JMAP event or occurrence sends no scheduling message
+
+**Reported by:** codex spar of BUG-657, product gap.
+
+`delete_if_version` destroys a series and `delete_occurrence` excludes one
+occurrence, both without `sendSchedulingMessages`. An organizer deleting a
+meeting in Outlook expects attendees to get a cancellation, and an attendee
+deleting one expects the organizer to be told they will not attend (or
+nothing, by choice). Draft-26 s5.9.2 describes the organizer CANCEL for both
+an excluded rule-generated slot and a removed added slot. Needs a decision on
+which side sends what, applied to both delete paths.
 
 ## BUG-743 - A genuine JMAP or CalDAV time edit cannot say whether its length is nominal days or exact hours
 
@@ -594,19 +613,6 @@ extent intent on `CalendarEvent` / `EventPatch` / `EventCreate` (for example a
 `Duration { days, exact }` beside or instead of `end`), projected by every
 provider. A shared-model product decision; nobody has ruled on it.
 
-
-## BUG-800 - JMAP duration time validation accepts noncanonical RFC 8984 forms
-
-**Reported by:** codex link of BUG-641, lateral.
-
-The time branch of `duration_parts` in
-`crates/jmap/src/calendar_event/value.rs` only checks unit order and a
-nine-digit fraction limit. This accepts `PT1H1S` even though the ABNF in
-RFC 8984 section 1.4.6 requires a minute component between hours and
-seconds. It also accepts `PT1.0S` and `PT1.10S`, which the same section
-excludes through its fractional-second canonicalization requirements.
-Determine where tolerant inbound parsing is appropriate and enforce the
-canonical form when constructing outbound wire values.
 
 ## BUG-805 - Verify EWS FindItem threading for long public-folder References
 
@@ -682,29 +688,13 @@ those into a transparent retry. It needs a ruling on flight keying (waiters
 with different claims) and does not cover 403 or `$batch` challenges, which
 have no refresh path.
 
-## BUG-827 - A stalled error body discards a 401 or 403's classification
+## BUG-890 - A stalled 412 diagnostic body hides a state conflict
 
-**Reported by:** the claims-challenge delivery fix (spar review, lateral).
+**Reported by:** the stalled auth refusal fix (lateral).
 
-In `crates/net/src/request.rs` the error-status branch drains the capped body
-(`read_capped_response_body(...).await?`) before the 401 refresh arm and before
-any status evidence is built. A response whose headers arrived (a 401 or 403
-with a claims challenge, or any refusal) but whose body stalls returns the
-deadline error instead, so the classification the headers already proved is
-lost. Pre-existing for every status refinement; the claims challenge is one
-more header-borne answer it drops.
-
-## BUG-828 - Graph envelope refinement is skipped under attempt history
-
-**Reported by:** the claims-challenge delivery fix (spar review, lateral).
-
-`graph_envelope_evidence` in `crates/graph/src/account/graph_error.rs` reads
-`Status`, `RateLimited` and `RetryBudgetExhausted` but not
-`bifrost_net::Error::AttemptHistory`, so a Graph refusal that ends a retried
-request (a 403 `AdminConsentRequired` after a 503, a 400 `InvalidDeltaToken`
-after a timeout) falls to bifrost-net's status table and loses its typed
-Graph classification. The claims challenge no longer depends on it (bifrost-net
-reads it under `StatusPolicy::claims_challenge_on_403`), but every other
-`GraphSignal` does. A fix must keep the attempt history's commit evidence,
-which `net_to_account_error` currently gets only from bifrost-net's own
-projection.
+In `crates/net/src/request.rs`, `read_capped_response_body` still returns an
+acknowledged timeout when the total deadline expires while draining an
+unselected 412. The 412 remains in attempt history, but the terminal timeout
+drives classification. Consumers of the shared HTTP classification lose the
+concurrency conflict that would tell them to refresh stale state before
+retrying the write.

@@ -29,16 +29,12 @@ engine.shutdown().await?; // explicit cleanup; preferred over Drop
    that answer when the writer has exited by then; an ABORTED writer still
    running is joined first and the reservation released only after its future has been dropped,
    so a write it was parked in cannot land after a successor attach (which
-   gets `AccountAlreadyAttached` meanwhile). Pinned by
-   `failed_attach_holds_the_id_until_an_aborted_writer_has_exited`.
-   The store claim (`claim_attachment`) runs as a task the cleanup owns. An
+   gets `AccountAlreadyAttached` meanwhile). The store claim (`claim_attachment`) runs as a task the cleanup owns. An
    attach cancelled while the claim is pending holds the id until the claim
    answers, never aborting it: a claim landing after a retry's would advance
    the epoch past it and fence the retry's writer out. The join is unbounded,
    like the aborted-writer join; a claim task that panics releases the id
-   with an error log. Pinned by
-   `a_cancelled_attach_holds_the_id_until_its_claim_answers`.
-   Cleanup uses the runtime handle captured by attach,
+   with an error log. Cleanup uses the runtime handle captured by attach,
    so dropping the attach future outside an entered runtime does not panic.
    The captured Tokio runtime must remain alive to execute cleanup.
    A failed `attach_inner` does not strand the slot. `detach` holds the same
@@ -184,14 +180,10 @@ stopped the writer it is lost. Losing it costs nothing durable: every
 provisional row is written with its change-lane purge mark, so the next
 attachment purges it rather than resuming it (see "Provisional state is attempt-scoped" in [page-loss.md](page-loss.md)).
 
-The per-phase budget is not a nicety. A shared deadline silently zeroes whichever
-phase runs last, so a provider stream that neither yields nor ends - on any
-worker poll without a shutdown arm, such as the deferred-inventory worker's
-membership refresh - would burn the whole budget in the worker phase and leave
-the writer to be aborted at once, with no drain at all. That is the "writer
-aborted with unpersisted work" outcome the two-phase ordering and
-`take_ack_writer` exist to prevent. Pinned by
-`tests/detach_close_clamp.rs::a_straggler_worker_does_not_cost_the_ack_writer_its_drain`.
+The budget is per phase because a shared deadline zeroes whichever phase runs
+last: a provider stream that neither yields nor ends (on any worker poll
+without a shutdown arm) would spend the whole budget in the worker phase and
+leave the writer aborted with no drain.
 
 A writer that exhausts its OWN budget is answered explicitly rather than falling
 through the generic straggler path (`await_ack_writer_until`, not
@@ -244,9 +236,7 @@ caller - because no other outcome is available to it: the slot left
 retaining it would keep a dead incarnation's connection reachable under an id a
 fresh `attach` may already have claimed. The two get distinct log lines, since
 "the provider refused" and "the provider never answered" want different
-follow-up. Pinned by `tests/detach_close_clamp.rs`, whose four tests separate a
-clamped hang from a refusal by elapsed budget and by whether the close future
-ever completed, and pin both trailing phases against a straggler worker.
+follow-up.
 
 The whole teardown runs under the same `lifecycle_inflight` guard
 `attach` takes, claimed together with the slot removal under one lock
@@ -265,8 +255,7 @@ itself attached while silently dropping every out-of-process push
 (`push` returns early on a missing sender), with nothing logged. A
 racing attach gets `AccountAlreadyAttached`, which is literally
 true: the incarnation is attached and draining. A racing detach, and an
-attach still in flight, both yield `AccountNotAttached`. Pinned by
-`tests/attachment_lifecycle.rs::attach_cannot_land_inside_an_in_flight_detach`.
+attach still in flight, both yield `AccountNotAttached`.
 
 Throttle deadlines are engine-owned and survive detach until expiry. They
 describe provider holds on stable account identities or shared budgets, so
@@ -312,22 +301,18 @@ aborted by a drop guard, so an unwind cannot leave them running. The ack writer
 is not among what salvage has to reach: its witness belongs to the owner, which
 joins it before releasing the id exactly as on the ordinary path. Stream
 workers aborted by the guard are not joined, as on the ordinary path; stranding
-the id was judged the worse outcome. Pinned by
-`a_panicking_provider_close_still_releases_the_id`.
+the id is the worse outcome.
 
 `shutdown(self)` cancels the engine-root token FIRST, then enumerates attached
 accounts and calls `detach` for each (logging but not failing on per-account
 errors). Strongly preferred over relying on `Drop`, which can only fire a
 best-effort sync cancel.
 
-Cancel-first is load-bearing. Every slot's shutdown token is a child of the root
-(`engine/attach.rs`), so the cancel trips the same token `DetachingAccount::begin` cancels
-per account, only earlier and for all accounts at once. Cancelling AFTER the
-sequential loop - which is what it did - left the last of `N` accounts fully
-operational (polling, publishing, writing) for up to
-`(N - 1)` worst-case detaches after the consumer called `shutdown`: a caller
-that believed it had stopped the engine had only started a queue whose tail was
-still working.
+Every slot's shutdown token is a child of the root, so the cancel trips the
+token `DetachingAccount::begin` cancels per account, earlier and for all
+accounts at once. Cancelling after the sequential loop would leave the last of
+`N` accounts polling, publishing and writing for up to `N - 1` worst-case
+detaches after the consumer called `shutdown`.
 
 What cancel-first claims is narrow: **cancellation is REQUESTED for every
 account before cleanup begins.** It does not establish quiescence and does not
@@ -405,11 +390,7 @@ the epoch it was admitted at, under the scope's owner before deleting anything
 (and announces a capability downgrade only after that recheck). A count, not a
 flag: with `Deleted`, `Created`, `Deleted` queued, the create between them
 still sees the second deletion. A consumer-built `ReopenSender` carries no
-witness, since nothing in its handshake consumes marks. Pinned by
-`a_create_queued_between_two_deletions_establishes_nothing`,
-`a_restart_of_a_folder_whose_deletion_is_pending_does_nothing`,
-`an_unattributed_restart_does_not_adopt_an_epoch_moved_since_admission` and
-`a_deletion_stays_pending_until_its_request_is_handled_or_refused`.
+witness, since nothing in its handshake consumes marks.
 
 Reattach discovery reads the mark too, after sampling the scope's epoch, and
 establishes, stages and waits on nothing for a scope whose deletion is pending:
@@ -440,14 +421,7 @@ revision) owes it again; an epoch moved with no deletion raised is another
 retirement, a quarantine, which ends it. A failed or unanswered read is
 retried on the capacity recheck against the epoch the failed attempt sampled,
 unless a deletion was raised meanwhile, so a quarantine during the delay is
-not undone. Pinned by
-`a_folder_deleted_during_a_reopen_is_established_only_after_its_deletion_clears`,
-`a_deletion_dropped_before_the_cutover_still_owes_the_skipped_folder_its_revalidation`,
-`a_deletion_raised_after_the_listing_owes_its_folder_a_second_look`,
-`a_deletion_pending_at_the_listing_owes_its_folder_a_second_look`,
-`one_rediscovery_establishes_only_listed_folders_of_the_installed_incarnation`,
-`a_failed_rediscovery_retries_without_undoing_a_quarantine_since` and
-`a_revalidation_runs_only_once_the_last_mark_clears`.
+not undone.
 
 In every case cancellation stops the loop at a poll boundary. It never
 interrupts the processing or publication of an event the stream has already
@@ -455,8 +429,7 @@ RETURNED TO THE LOOP: the registration and the broadcast are synchronous and a
 `select!` cannot split them. It can, however, discard an item that became ready
 in the same poll as the cancellation - the changes drive's select is unbiased,
 so either branch may win, and the runner's is `biased` toward cancellation on
-purpose. So the honest guarantee is not "declines to read another event" but
-this: no publication is ever partial, and no cursor advances past an item the
+purpose. The guarantee is that no publication is ever partial, and no cursor advances past an item the
 consumer did not receive, so a discarded item is re-read by the next drive.
 
 **Do not**: the deferred-inventory worker's membership refresh after a
@@ -469,9 +442,9 @@ The push reconciler shares the registry's scope lifetime and drive tokens.
 Deletion or cursor replacement releases its lease even when the provider is
 stalled.
 
-Because the engine now drops pending provider streams as a matter of routine -
-on every pause, not only at teardown - `Account::changes_stream` requires its
-streams to tolerate that and leave the account usable, and states so.
+The engine drops pending provider streams on every pause, not only at
+teardown, so `Account::changes_stream` requires its streams to tolerate that
+and leave the account usable.
 
 **The reopen listener is both**, and which one depends on what it is doing when
 the token fires. Idle, its select covers the wait for the next request and it
@@ -492,16 +465,12 @@ admitting new work even for an account several detach budgets away. Its read
 surfaces can still be discoverable and its writer can accept acknowledgements
 while the account waits its turn.
 
-A strict publication cutoff is a separate, deliberate change, and would have to
-be named as one.
-
-Detach stays SEQUENTIAL. Cancel-first already lets the cooperative workers
-across all accounts wind down concurrently; sequential cleanup then limits the
-overlap of discard processing and provider closes without changing failure
-attribution, and a dying process is the wrong place to introduce fan-out. The
-conservative total is therefore still `4 * N * detach_timeout` plus overhead -
-typical joins get faster, but an unresponsive provider operation or a slow store
-still justifies the bound.
+Detach is sequential. Cancel-first already lets cooperative workers across all
+accounts wind down concurrently; sequential cleanup limits the overlap of
+discard processing and provider closes without changing failure attribution.
+The timed phases sum to `4 * N * detach_timeout`; that is not a shutdown
+deadline, since repair child drains beyond the worker deadline and overhead
+come on top.
 
 The reattach path (driven internally by `EngineDirective::RestartAccount`
 through the reopen lane, and public as `SyncEngine::reattach`) is a
@@ -533,16 +502,10 @@ decision, and no internal caller of `SyncEngine::reattach` exists at all.
 It reports rediscovery POTENTIAL (IMAP derives it from NAMESPACE, JMAP is
 constitutively true), and a consumer that wants shares granted after open
 to appear must read it and drive `SyncEngine::reattach` on its own clock.
-The engine will not grow a rediscovery timer: the right interval depends
-on things it cannot see - whether the app is foregrounded, whether the
-connection is metered, whether shares are common in the deployment - and
-a reattach is a full staged operation with real wire cost, so an interval on
-the consumer's side is both cheaper and better informed. An
-`EngineConfig` interval was rejected (default-off would go unused,
-default-on would be wrong for most deployments); an
-`accounts_awaiting_rediscovery()` accessor that exposes the candidate set
-without owning the clock is the alternative to revisit first if consumer
-footwork turns out to be the problem. The slot's `current` is an
+The engine has no rediscovery timer: the right interval depends on things
+it cannot see (whether the app is foregrounded, whether the connection is
+metered, whether shares are common in the deployment), and a reattach is a
+full staged operation with real wire cost. The slot's `current` is an
 `ArcSwap<Incarnation>`: the account together with the account generation it
 was installed under (zero at attach, one more per committed reattach), swapped
 as one value under the reopen lock. A generation watch, published after the
@@ -571,16 +534,7 @@ which acts on whichever incarnation is current: that push names no instance,
 and sampling the current generation at push time would label an event that may
 predate a reattach with the replacement's identity. A consumer that binds its
 watch to a `TopologyRevision` uses `push_attributed` instead, which stamps the
-incarnation the revision names (see "Push" in [push.md](push.md)). The decline
-is pinned by `a_stale_stamped_recovery_is_declined_after_its_account_was_replaced`; the
-producers' stamps by `a_lifecycle_termination_is_stamped_with_its_streams_incarnation`,
-`a_deferred_walk_recovery_is_stamped_with_the_incarnation_it_walked`, and the
-campaign's three directive lanes by
-`a_campaigns_scope_directives_are_declined_after_its_account_restart` (item),
-`a_campaigns_termination_directive_is_declined_after_its_account_restart`
-(stream termination) and
-`a_campaigns_read_back_directive_is_declined_after_its_account_restart`
-(read-back), alongside the poll-drive and reconciler tests.
+incarnation the revision names (see "Push" in [push.md](push.md)).
 
 An account generation cannot tell a scope's cursor from its replacement: a
 `DisableScope` queued behind an establish-if-absent that restored the scope at
@@ -603,9 +557,7 @@ verdict raised by that drive.
 The registry reads the registration and its scope drive counter in one
 lookup. Provider deletion advances the lifecycle epoch before retiring the
 registry entry, so a drive that samples in that interval can pair the new
-epoch with the retiring cursor. See
-`a_queued_quarantine_spares_a_cursor_restored_since_its_drive` and
-`a_drive_stamps_scope_identity_only_for_the_scope_it_drove`.
+epoch with the retiring cursor.
 
 `Stamp::at_receipt` samples scoped verdicts as the engine receives them.
 Push lanes without a provider observation sample on receipt, campaigns
@@ -670,8 +622,7 @@ retired earlier, under the lifecycle reservation and before the slot leaves the
 account map (`InvalidationSinkInner::retire_route`): a consumer push to an
 account whose detach has begun answers `NotAttached`, never `Accepted` for an
 invalidation its stopping reconciler would not act on. Its ingress is closed in
-`DetachingAccount::begin`, after the stop and shutdown signals. Pinned by
-`a_detach_in_progress_admits_no_push`.
+`DetachingAccount::begin`, after the stop and shutdown signals.
 
 The slot's throttle handle shares engine deadlines but carries this attachment's
 separate retirement token as its recording fence. Worker shutdown at the start
@@ -744,9 +695,9 @@ is still in flight. `pause` and `checkpoint_now` put their boundary request
 in force BEFORE opening the generation their waiter accepts, so every idle
 observation in that generation was made against a boundary that already
 refuses new work: a publisher that read the new generation checks activity
-after the install, and any registration that saw `Run` was counted before it.
-Opening the generation first let an idle observation made while the boundary
-still read `Run` certify the request while work admitted by that `Run` ran.
+after the install, and any registration that saw `Run` was counted before it. Opening the generation
+first would let an idle observation made under `Run` certify the request while
+work admitted by that `Run` still ran.
 
 Every producer registers its checkpoint and its coverage claim as ONE
 publication BEFORE broadcasting the batch, and retracts it with

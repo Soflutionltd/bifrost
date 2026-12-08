@@ -30,10 +30,9 @@ checkpoint become durable across a gap it never declared.
 `InventoryCoverageReport` (in `bifrost-types`) is one account's observation about
 one enumeration of one region. `DebtLedger` (in `bifrost-sync`) is what the
 engine has concluded after folding every ACCEPTED report, every operator
-decision, and eventually every repair result together. Calling both "coverage"
-hid the seam, and the seam is where the mistakes live: the account reports
-evidence, the engine owns retry and acceptable-loss policy, and no protocol crate
-constructs ledger state. `DebtLedger::ingest` is the single exhaustive path in.
+decision, and every repair result together. The account reports evidence, the
+engine owns retry and acceptable-loss policy, and no protocol crate constructs
+ledger state. `DebtLedger::ingest` is the single exhaustive path in.
 
 ### A report names its extent
 
@@ -144,11 +143,9 @@ about that key. Every other field - `generation`, `domain`, `failure_label`,
 `evidence`, `resume_from` - is refreshed together from the newest incident,
 because readers pair them. `record_proof` clears a barrier when a proof at least
 as new as its `generation` covers its `domain`, and `completion_permitted` /
-`scope_has_blocked_barrier` gate on `domain.scope`; an earlier revision refreshed
-the generation but kept the first domain and label, so a proof over the old
-ground at the new generation could clear a wall that had moved, and an operator
-saw one observation's label beside another's evidence. Pinned by
-`re_recording_a_barrier_refreshes_domain_and_label_with_generation`.
+`scope_has_blocked_barrier` gate on `domain.scope`. Refreshing the generation
+alone would let a proof over the old ground clear a wall that had moved, and
+show an operator one observation's label beside another's evidence.
 
 **A barrier stops the SCOPE walk, not only the partition that hit it.** Every
 later partition or page window would carry a checkpoint certifying a prefix that
@@ -259,11 +256,10 @@ costume.
 
 **Elsewhere, the scope converges DEGRADED rather than never converging.** A walk
 that hits an unreadable but re-readable object records it and keeps going, so the
-cursor establishes and the account enters its change stream. The alternative
-considered and rejected was refusing every checkpoint after the first failure,
-which is safe but never converges: one permanently-broken object would cost the
-mailbox its entire backfill, forever. Declared loss beats permanent
-non-convergence; SILENT loss beats neither. For a barrier there is no third
+cursor establishes and the account enters its change stream; refusing every
+checkpoint after the first failure would let one permanently broken object
+cost the mailbox its entire backfill. Declared loss beats permanent
+non-convergence; silent loss beats neither. For a barrier there is no third
 option that preserves both progress and coverage, which is exactly why the
 operator waiver is load-bearing rather than a nicety.
 
@@ -348,10 +344,9 @@ Idempotency is carried by a per-lane watermark of the highest PERSISTED
 publication, not by a record per acknowledgement. Within a lane publications are
 sequential and supersession folds older claims into newer ones, so a persisted id
 at or above the one being retried means everything it proved is durable. That is
-one entry per lane - bounded by the account's scope count - where a tombstone per
-acknowledgement grew for the life of the attachment, and unlike a fixed-size ring
-it never forgets: a delayed consumer retry answers correctly however many
-acknowledgements have landed since.
+one entry per lane, bounded by the account's scope count, and it never forgets:
+a delayed consumer retry answers correctly however many acknowledgements have
+landed since.
 
 The watermark moves AFTER the store write lands, never before. A retried
 acknowledgement of a write that failed replays from its receipt; it is never
@@ -404,6 +399,8 @@ use those per-report stamps. A claim-wide stamp let an older proof discharge
 debt a newer walk observed, or made older debt require a newer proof than its
 original observation warranted. `absorb` collapses adjacent equal
 proofs only at equal stamps.
+
+
 `DebtLedger::admit_folded_debt` admits the receipt's reports like any other
 admission: every sighting they carry joins its key's entry (see "One entry,
 many sightings" below), an absent key is inserted, and a discharged one reopens
@@ -426,14 +423,10 @@ when B supersedes it.
 
 A `LedgerEntry` is keyed by `ObligationKey`, which owns identity, policy and
 the lineage; what is owed is its list of `Observation`s, each one sighting of
-the gap (domain, walk generation, repair target, error, revision). An entry
-holding one domain could not owe a key seen missing in disjoint domains A and
-B: the later sighting replaced the earlier, so a proof of B closed the key
-with A never covered, and on the replay path an older sighting's domain
-replaced a newer one's. Every single-domain rule loses somewhere: keeping the
-old domain is the mirror loss, widening to `Full(scope)` lets an `ExactReplay`
-of one region close the rest, and raising only the generation gives a repair's
-proofs the new stamp over the old domain.
+the gap (domain, walk generation, repair target, error, revision). A key seen
+missing in disjoint domains A and B owes both: any single-domain entry loses
+one, whether it keeps the old domain, takes the new one, or widens to
+`Full(scope)` (which lets an `ExactReplay` of one region close the rest).
 
 - Every admission (ingest, acknowledgement replay, folded admission, a crossed
   barrier) merges into the list. A sighting with an equal domain AND an equal
@@ -462,10 +455,9 @@ resulting ledger together under the attachment fence. They cannot be two calls: 
 first loses the debt, ledger first records debt for progress that never
 committed. `put_change_cursor` / `put_backfill` remain as conveniences for writes
 that carry NO coverage report, and they read the ledger and write it back
-unchanged - "this write says nothing about coverage" means the debt survives, and
-emphatically not that coverage is complete. An earlier revision had a convenience
-of exactly that shape stamping `Complete` on every write, which is how a durable
-record ends up certifying coverage nothing proved.
+unchanged: "this write says nothing about coverage" means the debt survives, not
+that coverage is complete. A convenience that stamped `Complete` would make a
+durable record certify coverage nothing proved.
 
 Two mutations have no cursor to ride: a barrier incident (nothing advanced, by
 definition) and an operator decision. Both go through the account writer and
@@ -507,8 +499,7 @@ the store never accepted, and announcing would put the backfill-complete boundar
 into the `DurableCheckpointSet` every later `pause` / `checkpoint_now` reports,
 while the next attach re-walks the scope. Retiring still releases boundary
 waiters, so nothing wedges. Nothing durable is invented; the snapshot is not
-advanced. Pinned by
-`a_withheld_completion_sentinel_is_not_announced_durable`.
+advanced.
 
 Note `seen` counts materialized entries and explicit removals, so an object that never
 became an entry is not in that total - the count cannot be used to detect any of
@@ -664,8 +655,7 @@ scope happened to be recovered first delivers scope B's ids as scope A's, or
 drops them. The RESOLUTIONS are grouped the same way, which is what keeps
 discharge honest after the split: an obligation discharges only on an
 acknowledgement of the batch that actually carried its id, never on a sibling
-scope's batch. Within a scope the pass is still all-or-nothing. Pinned by
-`recovered_ids_are_published_under_their_own_scope`.
+scope's batch. Within a scope the pass is still all-or-nothing.
 
 Discharge happens on the consumer's explicit `ack` acknowledgement
 of the repair publication,
@@ -710,8 +700,7 @@ proof that counts those entries as accounted for, so its
 `RepairResolution::Replaced` carries `needs_delivery` and waits for the
 acknowledged publication exactly as an object recovery does: without it, the
 region stays owed and the pass costs an attempt. A proof-only `Replaced`, or a
-recovery with no entries, applies at once. Pinned by
-`an_undelivered_region_recovery_does_not_discharge`.
+recovery with no entries, applies at once.
 
 Retry budgets accrue per LINEAGE, counting completed outcomes only. A crash
 after provider work but before acknowledgement must cost a repeated attempt, not
@@ -826,13 +815,10 @@ discharged, folded, rediscovered and folded again must count twice, and XOR
 would cancel it. `DischargeAudit::fold` and `discharge_fingerprint` are public
 so an audit can rebuild a root without reimplementing the framing.
 
-The fingerprint is SHA-256 (`sha2`, already a pinned workspace dependency for
-bifrost-sasl), because the additive fold makes the summands' collision
-resistance load-bearing: a 128-bit FNV-1a folds the histories `{"00", "05"}`
-and `{"01", "04"}` at generation 3, all `ProvedIrrelevant`, to identical
-count, generation and root.
-`the_short_key_collision_that_sank_the_additive_fnv_root_is_gone` keeps that
-pair as a regression.
+The fingerprint is SHA-256 because the additive fold makes the summands'
+collision resistance load-bearing: a 128-bit FNV-1a folds two short-key
+histories to identical count, generation and root, and a regression test keeps
+that pair.
 
 **The audited history is narrower than the word suggests.** Only
 `(key, generation, evidence KIND)` enters the fold. Repair attempt ids, covering
@@ -870,8 +856,7 @@ Accepted cost: a compacted key rediscovered later is raised as a NEW entry, with
 id - the budget at zero, where an uncompacted discharged entry would have kept
 both. The exception is a compacted lineage ROOT re-raised while members of its
 lineage are still retained: its lineage id is its own key, it finds that row,
-and it rejoins the lineage's budget. That is the conservative direction, and it
-is what happened before the root could fold at all. The entry was proved covered before it
+and it rejoins the lineage's budget, the conservative direction. The entry was proved covered before it
 was folded, so a re-raise after proof is a fresh gap rather than a continuing
 one. `DebtLedger::is_empty` counts the audit table for the same reason: a caller
 that skips writing an "empty" ledger must not erase the only surviving record
@@ -884,7 +869,7 @@ interchangeably. Retained proofs count because proof pruning happens only in
 `replace_obligation` can close a proof's last open target without pruning it,
 an acknowledgement token's per-report evidence ledger holds a proof and nothing
 else by design, and proofs feed `latest_generation`, which seeds proof ordering
-on restart. Pinned by `a_ledger_holding_only_a_proof_is_not_empty`.
+on restart.
 
 Pruning stays in `record_proof` alone by decision, not oversight. A dead proof
 left by repair, or by a rediscovery at a newer generation, costs durable bytes
@@ -904,21 +889,18 @@ filled the gap (another open target in the scope keeps both alive), or by a
 walk issued after the binding that proved the parent's extent before the
 repair saw the child. The fresh stamp admits only walks issued after the
 residue was recorded; a walk already in flight costs a redundant repair.
-Pinned by `a_split_residue_is_not_discharged_by_its_own_proofs` and
-`a_split_residue_outlives_a_walk_issued_before_it`.
 
 A proof discharges an entry at an EQUAL generation, by decision, in either
 order. A walk's completion is cumulative, so a later clean report of the same
 walk that omits a gap says the walk resolved it; and an earlier same-walk
 proof of a domain that meets debt the walk raised there afterwards (kept
 alive by another target, then swept on another proof) can only arise if the
-proof claimed ground the walk had not yet enumerated. Strict ordering was refused: it does not close
-the hazard the question points at, a `Complete` domain that claims more than
-the acknowledged enumeration walked (a prefix, or a resumed suffix, reported
-over the whole scope), which discharges debt it never reached at a newer
-generation as easily as at an equal one, and it would strand a barrier that a
-split proof at the binding generation clears. Soundness rests on what may
-prove, and that is settled once, in the engine, rather than per producer:
+proof claimed ground the walk had not yet enumerated. Strict ordering would not
+stop a `Complete` domain that claims more than the acknowledged enumeration
+walked (a prefix, or a resumed suffix, reported over the whole scope), and it
+would strand a barrier that a split proof at the binding generation clears.
+Soundness rests on what may prove, settled once in the engine rather than per
+producer:
 
 - **A page never proves.** A page has walked a prefix of the domain its report
   names, and no provider coordinate lets it name that prefix (Gmail and Graph
@@ -959,10 +941,6 @@ prove, and that is settled once, in the engine, rather than per producer:
   debt and the partition terminates, since the completion may describe another
   enumeration and its `end` cannot stand for the window either.
 
-Pinned by `only_a_terminal_page_claim_carries_proof`,
-`only_the_completion_decides_whether_a_backfill_walk_proves`,
-`a_resumed_walk_proves_nothing` and the `backfill::extent` tests.
-
 An acknowledgement proves only that the acknowledging receiver committed the
 publication it names, not the walk's earlier pages: a receiver that joined
 mid-walk could otherwise acknowledge a completion over pages another receiver
@@ -981,11 +959,7 @@ baseline, so a loss landing between selection and the next walk restarts that
 walk from scratch rather than becoming its baseline. A loss recorded while the
 writer awaits the store, after its check, is handled by the completion
 marker discard: the walk's discard removes the row, but
-the proof stands. Pinned by `a_walk_that_lost_a_page_neither_writes_its_row_nor_proves`,
-`a_fold_across_walk_watermarks_keeps_debt_and_drops_proof`,
-`an_evicted_backfill_page_counts_as_lost`,
-`every_page_carries_the_walks_starting_watermark` and
-`a_loss_before_the_next_attempt_begins_restarts_it_from_scratch`.
+the proof stands.
 
 Fusion cannot use a loss count: its checkpoint-free pages are never registered,
 so their loss is recorded nowhere, and its terminal `Done` installs the change
@@ -1032,10 +1006,7 @@ later token. Joining leaves the receiver holding the prefix in place. Then:
   a void publication can therefore now be written or answered durable when the
   disturbance landed between submission and dispatch, not only during the
   store write. A handle built without the coverage (test
-  doubles) leaves the judgment at dispatch. Pinned by
-  `an_acknowledgement_submitted_before_a_departure_commits`,
-  `an_acknowledgement_submitted_after_a_departure_is_still_void` and
-  `an_admitted_replay_answered_durable_stays_durable_on_retry`;
+  doubles) leaves the judgment at dispatch;
 - the window closes only when a change row numbered at or above the walk's
   terminal `Done` is durably written undisturbed. An intermediate page's row
   certifies only its own prefix. A void publication whose write landed anyway
@@ -1048,8 +1019,7 @@ later token. Joining leaves the receiver holding the prefix in place. Then:
   is durable, attach uses the intent to retire the row and record the scope's
   rebaseline before resuming or adopting any saved receipt. A crash before
   confirmation is saved can also cause an extra walk. Enterprise users expect missing mail
-  to be offered again after a crash. Pinned by
-  `a_local_restart_survives_a_crash_behind_an_in_store_ack`;
+  to be offered again after a crash;
 - a reset, lineage begin or account reset clears the scope's state.
 
 The restart rides the scope's first admitted, undeferred drive.
@@ -1065,18 +1035,10 @@ terminally parked poll task does not restart a voided scope: a receiver
 departure is no reason to retry a provider failure already classified
 terminal, and a reattach clears the park. A reattach's cutover admission does
 not consult the window either, so a voided staged cursor is installed and its
-first admitted drive restarts it before opening the provider stream. Refusing
-it at admission would leave the scope cursorless unless recovery then owned and
-re-offered the missing establishment. Keeping it keeps the existing retry path,
-and the void window still blocks its acknowledgements. Pinned by
-`a_quiet_drive_restarts_its_scope_when_the_window_is_voided`,
-`a_drive_starting_on_a_voided_window_restarts_without_polling`,
-`another_scopes_disturbance_leaves_the_drive_running`,
-`a_receiver_departing_mid_walk_voids_the_establishment`,
-`a_departure_after_done_voids_its_acknowledgement`,
-`an_undisturbed_walk_commits_and_is_then_confirmed`,
-`a_void_write_that_landed_is_not_void_on_retry` and the
-`cursor::establishment` tests. An ordinary live change batch has the same
+first admitted drive restarts it before opening the provider stream; refusing
+it at admission would leave the scope cursorless with nothing owning its
+establishment, and the void window still blocks its acknowledgements. An
+ordinary live change batch has the same
 replacement hole (A departs with a batch unacknowledged, B acknowledges a
 successor) outside any establishment, and so does a live batch sent while no
 numbered receiver is live (its registration is retired, its cursor still

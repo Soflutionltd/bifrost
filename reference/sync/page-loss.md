@@ -162,8 +162,7 @@ step's await has answered:
   cutover leaves a handle owned by nothing; a refused `replace` leaves the
   guard as it was. The replacement's capabilities are read once BEFORE the old handles are retired, so a
   panicking accessor aborts the reattach with the old account and its push
-  intact (pinned by
-  `a_replacement_capabilities_panic_aborts_before_retiring_old_push`). An
+  intact. An
   ordinary abort
   empties them through `unwind_replacement_subscriptions` (which removes a
   record only after its delete answered, restoring a refusal as an orphan in
@@ -202,8 +201,7 @@ synchronously while the lock is still held, which is what orders it ahead of
 the next attempt's claiming read (that read flushes posted verdicts first). A
 timed-out abort may therefore reach the writer twice; the second deletes only
 what the attempt still owns. Under a stalled store a failed reattach can
-return before its rows are deleted, each still carrying its purge mark. Pinned
-by `a_stalled_store_bounds_a_reattach_insert_and_its_rollback`. The commit's
+return before its rows are deleted, each still carrying its purge mark. The commit's
 bound covers only its handoff to the writer (queue admission, else the
 mailbox), with ordering against a later claiming read; it does not wait for
 the commit to land.
@@ -231,8 +229,7 @@ would have no such settlement, since a fence the abandoned caller never
 adopted would supersede the scope's next owner, so a reattach makes none: a
 stored cursor needing a lineage bootstrap, or of a condemned lineage, is
 staged as a deferral, and the live resume after the cutover bootstraps or
-condemns it under its own owner. Pinned by
-`a_stalled_store_before_staging_fails_the_reattach_instead_of_freezing_it`.
+condemns it under its own owner.
 Scheduler admission is not bounded: the permit pool is shared with healthy
 long walks, so a deadline there would fail reattaches under a healthy store.
 
@@ -271,8 +268,7 @@ the pause boundary win a tie, and each uninterrupted wait gets a fresh budget
 contention, not a store verdict: a healthy reconnect whose steps together
 outlast one budget produces it too, and a retry queues again. An enterprise
 user who clicks reconnect on an account whose repair is parked on a stalled
-store expects an answer, not a spinner. Pinned by
-`a_reattach_behind_a_held_reopen_lock_answers_busy_and_opens_nothing`. The
+store expects an answer, not a spinner. The
 internal `restart_account` keeps an unbounded lock wait: it runs on the
 listener, whose work is serial anyway, and its budget is spent on attempts. Past
 a cutover the old account's retirement (refused-install unwind, push drain,
@@ -346,9 +342,7 @@ its establishment then confirmed (`ReattachConfirm`, sent only when the stored
 cursor is classified `Ready` and installed as read). Every claim clears it, so
 a claimed row resumed through an inventory fusion, which installs a different
 terminal cursor, is condemned by a commit admitting the scope rather than
-pardoned (pinned by
-`a_reattach_confirms_a_claimed_row_only_when_it_installs_it_as_read` and
-`a_commit_pardons_a_claimed_row_only_once_confirmed`). An
+pardoned. An
 admitted row whose scope a provider deletion or quarantine retired between the
 cutover and the commit's dispatch is condemned like a refused one. The pardons
 are one ledger write made before the rejected rows' deletes, so no retirement
@@ -369,12 +363,7 @@ write, `PersistEstablished`, a lineage begin that deletes the row - releases
 the mark inside its own atomic write instead of deleting first. A restart or
 deletion reset owes the lane's mark itself, so it flags the row refused before
 its first await: no commit can then pardon the reset's mark. A disable owes no
-mark and leaves the birth mark to the verdict. Pinned by
-`a_reattach_row_whose_verdict_never_arrives_is_not_resumed`,
-`a_committed_reattach_row_is_pardoned_and_resumable`,
-`a_commit_does_not_pardon_a_row_retired_after_its_cutover`,
-`a_refused_pardon_leaves_the_row_condemned` and
-`a_live_establishment_releases_a_replaced_rows_birth_mark`.
+mark and leaves the birth mark to the verdict.
 
 An acknowledged checkpoint
 discharges a scope's provisional state whichever attempt owns it only after a
@@ -402,8 +391,6 @@ resume, a cursor no installed topology stood behind and no acknowledgement
 confirmed. The cost is that a persistently refused delete parks the scope (a
 read answers `PurgeBlocked`, an insert or establishment fails on the settle)
 rather than letting a later write overwrite the row, as a restart's mark does.
-Pinned by `a_refused_reattach_delete_keeps_the_row_unresumable_across_a_detach`
-and `a_reattach_delete_aborted_mid_flight_keeps_the_row_unresumable`.
 A scope reset likewise releases ownership only after its change-cursor delete
 succeeds. A failed debt-ledger write, backfill delete or change-cursor delete
 preserves the mark, so a later abort can still remove the surviving row. An
@@ -457,8 +444,6 @@ before it exits, so a verdict whose flusher never ran is still applied before
 detach completes. A later attempt therefore never takes over an aborted
 attempt's row: a delete that landed left none, and a failed one left a purge
 mark its claim settles first.
-Pinned by `a_posted_drop_verdict_is_applied_before_the_next_claim` and
-`a_posted_drop_verdict_is_applied_at_writer_exit`.
 Then it spawns one
 task that deletes any remaining handles on the replacement, registers refusals
 as orphans, and closes whatever account is owed (a second close after a
@@ -523,9 +508,7 @@ because the registry was only offered clones; they are deleted after every
 step that publishes the cutover, so a drop anywhere still deletes them. The carried orphans, which name the previous
 connection's handles, are dropped as detach drops stranded records. The
 reattach still returns `Ok`: the swap committed, and reporting failure would send
-the caller's retry budget after a change that cannot be undone. Pinned by
-`a_subscription_registered_after_detachs_take_is_torn_down_not_inherited` and
-`a_reattach_commit_after_detachs_take_tears_down_what_it_could_not_register`.
+the caller's retry budget after a change that cannot be undone.
 
 Orphan retries use whichever account instance is current. The cleanup task
 tries the replacement that created the handle first. IMAP and JMAP keep
@@ -541,23 +524,16 @@ Known residue: a drop parked inside `push_subscribe` itself may leave a
 provider-side subscription whose handle the engine never received (the account
 implementation's cancellation contract).
 
-Pinned by `reopen_drop_points.rs` (a drop before any replacement subscription
-existed closes the replacement, a drop rolls back the rows it inserted, a drop
-inside the final close of the old account re-issues that close and leaves the
-committed rows alone, and a committed reattach owes nothing) and
-`detach_orphan_race.rs` (an orphan restored after detach's take is not
-inherited by the next attach), with the registry-level check itself pinned in
-`push/subscription.rs`. No drop point exists between `open_replacement`
-returning and `reattach_account`'s first poll today (the two are one
-expression), so that interval is covered structurally, by building the guard
-inside the former, rather than by a test that could not reach it.
+No drop point exists between `open_replacement` returning and
+`reattach_account`'s first poll (the two are one expression), so that interval
+is covered structurally, by building the guard inside `open_replacement`. If
+the call shape changes, that interval needs its own drop handling.
 
 Accepted gap: a handle whose old-side teardown succeeded before a later
 refusal aborted the pass delivers nothing until the retry recreates it on the
-replacement (its record stays `torn_down` and `desired`). Resubscribing on
-the old account to cover the span was rejected: the abort usually means the
-old connection is failing, and a success would mint a handle the retry must
-tear down again.
+replacement (its record stays `torn_down` and `desired`). The engine does not
+resubscribe on the old account: the abort usually means the old connection is
+failing, and a success would mint a handle the retry must tear down again.
 
 Cursor establishment for newly discovered scopes is staged in memory. After
 replacement subscription creation, reattach durably persists only the fresh
@@ -571,8 +547,7 @@ acknowledgement leave a stored cursor the next attach adopted as `Ready`, past
 a baseline the consumer never committed - an enterprise user would silently
 miss the unacknowledged part of the folder. The walk itself runs after the
 cutover (see "Topology markers" ([rebaseline.md](rebaseline.md))), so its scope is cursorless when reattach
-returns. Pinned by
-`a_reattach_leaves_a_walked_cursor_to_the_consumers_acknowledgement`.
+returns.
 
 A provider deletion or a quarantine retires a scope without the reopen lock a
 reattach holds, so the cutover admits each staged cursor under the live
@@ -592,18 +567,14 @@ deleting and owes its change-lane purge mark, so a failed delete leaves a row
 nothing promotes and no read (a claiming one included) is handed, until the
 settle of the next read or write of the lane deletes it. Both establishment reads sample the fence
 before checking the epoch (the first one rechecks the epoch after reading its
-fence), so neither walks under a deletion's fence. Pinned by
-`a_scope_retired_during_a_reattach_is_not_installed_or_persisted`,
-`a_reattach_commit_deletes_only_its_own_unadmitted_rows` and
-`a_refused_row_survives_its_commit_unpromoted_and_unread`. A retirement
+fence), so neither walks under a deletion's fence. A retirement
 landing while the insert is queued or in the store write leaves no resumable
 row: the row is born with its purge mark, and the commit's epoch check refuses
 to pardon it. A live `PersistEstablished` carries an `EstablishedStamp` (its
 walk fence and its caller's baseline lifecycle epoch), which the writer checks
 before its purge settle and again at the store write, reading the epoch after
 the fence, so one queued behind a
-retirement is refused `Superseded` and writes nothing (pinned by
-`a_persist_queued_behind_a_retirement_is_refused`). An acknowledgement whose
+retirement is refused `Superseded` and writes nothing. An acknowledgement whose
 claim lookup runs after the retirement is fenced there too. For an
 engine-observed provider deletion, the store orders a live write against the
 ingress retirement. A write that commits first is masked by the retirement,
@@ -626,8 +597,6 @@ delivery to the supervisor. The establishment rejects a stale caller epoch
 even when the retirement has yet to raise the fence and took no pending mark.
 It also declines fresh live persistence while a deletion is pending, so a
 folder already known to be deleted cannot acquire a fresh durable cursor.
-Pinned by `an_unmarked_retirement_invalidates_the_establishments_baseline_epoch`
-and `a_live_establishment_of_a_scope_whose_deletion_is_pending_writes_nothing`.
 Without a durable ingress ordering point, a consumer-built deletion can still
 race a write already inside the store and leave an unmarked row if the
 process exits before the queued purge.
@@ -653,8 +622,7 @@ errors were swallowed would demote a preexisting prior-session row to
 "created" on a transient read failure, and the abort path would then delete
 it, plus open a TOCTOU between the two reads. `run_establish` derives the origin off its own single read
 (`EstablishOrigin`) and answers whether a durable insert is owed from it, so a
-store error aborts the reattach before any durable write. Pinned by
-`transient_get_failure_cannot_demote_preexisting_cursor_to_created`. Generally:
+store error aborts the reattach before any durable write. Generally:
 a classification that feeds a destructive compensation must come from the read
 the action uses, and must fail closed on error.
 
@@ -772,8 +740,7 @@ schema-reset entry, an establishment about to park for a reader), and each of
 those is checked against its recorded epoch under the reopen lock. Re-enabling
 reads the epoch afresh (a provider `Created` at dispatch, reattach discovery).
 The epoch map holds one entry per scope deleted or quarantined during this
-attachment. Pinned by
-`a_quarantine_revokes_an_establishment_recorded_before_it`.
+attachment.
 
 A deferred inventory walk's failure is dispatched with its scope and recorded
 epoch (`RecoveryContext::attributed`). Under the reopen lock, before any
@@ -786,7 +753,6 @@ scope goes to the listener as a `SupersededWalk` carrying the walk's fence,
 which establishes it with `Resume` while the fence still holds and `Restart`
 once it has moved. An enterprise user whose folder listing failed expects the
 folder to fill in, not to stay empty because the server blamed another one.
-Pinned by `a_walk_failing_with_a_directive_for_another_scope_resumes_its_own`.
 Inline, a scoped establishment acts on `DisableScope` only for its own scope,
 and a failure from an attempt whose entry epoch has moved is dropped before
 any disable, schema clear or exhaustion warning.
@@ -820,8 +786,7 @@ if the scope is still cursorless then: a deferred walk past its record check
 either installed before the record (nothing is parked over the live cursor) or
 is stopped before installing, and a walk taking the owner afterwards finds the
 record. A record left by a walk that installed first is inert while the scope
-is registered and is discharged by its next committed restart. Pinned by
-`a_declined_restart_condemns_only_under_the_establishment_owner`.
+is registered and is discharged by its next committed restart.
 A scope-attributed restart whose scope gained a cursor before the decision
 is declined on every path, admitted or declined alike: the verdict's vacancy
 stamp, and for a deferred walk the coverage fence it walked under, are checked
@@ -829,7 +794,6 @@ at dispatch and again under the owner. An enterprise user whose folder started
 syncing again expects it to keep syncing; a provider rejection of a position
 the new cursor carried forward reproduces on its own poll, which raises its
 own restart. A fence-only loss hands the walk's scope on as a superseded walk.
-Pinned by `a_walk_verdict_loses_authority_under_the_owner_when_its_fence_moved`.
 
 Once recovery classifies a restart, it revokes publication authority and
 registers a change-lane retirement before awaiting the store. The writer
@@ -859,8 +823,7 @@ The establishment family (`ScopeCreated`, discovery revalidation,
 recorded obligations) keeps the memory-only record on purpose: it classifies
 the row before resetting, an unreadable row being the evidence an account
 schema reset needs, and losing that record at detach is the same as the folder
-having been created while detached. Pinned by
-`a_capacity_declined_restart_retires_the_row_before_it_parks`.
+having been created while detached.
 
 `reset_scope_for_disable` also cleans up scopes that vanished from a
 reattach's discovery without being proven absent (an `Unknown` omission); a
@@ -868,20 +831,12 @@ scope the cutover proves absent has both lanes retired instead (see
 "Topology markers" ([rebaseline.md](rebaseline.md))). A surviving row is valid to resume, so disable owes no
 change-lane mark. Like restart, it carries a recorded backfill loss as a
 backfill purge mark when its scope fence makes the discard request stale.
-Pinned by
-`a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed`,
-`a_purge_record_is_owed_only_at_its_epoch_and_until_discharged`,
-`a_reattach_honours_a_restart_parked_before_any_reset_ran`,
-`a_refused_restart_delete_keeps_the_condemned_cursor_unresumable_across_a_detach`,
-`a_restart_refused_by_an_unloaded_ledger_latches_its_condemnation` and
-`a_restart_whose_mark_release_is_refused_reports_failure`.
 
 A restart refused while the debt ledger is unavailable still fences the
 scope's publications before answering. A late acknowledgement from the
 condemned walk cannot restore its cursor once the store recovers. Retired
 publication debt and any backfill purge owed for a recorded loss are held
-by the writer until it can merge them into the ledger. Pinned by
-`a_restart_refused_by_an_unloaded_ledger_fences_its_walk`.
+by the writer until it can merge them into the ledger.
 
 `reset_scope_for_restart` and `reset_scope_for_disable` preserve backfill;
 `reset_scope_for_deletion` deletes it. `reset_account_for_schema_recovery`
@@ -955,9 +910,7 @@ incarnation (a post-clear `AfterSchemaReset` park must not be replaced by a
 `Restart`); joins a pending account clear's owed set (a scope restart run
 before that clear would publish a listing the clear then invalidates); and
 otherwise runs the `EstablishIfAbsent` `Restart`. A fusion invalidated by an
-owed purge alone keeps the plain `Restart`. Pinned by
-`a_walk_recovery_declined_by_a_clear_in_its_gap_still_establishes_its_scope`
-and `a_superseded_walk_joins_only_a_pending_clear`.
+owed purge alone keeps the plain `Restart`.
 
 A walk ended by a transient failure (a `Retry` or `Reconcile` plan) is retried
 by the worker itself, without limit, after a backoff doubling from two seconds
@@ -1047,9 +1000,7 @@ write that won the enqueue first is in the ordered queue and served by the
 drain. The standalone door's helper answers `ShuttingDown` once every
 `WriterHandle` is dropped, so a standalone caller keeps a handle while it uses
 the helper. Residue: a `persist` suspended in a capacity wait on a full queue
-holds its strong sender until it is polled or dropped. Pinned by
-`engine::reattach_tests::a_retained_backfill_helper_does_not_hold_detach_open`
-and `a_standalone_backfill_helper_does_not_keep_its_writer_alive`.
+holds its strong sender until it is polled or dropped.
 
 Those two doors are the only way to obtain a target: the writer issues it.
 There is no bare-store route writing straight at a store under the caller's

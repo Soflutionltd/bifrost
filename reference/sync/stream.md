@@ -43,8 +43,11 @@ removals.
   cursor. Both are pure, stay answerable after close, and accept every
   spelling the provider ever minted, so stored rows classify without
   migration. They say what an id or cursor belongs to, never what a membership
-  uses now. Providers without generations answer `None`; IMAP answers the
-  folder and its UIDVALIDITY, or, for a folder whose UIDs are not sticky, the
+  uses now. Providers without generations answer `None`. IMAP answers the
+  folder and a generation built from the message view (Legacy, Rev2 or
+  Accept) and the UIDVALIDITY, so two views of one UIDVALIDITY never share a
+  generation; rows written before views were recorded classify to the bare
+  UIDVALIDITY. For a folder whose UIDs are not sticky it answers the
   client-minted generation of the retained selection that served it, stable
   across polls while that selection lives (`reference/imap.md` "Retained
   selections").
@@ -171,13 +174,11 @@ wider scope is evidence and nothing more. For a folder scope:
   a lineage the gate refuses it, so it mints no receipt and asks for a restart.
   A retained cursor of a retired lineage cannot be re-minted that way. There
   is no public control-less `drive_changes_stream` and no public
-  `InventoryFusion` run method: a control-less drive would send through no
-  lineage gate and install its cursor unconditionally, a consumer's resume
-  cursor kept across G -> H -> G would pass `decide_lineage` (which compares
-  generations, not lineage ids), and a consumer's fusion would take no
-  establishment owner, so two walks of one scope could overwrite each other's
-  terminal cursor. A custom change producer reaches consumers by implementing
-  `Account`.
+  `InventoryFusion` run method: such a drive would bypass the lineage gate
+  (a resume cursor kept across G -> H -> G passes `decide_lineage`, which
+  compares generations, not lineage ids), and such a fusion would take no
+  establishment owner, so two walks could overwrite each other's terminal
+  cursor. A custom change producer implements `Account`.
 - A resumed walk that asks for its scope's restart (a condemned resume
   position) has its stored row deleted by `run_establish` before it returns,
   under the owner, so the retry walks the scope fresh instead of failing on the
@@ -205,26 +206,6 @@ wider scope is evidence and nothing more. For a folder scope:
   reset moves the fence, it publishes and installs nothing and asks for a
   restart (a quiet stop when its drive generation is gone too).
 
-The pins: `an_empty_renumbered_folder_announces_its_generation_and_retires_the_old_lineage`,
-`a_same_generation_repair_keeps_the_lineage_and_its_rows`,
-`a_return_to_an_earlier_generation_does_not_revive_its_writes`,
-`a_resumed_walk_selecting_another_generation_publishes_nothing`,
-`a_live_drive_announces_its_input_generation_and_stops_after_a_begin`,
-`an_account_clear_does_not_stall_a_scope_without_generations`,
-`a_provider_supplied_retirement_is_refused`,
-`a_preempting_acquirer_cancels_the_preemptible_holder`,
-`a_preemptible_acquirer_behind_a_waiting_preemptor_starts_preempted`,
-`the_public_page_door_refuses_a_caller_built_retirement`,
-`a_resume_never_begins_over_a_present_lineage`,
-`a_drive_of_a_cursor_outside_the_registry_mints_nothing`,
-`a_failed_walk_hands_back_the_fence_its_begin_minted`,
-`an_empty_backfill_of_another_generation_concludes_nothing`,
-`a_page_checkpoint_of_another_generation_is_refused_at_the_page`,
-`an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks`, the
-`ready_lineage_tests` and `a_lineage_begin_purges_the_scope_rows_and_nothing_else`.
-`an_identity_stamp_on_a_wide_scope_publishes_no_membership_generation` pins that
-a wider scope's stamp forwards nothing more than its entries.
-
 ### Batch boundary validation
 
 Before anything else, `drive_changes_stream` and `InventoryFusion::run_stream`
@@ -232,15 +213,12 @@ call `validate_boundary` on every batch the account yields. `Batch`'s fields
 are public, so `PageBoundary::Partial` carrying a checkpoint is constructible
 and no type can stop a protocol crate from emitting it.
 
-A violation is NOT a bare `Error::Other`.
-`recovery::batch_boundary_violation` classifies it as
-`Internal(AccountContract)`, which derives to terminal `InternalFailure`. The
-boundary is authored by the `Account` implementation, so the failure is
-attributed to client code rather than the provider. The driver publishes
-`SyncEvent::Terminated` to subscribers and returns `ChangesEvent::Terminated` /
-`FusionOutcome::Terminated`, so `plan_recovery` stops the scope. An
-implementation emitting a nonsense boundary does not heal by being asked
-again.
+`recovery::batch_boundary_violation` classifies a violation as
+`Internal(AccountContract)`, which derives to terminal `InternalFailure`: the
+`Account` implementation authored the boundary, and asking again does not heal
+it. The driver publishes `SyncEvent::Terminated` and returns
+`ChangesEvent::Terminated` / `FusionOutcome::Terminated`, so `plan_recovery`
+stops the scope.
 
 More generally, `handle_drive_outcome` normalizes every `Error::Account` onto
 the same `plan_recovery` path as `ChangesEvent::Terminated`; the generic
@@ -255,20 +233,14 @@ using the exhaustive types-owned `From<ProtocolKind> for Protocol` conversion.
 from a composed cursor's origin. These checkpoint-only constructors have no
 failing-leg identity for an untagged checkpoint and use `Protocol::Unknown`.
 
-**Both inventory front ends and the live driver refuse a BACKFILL checkpoint
-outright**, and the reason is about the bound rather than about envelopes. Both
-register the publication and then use the unstamped change delivery, so an entry created
-there is never stamped with a delivery, and an unsent stamp is deliberately
-never swept. A `PublicationStream::Backfill` entry minted that way would sit
-charged against
-the account's backfill bound until an acknowledgement, departure or reset freed
-it: a permanent slot of the bound spent per scope. No provider in this workspace
-attaches one, so refusing costs nothing real. Fusion fails the inventory pass,
-which is retried; the live driver terminates the scope as a contract violation
-with its own message, so the consumer is told rather than the driver re-polling
-the same cursor for ever. Pinned by
-`a_fusion_batch_may_not_carry_a_backfill_checkpoint` and
-`the_live_driver_refuses_a_backfill_checkpoint`.
+**Both inventory front ends and the live driver refuse a backfill
+checkpoint.** They register the publication and then use the unstamped change
+delivery, and an unsent stamp is never swept, so a
+`PublicationStream::Backfill` entry minted there would hold a slot of the
+account's backfill bound until an acknowledgement, departure or reset. Fusion
+fails the inventory pass, which is retried; the live driver terminates the
+scope as a contract violation, so the consumer is told rather than the driver
+re-polling the same cursor forever.
 
 Fusion also refuses any checkpoint variant it does not recognize, before
 publication. Fence-guarded registration independently refuses an unkeyed lane
@@ -291,23 +263,17 @@ the stream paths. The scope a caller supplies is checked as well:
 establishment a stored row of another scope, with `Error::CursorScopeMismatch`
 (a wiring or store fault, not the provider's); `PagePublisher::publish_page`
 takes the page's scope and refuses a checkpoint naming another before minting.
-`finalize` keeps its own check as the install's backstop. Pinned by
-`a_fusion_checkpoint_naming_another_scope_is_refused_before_anything`,
-`a_live_checkpoint_naming_another_scope_is_refused`,
-`a_live_drive_of_another_scopes_cursor_is_refused`,
-`the_public_page_door_refuses_a_checkpoint_of_another_scope` and
-`an_establishment_cursor_of_another_scope_is_refused`.
+`finalize` keeps its own check as the install's backstop.
 
 ### Broadcast
 
 `drive_changes_stream` broadcasts each `Batch` (item plus
 optional `Checkpoint`) onto the per-account broadcast channel and
 advances the in-memory `CursorRegistry` immediately so the next
-poll iteration starts from the freshly-yielded cursor. It does
-NOT write to `CheckpointStore`, and it holds no handle on the writer
-channel - the driver has no way to persist even if a future edit wanted
-it to, which is what makes the consumer-ack rule structural rather than
-conventional. Durable persistence is consumer-ack-driven:
+poll iteration starts from the freshly-yielded cursor. It holds no handle
+on the writer channel and cannot write to `CheckpointStore`, which makes
+the consumer-ack rule structural. Durable persistence is
+consumer-ack-driven, in the steps listed after the lease rules below.
 
 Polling and push reconciliation enter the same `CursorRegistry::with_drive`
 scope for each `CursorScope`. The combinator snapshots the cursor and registry
@@ -337,14 +303,14 @@ replacement advance `scope` without disturbing sibling drives. Public
 fence when it installs a cursor. A drive uses both fences to publish status
 and advance its position.
 
-Deleting a scope does NOT remove its drive lease. The lease entry outlives the
-scope so a re-established incarnation waits for the previous incarnation's
-drive to finish: dropping the entry lets the new drive mint a different mutex
-and run its protocol stream concurrently with the old one, and the generation
-fence stops the stale publication but not the concurrent wire work. Lease
-entries no drive holds are pruned on the same call, which is safe precisely
+Deleting a scope does not remove its drive lease, so a re-established
+incarnation waits for the previous incarnation's drive to finish; the
+generation fence stops a stale publication but not concurrent wire work.
+Lease entries no drive holds are pruned on the same call, which is safe
 because a held lease keeps a second `Arc` alive and `claim_drive` clones it
 under the same write lock.
+
+The consumer-ack steps:
 
 1. Consumer subscribes via `account_changes_stream`, receives a
    `MultiplexerEvent { scope, event, checkpoint }`.
@@ -415,11 +381,10 @@ acknowledgement imports the receipt's debt even when the scope's change lane
 awaits a retirement (pending at the ingress gate, or owed and unconfirmed):
 the gate fences positions, and a foreign change receipt writes none, so the
 writer replays its debt and withholds it without reading the gated row
-(`Writer::ack_foreign_debt`). Refusing it as `AckStore(LaneRetirementPending)`
-failed the whole attach over one folder whose history was being retired, and
-lost the only record of an object a departed attachment could not fetch.
-Backfill receipts and this attachment's own keep the refusal. Pinned by
-`a_foreign_change_receipt_keeps_its_debt_under_a_pending_retirement`.
+(`Writer::ack_foreign_debt`). Refusing it would fail the whole attach over one
+folder whose history is being retired and lose the only record of an object a
+departed attachment could not fetch. Backfill receipts and this attachment's
+own keep the `AckStore(LaneRetirementPending)` refusal.
 
 What orders a prior attachment's receipt against the stored row is its **row
 ancestry** (`cursor::chain`), never cursor bytes, which a snapshot can repeat:
@@ -507,8 +472,7 @@ include an untagged baseline (a cursor written with
 `put_change_cursor`, or a row from before row tags); a reattach insert that
 kept another row; a custom drive; a handoff missing the token that bridges two chains; and a
 retirement a prior attachment decided (a raised fence) but died before making
-durable, which adoption cannot see. Pinned by `crates/sync/tests/
-snapshot_diff_ghost.rs` and the `cursor::chain` unit tests.
+durable, which adoption cannot see.
 
 The engine's inventory fusion (`InventoryFusion::run_admitted`, crate-private) follows the same shape for
 `EstablishViaInventory` scopes: inventory batches stream as the
@@ -553,14 +517,12 @@ numbered-stream order, checkpoint-free inventory pages included; a walk's
 `Done` certifies the walk's earlier pages even when it carries no rows. The
 engine registers no checkpoint-free page, so it has no record from which to
 refuse a later acknowledgement until earlier pages are committed. That is the
-contract: an acknowledgement covers the pages before it, and coarse
-acknowledgement (commit N publications, acknowledge the last checkpoint) stays
-supported. The alternative, refusing a later acknowledgement until every
-earlier page is acknowledged, would make every page acknowledgeable and remove
-coarse acknowledgement. What settled it: a user expects mail that synced to be
-there after a restart, and the store that holds it is the consumer's; a
-consumer that acknowledges past a gap in its own store is outside the contract,
-as one that acknowledges before committing is. The engine-side gaps it can see
+contract: an acknowledgement covers the pages before it, which keeps coarse
+acknowledgement (commit N publications, acknowledge the last checkpoint)
+supported. A user expects mail that synced to be there after a restart, and the
+store that holds it is the consumer's; a consumer that acknowledges past a gap
+in its own store is outside the contract, as one that acknowledges before
+committing is. The engine-side gaps it can see
 (a page that reached no numbered receiver, a departing receiver) are its own to
 handle; see the establishment window below, the delivery-gap chain break in
 the live drive, and "Live delivery gaps" ([rebaseline.md](rebaseline.md)) under the rebaseline demands. The
@@ -620,89 +582,74 @@ rejection.
 ### Receiver membership
 
 `PendingCoverage` owns the single live numbered-receiver set. `ChangeDelivery`
-queries it for subscriber admission and departure sweeps. The delivery lock
-keeps the numbered queue handles in step with that membership. `subscribe`
-takes a control and derives its ledger. The first numbered subscription binds
-the ledger if no producer has bound it yet, and later subscriptions must
-use the same Arc. The ledger supplies the departure wake for every control
-waiting on it. Unnumbered observers remain available through `observe`. The
-delivery lock orders subscribe, send/stamp and departure while the gate
-lives, with delivery-to-coverage lock order. The ledger retains the gate's
-weak identity after the gate departs, so no second gate can reuse its receiver
-numbers.
-
-Coverage membership mutation is crate-private. A coverage ledger also binds
-permanently to one delivery gate's weak identity on its first numbered
-subscription. Sharing it with a second gate is rejected before subscription,
-since independently issued receiver numbers cannot describe one live set.
-The weak identity keeps no sender alive; delivery-to-coverage lock order remains.
+queries it for subscriber admission and departure sweeps, and the delivery lock
+keeps the numbered queue handles in step with it. The delivery lock orders
+subscribe, send/stamp and departure while the gate lives; lock order is
+delivery before coverage. The ledger supplies the departure wake for every
+control waiting on it. Unnumbered observers remain available through
+`observe`. Coverage membership mutation is crate-private.
 
 ### Change delivery ledger identity
 
-`ChangeDelivery::subscribe` binds its first coverage ledger. A later subscription
-with a different ledger is refused with an immediately closed, unnumbered
-receiver and an error log. It cannot receive publications, open the subscriber
-gate, retire registrations or route acknowledgements against a substitute
-ledger. Existing subscriptions and their bound ledger remain intact.
+A delivery gate and a coverage ledger pair once, for good. Receiver numbers
+issued by one gate cannot describe another gate's live set, and a token minted
+on ledger A but counted against gate B's receivers would let departure sweep B
+while A's entry waits for an acknowledgement nobody can send, so
+`checkpoint_now` on A never returns. The binding rule:
 
-Conversely, a ledger already bound to another delivery gate refuses binding,
-including after that gate has departed. `subscribe` logs the refusal and returns
-the same closed, unnumbered receiver before installing the ledger or issuing a
-receiver number. The original gate's receiver numbers and outstanding
-publications cannot be attributed to the new gate; users get a refused stream
-rather than misrouted acknowledgement accounting. The refused gate remains free
-to subscribe with its own ledger.
+- The first numbered subscription, or the first producer claim, binds the gate
+  to its ledger and the ledger to the gate's weak identity. The weak identity
+  keeps no sender alive and stays bound after the gate departs, so no second
+  gate can reuse its receiver numbers.
+- `subscribe` takes a control and derives its ledger. A subscription with a
+  different ledger, or on a ledger already bound to another gate (departed or
+  not), is refused before any ledger is installed or receiver number issued:
+  an immediately closed, unnumbered receiver and an error log. Existing
+  subscriptions are untouched, and a refused gate remains free to subscribe
+  with its own ledger. Users get a refused stream rather than misrouted
+  acknowledgement accounting.
+- `PagePublisher::new` and `drive_changes_stream` take the gate and the
+  control separately, and supplying them together is the pairing declaration.
+  The page and marker doors (`PagePublisher::publish_page`, the inventory
+  walks, fusion) and a live drive with a control claim the pairing
+  (`ChangeDelivery::claim_ledger`) before they register, because a
+  registration can supersede an entry already outstanding on A, and retiring
+  the new token afterwards does not restore it. A gate bound to A admits, one
+  bound elsewhere refuses, and an unbound gate is bound to A on the spot
+  (refusing when A already belongs to another gate). The claim holds whatever
+  the fence, receiver presence, delivery state or send outcome. A check that a
+  gate was merely unbound would let a receiverless second gate on A supersede
+  a page A had outstanding, or a foreign subscriber bind the gate between
+  check and send.
+- The guarded send still checks the binding under the delivery lock, for the
+  doors that do not claim first.
 
-The publish side holds the same line for repair batches. The writer mints a
-repair token on its own ledger, and a standalone `run_repair_pass` caller can
-hand it any gate, so the writer's send (`ChangeDelivery::publish_acknowledgeable_on`)
-refuses under the delivery lock when the gate is bound to another ledger: it
-sends nothing, retires the token on the ledger that minted it, and fails that
-scope's writer turn with `Error::DeliveryLedgerMismatch` without applying its
-resolutions or charging a repair attempt. Charging would spend the
-obligations' budget on a wiring fault and leave them beyond automatic repair
-once the wiring is fixed. A pass spanning several scopes runs one writer turn
-per scope, so scopes handled before the refused one keep what they applied.
+Each door refuses this way:
 
-Every other door that counts a gate's numbered receivers for a token holds the
-same line, because `PagePublisher::new` and `drive_changes_stream` take the
-gate and the control separately and the gate binds lazily, at its first
-subscription or first producer claim. Publishing a token minted on ledger A
-through a gate bound to B would report it delivered on B's receivers, so departure sweeps B while A's
-entry waits for an acknowledgement nobody can send, and `checkpoint_now` on A
-never returns. The page and marker doors (`PagePublisher::publish_page`, the
-inventory walks, fusion) and a live drive with a control claim the pairing
-before they register (`ChangeDelivery::claim_ledger`), since a registration can
-supersede an entry already outstanding on A and retiring the new token
-afterwards does not restore it. A gate bound to A admits; one bound elsewhere
-refuses; an unbound gate is bound to A on the spot, exactly as a first
-subscriber would bind it, and refuses when A already belongs to another gate.
-Supplying the gate and the control together is the pairing declaration, so the
-claim holds whatever the fence, receiver presence, open or closed delivery,
-or send outcome: a later subscriber with another ledger, or another gate on A,
-is refused like any second pairing. Only checking that a gate was unbound let a
-receiverless second gate on A supersede a page A had outstanding through its
-real gate, and let a foreign first subscriber bind the gate between the check
-and the send. The guarded send still checks the binding under the delivery
-lock, for the doors that do not claim first. A refused page is not sent and
-its claim is handed back (the public
-`publish_page` answers `Err(claim)`); the partition runner and fusion record
-that debt, send no invalidation warning through the foreign gate, and fail the
-walk with `Error::DeliveryLedgerMismatch`. A live drive returns the same error,
-installs no cursor and sends no `Terminated`. `ChangeDelivery::publish_backfill`
-sends nothing and answers `false` when the gate is bound elsewhere or the token
-the event itself carries was not minted by the ledger passed with it (judging a
-token supplied beside the event let a replayed event forward a foreign token);
-its caller retires the token on the ledger that minted it.
-
-`ChangeDelivery::publish_acknowledgeable` is the one door that names no ledger,
-and it holds the line by refusing (sending nothing, answering `false`) any
-event that carries a token. A token is the only thing a ledger is charged or
-answered through: the writer acknowledges nothing without one, and receipt
-marking reads it. A token-free send through a gate bound to another ledger
-misattributes nothing. Its in-crate caller, a live drive without a control,
-never mints one; a token reaches an outside caller only on an event it
-received, and replaying that through another gate is what is refused.
+- **Page doors**: the page is not sent and its claim is handed back (the
+  public `publish_page` answers `Err(claim)`). The partition runner and fusion
+  record that debt, send no invalidation warning through the foreign gate,
+  and fail the walk with `Error::DeliveryLedgerMismatch`.
+- **Live drive**: returns the same error, installs no cursor and sends no
+  `Terminated`.
+- **`publish_backfill`**: sends nothing and answers `false` when the gate is
+  bound elsewhere or the token on the event itself was not minted by the
+  ledger passed with it (a token judged beside the event would let a replayed
+  event forward a foreign one). The caller retires the token on its minting
+  ledger.
+- **Repair sends** (`publish_acknowledgeable_on`): a standalone
+  `run_repair_pass` caller can hand the writer any gate. On a mismatch the
+  writer sends nothing, retires the token on its own ledger, and fails that
+  scope's writer turn with `Error::DeliveryLedgerMismatch` without applying
+  resolutions or charging an attempt, since charging would spend the
+  obligations' budget on a wiring fault. Scopes handled in earlier turns of
+  the pass keep what they applied.
+- **`publish_acknowledgeable`**, the one door that names no ledger, refuses
+  (sends nothing, answers `false`) any event that carries a token. A token is
+  the only thing a ledger is charged or answered through, so a token-free
+  send misattributes nothing. Its in-crate caller, a live drive without a
+  control, never mints one; a token reaches an outside caller only on an
+  event it received, and replaying that through another gate is refused.
 
 ### Delivery close and guarded sends
 
@@ -809,8 +756,7 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   `detach_timeout` and abort the task rather than draining it). The two
   recovery backoffs on the engine side, `re_establish_scope_with_backoff` and
   `restart_account`, wait through the shared `sleep_unless_shutdown` for the
-  same reason. Pinned by `a_cancelled_scope_does_not_wait_out_its_retry_hint`
-  and `a_recovery_backoff_is_cut_short_by_shutdown`.
+  same reason.
 - **Provider scope wakes** from `Account::scope_wakes` can bring forward an
   existing scope's ordinary poll. The multiplexer subscribes on attachment
   and switches streams after account cutover. Each live poll task holds at
@@ -963,16 +909,12 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   folder is established fresh once the store lets the purge land. A
   committed account schema clear at preflight unblocks every scope. An
   enterprise user expects the mailbox to sync with one folder late, not no
-  mail because one folder's stale row cannot be deleted. Pinned by
-  `a_refused_purge_blocks_only_its_own_folder_at_attach_and_is_retried`.
-  A reattach's resume read classifies the same way, and so does every
+  mail because one folder's stale row cannot be deleted. A reattach's resume read classifies the same way, and so does every
   `run_establish` read: a `PurgeBlocked` answer is reported as
   `PurgeEvidence::Failed`, so a reattach records the condemnation on the slot
   and stages the scope's restart (`StagedWait::Purge`) instead of failing the
   replacement and spending the account's restart budget, and a scoped recovery
-  owes the purge as a parked restart. Pinned by
-  `a_refused_purge_at_a_reattach_stages_only_its_own_folder`.
-  `PurgeBlocked` is only a bare purge mark (no retirement op) whose delete the
+  owes the purge as a parked restart. `PurgeBlocked` is only a bare purge mark (no retirement op) whose delete the
   store refused: nothing but a caller's retry settles it. A refusal by a
   change retirement the writer owns is `ChangeRead::Pending`: one registered
   and not yet resolved, or an op the ledger owes whose invalidation is
@@ -982,10 +924,9 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   (preflight and every establishment reread) parks a `Resume` and skips
   adopting the scope's saved receipts, which are sorted with every
   unestablished scope's; `run_establish` reports `PurgeEvidence::Deferred`;
-  the deferred-inventory reread requeues. A restart over it minted a second
-  retirement of the lane, turned a resume into a re-download, and at an
-  attach establishment reread failed the whole attach. Pinned by
-  `the_resume_read_refusals_report_their_own_evidence`.
+  the deferred-inventory reread requeues. A restart over it would mint a
+  second retirement of the lane, turn a resume into a re-download, and fail
+  the whole attach at an establishment reread.
   An unreadable stored row met outside preflight reaches the schema clear
   through a live scoped establishment, which reads the row under the reopen
   lock and the scope's owner and dispatches the decode failure: a
@@ -995,9 +936,7 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   only for durable-row evidence) rather than failing the replacement and
   pausing the account. No verdict travels with either handoff. A classified
   restart counts a decode failure of its follow-up read as its change
-  retirement settled, as it counts `BackfillDeferred`. Pinned by
-  `an_unreadable_row_found_by_a_reattach_reaches_the_schema_clear` and
-  `a_deferred_reread_of_an_unreadable_row_goes_to_the_listener`.
+  retirement settled, as it counts `BackfillDeferred`.
   The classified read admits and settles the change lane before it looks at
   the backfill lane. A refusal charged to the backfill lane alone (a pending
   backfill retirement at admission or at the final revision check, or a
@@ -1008,19 +947,17 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   reports `PurgeEvidence::Deferred`, which scoped recovery parks as the
   repair its continuation would re-offer and a reattach stages as
   `StagedWait::Capacity`; a deferred-inventory reread requeues the walk; and a
-  classified restart counts it as its change retirement settled. Treating it
-  as a purge block condemned the row and parked a restart that retired a valid
-  change cursor; an enterprise user expects the folder to resume where it
-  was, not re-download. Because a parked resume can now reach a row attach
+  classified restart counts it as its change retirement settled. A purge
+  block would condemn the row and retire a valid change cursor; an
+  enterprise user expects the folder to resume where it was, not
+  re-download. Because a parked resume can reach a row attach
   never inspected, the live `run_establish` path restarts a stored cursor
   whose native selection changed, as attach's `establish_one` does. Its reread
   after that reset is classified as the first read is (a purge block owes the
   purge, an unreadable row is the schema directive), and a deferral there
   carries the committed reset (`PurgeEvidence::Deferred { reset: true }`), so
   the parked retry resumes the emptied row instead of owing the served restart
-  again. Pinned by
-  `a_backfill_only_retirement_defers_the_classified_read_without_condemning`.
-  A Ready bootstrap's lineage begin answers the same way when it finds the
+  again. A Ready bootstrap's lineage begin answers the same way when it finds the
   classified read stale: a lane retirement pending at its admission or
   registered during its write, an owed mark it settled itself or found still
   awaiting its store confirmation, or the store refusing the generations or
@@ -1028,24 +965,18 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   `ReadyLineage::Deferred`). The establishment still owns the scope, so it is
   deferred to a fresh read like the backfill refusal of the read itself:
   attach parks a `Resume` instead of failing the account, scoped recovery
-  parks without spending an attempt, a reattach stages a capacity wait. These
-  answered a plain error or `Superseded` before, failing the attach or leaving
-  a scoped repair with nothing to own the folder. A fence another owner moved
-  stays a plain `Superseded` and outranks the mark; a failed settle keeps its
-  own error. Pinned by
-  `a_retirement_after_the_classified_read_refuses_the_begin_as_stale` and the
-  `ckpt_bootstrap_refuses_*` pair. The fusion walk's deleting begin answers
+  parks without spending an attempt, a reattach stages a capacity wait. A
+  fence another owner moved stays a plain `Superseded` and outranks the
+  mark; a failed settle keeps its own error. The fusion walk's deleting begin answers
   the mark the same way, as `FusionOutcome::Deferred` before anything is
   published: `run_establish` reports `PurgeEvidence::Deferred` (carrying a
   restart reset it committed first) while it still owns the fence the begin
   adopted, and the deferred-inventory worker requeues the item on the
-  capacity recheck to read its lane again. Read as a lost walk it restarted
-  the scope (condemning the row) or left a scoped repair with nothing parked.
-  That reread, and every deferred-inventory reread, treats a change
+  capacity recheck to read its lane again, rather than restarting the scope
+  as for a lost walk. That reread, and every deferred-inventory reread, treats a change
   retirement the writer owns (`ChangeRead::Pending`) as a wait, not a
   restart: the writer finishes the op on its own, and a restart requested
-  over it carried no fence. Pinned by
-  `ckpt_fusion_deleting_begin_compares_both_classified_lanes`.
+  over it would carry no fence.
   Preflight takes its schema verdict from the raw rows of every discovered
   scope before any classified read (`WriterHandle::inspect_change_rows`: no
   admission, no settle, never a position), served by the writer ahead of
@@ -1063,9 +994,7 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   surviving backfill completion marker then never yields a decode failure.
   Closing it needs a verdict made atomically with the deletion at the store
   or a durable format signal; a read before the asynchronous delete leaves
-  the same race. Pinned by
-  `an_unreadable_row_behind_a_deferred_read_still_clears_the_account_at_attach`
-  and `an_unreadable_condemned_row_still_clears_the_account_at_attach`.
+  the same race.
   A deletion without an ingress op (a plain `ScopeDeleted`) attempts both
   deletes whatever the ledger write and the other
   delete answer, then writes the ledger once more, releasing the lanes whose
@@ -1082,8 +1011,7 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   more if any purge mark is still owed (loading it first and adopting the
   latch if it never loaded), inside the writer task the exit witness covers,
   so a store that recovered before the detach still receives a mark the
-  reset's own writes could not land. Pinned by
-  `a_writer_drain_makes_a_refused_deletion_mark_durable`.
+  reset's own writes could not land.
   A process exit before any durable invalidation or fallback mark can still
   lose the retirement. A recreated folder whose
   establishment exhausts its bounded reads while the store refuses the settle
@@ -1091,21 +1019,12 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   that retries it. A change receipt the deleted folder's consumer retained cannot
   write that folder's position back after the settle: a receipt replayed
   into a later attachment writes no position at all (see the writer's
-  prior-attachment rule below).
-  A ledger written by envelope version 20 owed the backfill lane only; its
-  marks are read as owing both lanes, since they were written by a deletion
-  that owed both. A version-20 writer could persist a replacement cursor
-  under such a mark, so the upgrade can cost that recreated folder one
-  re-establishment.
-  Not every protocol feeds this stream: IMAP deliberately emits
-  no lifecycle events (the stream stays open and yields nothing
-  until shutdown). IMAP discovers folders only at open/reopen, and
-  mid-session folder mutations surface as
-  `WatchEvent::Invalidated` via push IDLE rather than as
-  `ScopeLifecycle` events, so a folder that appears after attach is
-  invisible to the engine until the next account reopen. True
-  NOTIFY-MAILBOXES / LIST-diff lifecycle detection for IMAP is a
-  deferred feature, not a bug. The lifecycle reader reloads the
+  prior-attachment rule below). Version-20 ledger marks are read as owing
+  both lanes ([formats.md](formats.md), "Ledger versions").
+  IMAP emits no lifecycle events: it discovers folders only at open and
+  reopen, so a folder that appears after attach is invisible to the engine
+  until the next reopen (`reference/imap.md` "Folder lifecycle"). The
+  lifecycle reader reloads the
   replacement account whenever the reopen-generation watch changes;
   a naturally-ended or retryable stream reconnects with exponential
   backoff from 30 seconds to 480 seconds. Opening a stream alone does
@@ -1167,14 +1086,11 @@ Per-scope cancellation tokens live in
 `Multiplexer::scope_tokens` so a `ScopeLifecycle::Deleted` stops
 the matching poll task without disturbing siblings. Each entry is a
 `ScopeToken { generation, token }` and an exiting task retires its
-registration by generation match (`retire_scope_token`), never by key.
-Removing by key lets a departing task evict a successor's entry: task A
-exits while its scope is momentarily absent from the registry
-(mid-`restart_scope_admitted`), the 1s scan spawns B under the same key, A's
-cleanup deletes B's entry, and the next scan - seeing no token - spawns
-C. B and C then poll one scope forever, which is both doubled wire
-traffic and two concurrent producers on a lane+scope that the
-checkpoint supersession rule in `control.rs` assumes has exactly one.
+registration by generation match (`retire_scope_token`), never by key: a
+departing task removing by key could evict a successor spawned while its
+scope was momentarily absent, leaving two poll tasks on one scope, which
+doubles wire traffic and breaks the single-producer assumption of checkpoint
+supersession.
 
 Terminal parking belongs to `CursorRegistry::RegistryState`, keyed by scope and
 bound to the failing `DriveGeneration`. Both polling and push reconciliation
@@ -1248,14 +1164,11 @@ ids the consumer already holds and confers no row, edge or sweep authority
 under the cycle's own fences like an `ObjectChange`.
 
 The entry is an observation at walk time, and the engine makes no
-freshness claim about it. This was argued and rejected: a publication
-journal under the delivery lock can prove that no batch naming an id was
-published between a walk's open and its page's send, but it orders
-envelopes, not reads. A consumer that hydrates an id from an earlier
-`Updated` after the walk read the same id holds state newer than the
-entry, and nothing the engine sees records that; a resumed provider
-traversal (Graph `nextLink`) carries no freshness at all. So the contract
-is the consumer's:
+freshness claim about it: publication order cannot prove read order. A
+consumer that hydrates an id from an earlier `Updated` after the walk read
+the same id holds state newer than the entry, and nothing the engine sees
+records that; a resumed provider traversal (Graph `nextLink`) has no
+freshness at all. So the contract is the consumer's:
 
 - For existence the entry means what `Created` means: the id existed when
   the walk read it, and a known id must be tolerated.

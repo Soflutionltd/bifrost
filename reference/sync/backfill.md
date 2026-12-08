@@ -365,23 +365,18 @@ carries no control handle, so its lag is reported to it alone
 (`ChangeStreamLagged`, "observer stream lagged") without abandoning any
 registration; abandoning on an observer's lag would void every in-flight walk
 on the account because a UI reader was slow. Its reads free no capacity
-(`note_receipt` is keyed on the numbering, pinned by
-`an_unnumbered_receivers_read_frees_no_capacity`), and it may be held unpolled
+(`note_receipt` is keyed on the numbering), and it may be held unpolled
 for ever at no cost. An observer cannot acknowledge: every copy written to the
 ring has its `AckToken` stripped (`SubscriberState::broadcast`, the one ring
 write), keeping its checkpoint as inert progress. A token there would let an
 observer that lost an announcement lead to overflow resolve a retired,
 unreached publication through the writer's receipt fallback and persist the
-checkpoint; only numbered delivery hands out receipts.
-Pinned by `only_the_numbered_copy_of_a_fenced_send_carries_a_token` and
-`an_unreachable_page_is_retired_and_records_the_walk_loss`. Nor can it answer
+checkpoint; only numbered delivery hands out receipts. Nor can it answer
 a Topology marker: the ring gets each marker as the demand-free provenance
 snapshot of the same issuance, which yields no `TopologyToken` (see "Topology
 markers" in [rebaseline.md](rebaseline.md)). The two are separate methods
 rather than a flag on one, because the roles differ and a flag would let a call
-site flip one into the other. Pinned by
-`an_observer_counts_for_neither_the_gate_nor_the_delivery` and
-`an_observers_lag_abandons_nothing`.
+site flip one into the other.
 
 **Every numbered receiver MUST be polled or dropped.** Every receiver
 `account_changes_stream` hands out is numbered, so a consumer that opens a
@@ -588,33 +583,11 @@ attempt and the orchestrator carries on with the next scope. The orchestrator
 also re-checks the subscriber gate before every scope, not once at start, and
 re-checks that the incarnation it is about to walk is still live.
 
-Pinned by `tests/backfill_lane_flow_control.rs` (the stall at the bound on pages
-held UNREAD, the release a single read buys and the further release an
-acknowledgement of that same page does NOT buy, live
-changes on a one-permit budget, no loss or duplication through an eight-slot queue, a
-completed walk not stranding admission, the eager-acker bound-of-one walk,
-detach while parked, the receiver replaced while parked, the retained receiver
-seeing `Closed`, and the live driver's refusal of a backfill checkpoint), the
-gate's unit tests in `engine/backfill_bound.rs`, `tests/backfill_scope_fence.rs`
-(the
-between-partitions reset, staged through an account pause - `run_partition`
-holds the control's activity guard for a whole pass, so a `pause()` that returns
-has proved the producer is parked at the top of the NEXT partition with no page
-in hand - and triggered by a provider folder deletion, whose purge of the
-scope's durable rows makes any later row or page proof that a walk kept running),
-the ledger tests in
-`cursor/coverage.rs`, the receiver-ordering and receipt tests in
-`multiplexer::tests` (multi-threaded: a numbered receiver's read frees capacity
-with no acknowledgement while its registration survives, a superseded page's
-receipt reaches it inside its survivor, an unnumbered reader's read frees
-nothing, an observer counts for neither the gate nor the delivery decision and
-its lag abandons nothing), and the reset and ack-failure tests in
-`engine/tests.rs`.
-Everything in the integration file runs current-thread under `start_paused`
-with no wall-clock sleeps; none of it is a race test. The single-lock ordering
-in `ChangeDelivery` is structural and cannot be staged in a test, since any
-hook between a send and its stamp would deadlock on the same lock rather than
-race.
+`run_partition` holds the control's activity guard for a whole pass, so a
+`pause()` that returns has proved the producer is parked at the top of the
+next partition with no page in hand. The single-lock ordering in
+`ChangeDelivery` is structural and cannot be staged in a test, since any hook
+between a send and its stamp would deadlock on the same lock rather than race.
 
 ### Completion integrity across consumer replacement
 
@@ -644,12 +617,12 @@ consumer itself acknowledged before it dropped the receiver is not refused for
 that: the window is judged when an acknowledgement is submitted (see the
 establishment window rules), so the position lands if the writer still settles
 the request.
-The ORDERING that puts the flag there - `begin_teardown` above the boundary
+The ordering that puts the flag there (`begin_teardown` above the boundary
 `Stop`, the shutdown cancel and the worker awaits, with no await between the
-slot removal and it - is pinned separately from the flag's effect, by
-`tests/backfill_lane_flow_control.rs::a_departure_inside_a_live_detach_records_no_loss`,
-which drives the real `detach`; the unit test beside the sweep calls
-`begin_teardown` directly and does not pin the ordering.
+slot removal and it) is pinned only by
+`a_departure_inside_a_live_detach_records_no_loss`, which drives the real
+`detach`; the unit test beside the sweep calls `begin_teardown` directly and
+does not pin the ordering.
 
 Parking a CHANGES stream does not hold `detach` at all. The multiplexer spawns its per-scope poll tasks itself, holds
 no handles to them and stops them through their per-scope tokens; the workers `detach` joins are the ones `attach` stored, so the
@@ -941,24 +914,6 @@ that lands after the pre-retry discard is refused as an unknown publication,
 one a moment earlier is answered `Ok` with the row withheld. In both cases
 nothing became durable and the consumer's correct response is the same
 re-read from its last durable checkpoint.
-
-Pinned end to end in `tests/backfill_lane_flow_control.rs` by the mid-walk
-replacement, the open-ended retry, the loss after the marker was published
-and after it was durable, the incomplete positional walk across a detach, the
-withheld marker not abandoning the account's other scopes, the runner's own
-sentinel-only recording, the ack-time refusal reopening the incarnation and
-the next attach, the loss with no walk running settled by detach, the detach
-between a loss and the walk's end, the page acknowledgement replayed across a
-detach, the walk-end drain deleting only its own scope's rows, and observer overflow during a walk that completes on its first pass. Pinned at the writer in `engine/tests.rs` by
-the discard fence, its confinement to the backfill lane, the marker retried
-after a store failure and after a loss, the marker replayed after reattach in
-both directions, the failed and the ceilinged discard leaving the request
-outstanding, the stale marker leaving the retry's pages alone and a later
-attempt's rows alone, and open debt not masking the discard; at
-the scan by the departed incarnation's residue, the loss after the checks and
-the loss after a failed attempt; and at the ledger and gate by the watermark
-tests, a prior attachment's replay not being answered from this ledger's
-watermarks, and the abandonment's per-page recording.
 
 `LiveSupersedes` is the ring-evicting `(VecDeque + HashSet)` set
 `BackfillRunner::run_partition` filters each inventory page through,

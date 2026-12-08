@@ -58,8 +58,7 @@ carrying the demand would let an observer settle a marker that, sent while no
 numbered receiver was attached, no consumer had ever held.
 The ring copy records no holder, so the destructive marker stays owed and the
 next numbered receiver gets it under a fresh issuance. A subscriber's own
-bootstrap marker never goes to the ring. Pinned by
-`an_observer_gets_no_topology_token`.
+bootstrap marker never goes to the ring.
 
 - **Attach** installs the discovery on the gate before the slot is published,
   binding the gate to the ledger first so the writer can reach it, and
@@ -98,8 +97,7 @@ bootstrap marker never goes to the ring. Pinned by
   admission is sealed (the writer is exiting and accepts no new topology
   acknowledgement) the scope is barred unstamped and keeps the disable
   reset. A barred scope the discovery sees only unclassified is neither
-  established nor admitted at the swap. Pinned by the tests in
-  `engine/reattach/cutover_bar_tests.rs`.
+  established nor admitted at the swap.
 - **Cut** (`ChangeDelivery::cut_topology`). A provider deletion is not by
   itself proof the consumer dropped the deleted scope: a lifecycle `Deleted`
   retires cursors and purges lanes but delivers no removal, so only a
@@ -124,9 +122,7 @@ bootstrap marker never goes to the ring. Pinned by
   on a marker stamping an absence PROVES it
   (`Issuance::absences`): see "Live delivery gaps". A rebaseline page is
   refused once its attempt's terminal is no longer open
-  (`admit_rebaseline_page`). Pinned by
-  `a_cut_proves_its_absences_and_bars_them_until_listed` and
-  `a_cut_voids_open_rebaseline_attempts`. A standalone `DeliveryGap` demand
+  (`admit_rebaseline_page`). A standalone `DeliveryGap` demand
   for a deleted scope with no account demand has no marker to commit its
   removal and stays owed.
 - **Reattach defers walking establishments** (`WalkPolicy::DeferToCutover`):
@@ -472,8 +468,6 @@ the enumeration lacks).
   (`PendingCoverage::absence_proved`): the consumer committed the removal,
   so nothing there is owed. Data at or past the stamp still holds. The
   account demand's clear ignores gaps its own verdict's landing retires.
-  Pinned by `an_absence_proof_retires_only_what_preceded_its_stamp` and
-  `an_empty_discovery_does_not_settle_over_an_unrecorded_gap`.
 
 - **Attachment epoch.** Before a poll or push drive sends its first batch
   carrying live changes for a scope, the writer persists that scope's exposure

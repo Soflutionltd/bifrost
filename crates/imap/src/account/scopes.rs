@@ -180,7 +180,8 @@ fn memberships_for_entry(
 /// Wiring true folder-lifecycle detection (RFC 5465 NOTIFY MAILBOXES, or
 /// periodic LIST diffing) into a dedicated `Created`/`Renamed`/`Deleted`
 /// feed is a feature, not a bug fix, and is deferred. See `reference/imap.md`
-/// "Folder lifecycle" and `reference/sync.md` scope-lifecycle.
+/// "Folder lifecycle" and `reference/sync/stream.md` "Multiplexer" (scope
+/// lifecycle).
 pub(crate) fn scope_lifecycle_stream(
     account: ImapAccount,
 ) -> bifrost_types::AccountStream<bifrost_types::ScopeLifecycleEvent> {

@@ -834,7 +834,7 @@ pub struct IdentityGeneration(pub Vec<u8>);
 /// write is checked against. The sweep is destructive, so only the engine's
 /// establishment authority may emit it; an inventory page's `identity` stamp
 /// is evidence of which selection supplied the page and confers no such
-/// authority. `reference/sync.md` ("Identity generations") states the
+/// authority. `reference/sync/stream.md` ("Identity generations") states the
 /// consumer contract and what the engine emits today.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MembershipGeneration {
@@ -873,7 +873,7 @@ pub enum Change {
     /// freshness; it never clears a pending invalidation from elsewhere. `fingerprint.flags_hash` is a comparison value, not flag
     /// state. Any edge write from `memberships` honours the membership's
     /// installed identity generation like every other edge write.
-    /// `reference/sync.md` ("Inventory entries") states the full contract.
+    /// `reference/sync/stream.md` ("Inventory entries") states the full contract.
     Inventory(InventoryEntry),
     /// Engine-issued consumer sweep markers. Providers yield neither these
     /// markers nor inventory entries from `changes_stream`.

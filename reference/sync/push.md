@@ -74,8 +74,7 @@ under a hold until the generation changes or 30 seconds elapse; the stored
 generation, rather than a bare watch wake, decides whether it changed. It is
 the generation of the incarnation the failing drive ran on, not the watch read
 after the hand-off, so a reattach landing during the hand-off releases the hold
-at once (pinned by
-`a_reattach_during_the_failing_drive_releases_the_hold_at_once`). Ready
+at once. Ready
 work sweeps before the task waits, so resuming needs no additional hint.
 Parked, deleted and refused scopes discharge their work rather than spin.
 Account errors from drives enter the same recovery path as stream terminations.
@@ -96,8 +95,8 @@ that push failed while polling stays in place, not that the unit is never
 retried. A terminal SESSION failure parks the lane, Connection and
 Registration alike (health reads `Parked` before the warning is sent):
 Terminal is the classification that means no automatic retry, and a
-Registration lane that re-ran on backoff re-sent a refused credential or
-permission request at its own cadence for the life of the generation. A
+Registration lane re-run on backoff would re-send a refused credential or
+permission request for the life of the generation. A
 terminal UNIT failure (a Graph renewal pass failing one registration, which
 reports `UnitFailed` and ends `Incomplete`) does not park: the owner keeps
 that registration out of renewal, and the lane backs off and reruns so
@@ -105,8 +104,8 @@ healthy siblings keep renewing. A parked lane broadcasts once and stays parked
 until an engine topology bump or a generation change wakes it,
 except a `ProxyCredentialsRejected` park, which only the generation ends: a
 topology change cannot repair a proxy refusing the user's credentials (they
-live in the `Net`, fixed at construction), and each topology wake re-sent the
-rejected password. The park itself is one per generation; the latch that stops
+live in the `Net`, fixed at construction), and each topology wake would
+re-send the rejected password. The park itself is one per generation; the latch that stops
 a replacement generation, a Registration lane rerun or the orphan teardown
 retrier from re-sending a CONNECT-refused password lives in the `Net` they
 share (reference/net.md, "Proxy routing and upgrades"), so a reused injected
@@ -153,10 +152,9 @@ bumps topology when it ends, whatever the provider answered, including on
 cancellation, and so do the detach and detach-race delete tasks. The orphan
 teardown timer is the exception: it bumps only after a delete the provider
 confirmed and the registry settled. A refused or timed-out timer delete
-changes nothing a parked lane could benefit from, and bumping on it reopened a
-lane parked on a terminal refusal (a revoked permission, say) once per timer
-interval while an orphan stood, re-sending the refused request and
-re-broadcasting `PushDegraded`. An enterprise user who has been told push
+changes nothing a parked lane could benefit from; bumping on it would reopen a
+lane parked on a terminal refusal once per timer interval, re-sending the
+refused request and re-broadcasting `PushDegraded`. An enterprise user who has been told push
 failed expects that to stay reported until something changes, not to be
 re-notified on a timer. Maintenance sessions receive a gate that rechecks
 account holds before each request.
@@ -236,8 +234,7 @@ are owned meanwhile by a spawned task that also holds the reopen guard, so a
 caller dropping the future loses nothing and releases no lock early. One
 `detach_timeout` bounds the batch, which is what bounds how long a wedged
 provider delete holds off a reattach, a subscribe or a detach waiting on the
-lock. Pinned by `a_dropped_unsubscribe_still_deletes_every_taken_subscription`.
-It cannot certify a teardown while the registry's push debt holds anything
+lock. It cannot certify a teardown while the registry's push debt holds anything
 beyond its own rows (an engine ask not yet answered, a late handle still being
 deleted, a lost ask, a stranded handle): it then answers
 `Error::PushTeardownUnconfirmed`, with no refusal of its own, even when it had
@@ -286,8 +283,7 @@ is settled by any `Ok` answer and returns to ordinary intent, and a scope an
 installed `desired` row accepted, or a later `subscribe_push` accepted, is
 never owed; `take` clears it with intent. Any other abort on that attempt can
 still pause. The public `SyncEngine::reattach` is one attempt and aborts on a
-hintless push fault. Pinned by
-`a_persistent_recreate_fault_degrades_the_final_restart_attempt`.
+hintless push fault.
 
 A RECREATE refusal that names a pending server wait (the deadline the ask task
 anchored when it observed the refusal, operation-local and synthesized throttle
@@ -303,8 +299,6 @@ wrote its holds into the throttle bucket, where
 account-wide and shared-budget keys still pace the work that spends them.
 Old-side DELETE refusals likewise record shared holds at the call and keep
 pending retry deadlines with the affected handles, outside repair pacing.
-Pinned by `a_recreate_refused_with_a_long_hold_commits_degraded_and_is_re_asked_after_it`
-and `a_held_old_delete_is_carried_without_spending_repair_allowance`.
 
 The reopen then asks, best effort, for the rest of the intent: an `Err` there
 is logged, never fails the reopen, and the scopes stay polled and are asked
@@ -377,7 +371,6 @@ detach-and-attach cycle; an ask that finds the slot held is not sent. The slot
 is `PushAskAdmission`, one per id for the engine's lifetime
 (`SyncEngine::push_admissions`), shared by each attachment's registry; debt and
 teardown accounting stay with the registry of the attachment that asked.
-Pinned by `an_unanswered_ask_holds_off_the_next_attachment_of_the_same_id`.
 
 Every engine ask, `subscribe_push` and a reopen's RECREATE and RETRY alike,
 is also refused, before the provider is asked, while a hold is pending on the
@@ -404,12 +397,6 @@ the repaired scope's keys and the account-wide hold before the replacement
 opens, so a budget held after that (by a sibling account, this account's
 polling, or a late refusal) would otherwise be spent. The check is at
 admission; a hold recorded between it and the provider call is not seen.
-Pinned by `a_retry_inside_a_refusals_hold_is_told_to_wait`,
-`a_refusal_after_detach_holds_off_the_next_attachment`,
-`a_budget_refusal_after_detach_holds_off_the_next_attachment`,
-`a_refusal_on_one_budget_does_not_hold_an_ask_spending_another`,
-`a_sibling_budget_hold_refuses_only_a_registration_that_declares_it` and
-`a_reopen_does_not_send_its_recreate_ask_into_a_registration_budget_hold`.
 
 What a stalled ask does to its caller:
 
@@ -418,20 +405,17 @@ What a stalled ask does to its caller:
   budgeted attempt, which degrades exactly as for a push fault (the
   recreate scopes owed, `PushDegraded` with no provider error attached). An
   enterprise user whose live updates are stuck still expects mail to keep
-  arriving. Pinned by
-  `an_unanswered_recreate_ask_bounds_the_reopen_and_is_settled_before_the_close`.
+  arriving.
 - A RECREATE ask that could not start because an earlier ask holds the slot
   (`Backpressure`) degrades the same way on EVERY attempt, the public
   `SyncEngine::reattach` included. It says nothing against the replacement,
   and only the earlier ask's settlement frees the slot, which no reopen
-  hastens: aborting threw away a replacement that opened, discovered and
-  established, and failed every manual reattach until that ask answered.
-  Aborting only a restart's earlier attempts was rejected as well: they abort
-  before the old account's push teardown runs, so a first teardown refusal
-  would land on the final attempt and pause an account an earlier attempt
-  could have committed with the refused handle carried as an orphan. Pinned
-  by `a_stalled_recreate_ask_holds_the_slot_and_the_next_attempt_degrades`
-  and `a_public_reattach_behind_a_held_ask_slot_commits_degraded`.
+  hastens: aborting would throw away a replacement that opened, discovered
+  and established, and fail every manual reattach until that ask answered.
+  Earlier attempts of a restart degrade too and proceed to the old account's
+  push teardown. Were they to abort before it, the first teardown refusal
+  would arrive on the final attempt and pause an account that an earlier
+  attempt could have committed with the refused handle carried as an orphan.
 - A RECREATE ask withheld by a pending hold on its registration (`Held`)
   also degrades on EVERY attempt, for the same reason: the hold says nothing
   about the replacement. Waiting it out at the ask would hold the reopen lock
@@ -439,8 +423,7 @@ What a stalled ask does to its caller:
   recovery and spend the restart budget and repair allowance on a push-only
   budget. An enterprise user expects mail to keep arriving through a
   reconnect while live updates wait. Push re-admission asks for the owed
-  scopes once the hold is over (above). Pinned by
-  `a_reopen_does_not_send_its_recreate_ask_into_a_registration_budget_hold`.
+  scopes once the hold is over (above).
 - The RETRY ask is skipped and the reopen goes on, as for a fault, and so is
   a RETRY ask withheld by a hold on its own declared keys. RETRY is skipped
   outright whenever RECREATE degraded, even if it would spend a different
@@ -450,8 +433,7 @@ What a stalled ask does to its caller:
   `Backpressure` when another ask holds the slot and nothing was sent,
   `Held { wait }` when a pending hold refused it and nothing was sent, or
   `Panicked`), or `Error::AccountNotAttached` when the account was detaching
-  by then; no intent is recorded either way. Pinned by
-  `an_unanswered_subscribe_is_bounded_never_recorded_and_deleted_late`.
+  by then; no intent is recorded either way.
 
 Where an abandoned ask's late handle is deleted depends on where its issuer
 went. Before a swap the replacement is the issuer and the account owed the
@@ -497,9 +479,7 @@ touch the dead writer channel and abort - so unguarded it would run to
 completion, swap the replacement into the orphaned slot, and close the
 already-closed previous handle, leaving the replacement connection with no
 owner and never closed. Such a reattach closes its replacement instead. The
-public entry reports `AccountNotAttached`; `restart_account` simply stops.
-Pinned by
-`a_reattach_racing_detach_closes_its_replacement_instead_of_leaking_it`.
+public entry reports `AccountNotAttached`; `restart_account` stops.
 
 That property is structural rather than remembered. `open_replacement`
 is the single acquisition site for an open/swap, taking the guard after
@@ -532,9 +512,7 @@ would be judged against the boundary the pause just flipped; the repair therefor
 runs them on `SyncControl::admitted_by(&activity)`, a clone whose registrations
 succeed because the guard it was derived from is still counted. The handle is
 passed whole, not dropped, because the inventory walk also publishes its
-checkpoints through it. Pinned by
-`a_repair_reaching_a_paused_account_leaves_the_scope_for_the_poll_to_re_raise`
-and `a_pause_landing_mid_repair_waits_for_it_instead_of_stranding_the_scope`.
+checkpoints through it.
 
 Schema recovery follows the same discipline for the whole account: it registers
 activity before touching anything, declines outright on a paused account, and
@@ -562,18 +540,11 @@ the old incarnation's scope map (the replacement may not discover those
 scopes), owing the replacement's registered scopes, while the replacement's
 staged walks see the account fence and hand themselves off. Until it runs the
 replacement may serve the surviving rows; the committed clear's destructive
-topology marker then tells the consumer to rebuild. Pinned by
-`a_parked_observation_of_a_replaced_incarnation_is_discarded`,
-`an_unfinished_clear_survives_a_cutover_until_a_clear_commits` and
-`a_discharged_unfinished_clear_lends_no_authority_to_a_later_park`. If another pause declines only the establishments of
-an already completed reset, those entries park as incarnation-bound scope
-repairs. The timer re-offers establishment after 30 seconds once the account
-is running. The retry skips both the account clear and the per-scope reset.
-Pinned by
-`schema_recovery_reaching_a_paused_account_deletes_nothing_and_runs_after_resume`,
-`a_pause_landing_mid_schema_recovery_waits_for_it_instead_of_stranding_scopes`,
-`a_schema_reset_whose_clear_keeps_failing_pauses_and_owes_its_scopes` and
-`a_parked_schema_reset_after_a_completed_one_only_establishes`.
+topology marker then tells the consumer to rebuild. If another pause
+declines only the establishments of an already completed reset, those entries
+park as incarnation-bound scope repairs. The timer re-offers establishment
+after 30 seconds once the account is running, skipping both the account clear
+and the per-scope reset.
 
 A `Created` lifecycle scope, a deferred inventory scope, or a scope a strategy
 downgrade's replacement left cursorless has no cursor, so a repair declined
@@ -630,13 +601,7 @@ attribution. A capability downgrade is announced when its
 restart passes its recheck under the scope's owner, or when a cursorless scope's obligation is parked, since
 the parked restart that runs after resume announces nothing; a registered
 scope declined or deferred is announced by the repair its poll's re-raise
-runs. Pinned by `an_unattributed_downgrade_tail_declines_after_a_later_replacement`,
-`a_downgrade_tail_spares_a_scope_replaced_within_its_generation`,
-`a_downgrade_tail_does_not_establish_a_scope_quarantined_since`,
-`an_absent_tail_repair_leaves_a_cursor_installed_since_alone`,
-`an_exhausted_downgrade_is_not_announced`,
-`a_stale_downgrade_pays_no_hold_and_pauses_nothing` and
-`a_declined_capability_downgrade_of_a_cursorless_scope_parks_and_announces`.)
+runs.)
 The dispatch returns it as a follow-up, and the reopen
 listener (directly, or through `AccountSlot::recover`, which the
 deferred-inventory worker also dispatches through) parks it in the slot's `DeferredScopeRepairs` with
@@ -660,13 +625,6 @@ deletion's `unpark` protect deletions preceding the park; the epoch
 additionally protects a deletion the provider retired before its
 `ScopeDeleted` was dispatched. Tasks leave through the shutdown token, so
 detach never waits on one.
-Pinned by `a_created_scope_declined_under_a_pause_is_established_after_resume`,
-`a_scope_created_request_leaves_a_registered_cursor_alone`,
-`a_parked_scope_is_dropped_by_detach`,
-`establish_if_absent_skips_a_registered_or_deleted_scope`,
-`a_downgrade_tail_declined_under_a_pause_parks_a_cursorless_scope`,
-`a_park_claim_under_a_replaced_revision_takes_nothing` and
-`a_quarantine_revokes_a_reader_wait_and_its_queued_wake`.
 
 **Undelivered establishment waits for a reader.** A supervisor establishment
 (scope creation, a scoped restart or repair, a parked capacity retry, or the
@@ -685,15 +643,14 @@ are kept; a resume that finds an unserved `Restart` pending from this
 incarnation and schema-clear era still owes the reset, and one owed by a schema
 clear stays establishment-only. A walk whose own in-loop reset committed
 resumes its row and inherits nothing. The reader park replaces whatever older
-obligation is pending for the scope. Pinned by
-`an_undelivered_establishment_waits_for_a_reader_without_spending_retries`.
+obligation is pending for the scope.
 A reattach runs no walk at all: it defers every walking establishment behind
 the cutover's Topology marker ("Topology markers" ([rebaseline.md](rebaseline.md))), and the deferred-inventory
 worker it starts after the commit waits for a reader before it walks, so a
 missing reader neither fails the attempt (which would spend the account
 restart budget and could pause the account) nor spends a walk. A restaged
 reader wait remains for a walk whose purge failed or a scope another path
-left cursorless. Pinned by `a_reattach_stages_a_walk_that_reached_no_reader`.
+left cursorless.
 
 **A schema clear takes the parked obligations it serves.** Once its clear
 commits, and before it establishes anything, `handle_schema_incompatible`
@@ -707,9 +664,7 @@ scopes and the dispatch's own, so a reattach that discards that map (an
 observation of one incarnation) loses no obligation bound to none. The reopen
 lock is held from before the clear through the take, so no wake claims an
 entry in between. A taken reader wait is walked once after the clear and parks
-for a reader again if it still reaches nobody. Pinned by
-`a_schema_clear_absorbs_a_parked_restart` and
-`an_exhausted_schema_clear_leaves_parked_obligations_in_the_scope_table`.
+for a reader again if it still reaches nobody.
 
 A parked scope wake that reaches the listener while a clear is still pending
 for the installed incarnation (its `SchemaReset` wake not yet dispatched, as
@@ -723,8 +678,7 @@ folder. The entry is not joined to the clear's owed map
 (`DeferredSchemaReset::adopt`), because that map is an observation of one
 incarnation and a reattach discards it; left in the scope table, the
 obligation keeps its own incarnation binding. A wake of a replaced incarnation
-is not yielded; its claim declines it. Pinned by
-`a_parked_scope_wake_yields_to_a_pending_schema_clear`.
+is not yielded; its claim declines it.
 
 The one-shot establishments yield the same way, in the bodies they all funnel
 through: `establish_if_absent` (a provider `ScopeCreated`, both discovery
@@ -753,12 +707,9 @@ captures the completed-clear count before the read or walk that produced
 listener yields to a current same-epoch park or offers establishment against
 the cleared state. A new condemnation still requires its purge. Users keep
 pages rebuilt after the clear, and cursorless scopes the clear did not know
-about can still fill in. Pinned by
-`one_shot_establishments_yield_to_a_pending_schema_clear` and the
-cursorless recovery tests.
+about can still fill in.
 
-Two entry points sit one layer apart and their names read as near
-anagrams of each other, so it is worth naming the difference:
+Two entry points sit one layer apart:
 `Account::push_unsubscribe(handle)` is the protocol-crate trait method
 and destroys ONE subscription; `SyncEngine::unsubscribe_push(account)`
 is the engine method that takes the account's registry records and
@@ -787,18 +738,12 @@ push phase, which already answered `PushTeardownUnconfirmed`.
 
 The other intent has its own door: `SyncEngine::detach_with_teardown`, so a
 consumer that is done with the account states it once rather than remembering
-a call inside a window that closes silently. It is an explicit opt-in that
-leaves plain `detach` unchanged: unconditional teardown would break the
-queue-for-later pattern silently, and a warning alone would leave the consumer
-with nothing to act on.
+a call inside a window that closes silently. Plain `detach` stays unchanged.
 
-It is one slot-owned transition, not `unsubscribe_push` followed by `detach`.
-Composed that way it would look the id up twice: a plain detach could retire
-the slot while the unsubscribe was parked in a provider delete, a same-id
-attach could install a successor, and the trailing detach would remove the
-successor; and the unsubscribe would release the reopen lock before detach
-claimed the slot, so a subscribe or reattach could install coverage that
-detach then stranded. Instead the slot is claimed and `begin` seals the registry first, and the deletes run
+It is one slot-owned transition, not `unsubscribe_push` followed by `detach`:
+composed, it would look the id up twice (so a trailing detach could remove a
+same-id successor) and release the reopen lock between the two (so a
+subscribe or reattach could install coverage detach then stranded). The slot is claimed and `begin` seals the registry first, and the deletes run
 inside the owned teardown, after the writer phase, holding the reopen lock the
 close phase takes, and before the close. `subscribe_push` and
 `unsubscribe_push` both refuse once they see the cancelled shutdown under that
@@ -814,8 +759,7 @@ counted, a cleanup delete still unanswered at the deadline is unconfirmed, and
 one that confirms in time costs nothing. An ask still unanswered, or one whose
 outcome is lost, is not a handle and is not counted in `known`, but the
 teardown cannot be certified while either exists, so it is reported
-unconfirmed even with `known` at zero. Pinned by
-`a_departure_reports_an_unanswered_subscribe_as_unconfirmed`. If a
+unconfirmed even with `known` at zero. If a
 reattach held the reopen lock past its budget, no delete is attempted, because
 the registry and `current` may straddle its swap and a handle paired with the
 wrong connection is a silent no-op on IMAP and JMAP; the caller is always told
@@ -829,11 +773,7 @@ budget on this path only, and a refusal does not stop the loop.
 The account is detached whatever the teardown's outcome. The first provider
 refusal is returned as `Error::Account`; otherwise a delete that timed out,
 panicked or never started, a skipped teardown, or a stranded tally is
-`Error::PushTeardownUnconfirmed`. Pinned by
-`detach_with_teardown_tears_push_subscriptions_down_before_detaching` and
-`a_detach_racing_a_parked_teardown_finds_the_slot_already_claimed`, beside
-`detach_drops_push_records_so_a_reattach_cannot_reuse_dead_handles`, which
-pins that plain `detach` still does not tear down.
+`Error::PushTeardownUnconfirmed`.
 
 Permanent removal has a third door: `SyncEngine::remove_account` detaches
 and then calls the slot factory's `AccountFactory::forget_account`, so state a
@@ -855,10 +795,6 @@ it. If a reopen still holds the lock after a further `detach_timeout`, the
 call answers with the push phase's result and the forget runs when the lock yields,
 the id staying reserved until then. A panicking hook is reported as an error
 rather than stranding the reservation. `AccountNotAttached` forgets nothing.
-Pinned by `detach_keeps_factory_state_and_removal_forgets_it_once`,
-`removal_forgets_only_after_a_held_reopen_lock_yields`,
-`removal_deletes_push_subscriptions_before_close_and_forget` and
-`a_refused_delete_is_reported_and_the_account_is_still_forgotten`.
 
 Two races with detach DO tear down, because what they would otherwise leave is
 a live subscription no handle anywhere names:

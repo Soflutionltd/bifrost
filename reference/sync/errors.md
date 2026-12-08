@@ -152,8 +152,7 @@ re-offer on the capacity recheck (a `Restart` condemns under the scope's owner
 first) instead of terminating, while the scope is still cursorless at its
 entry epoch and fence: a local store failure says nothing about the provider,
 and an enterprise user expects the folder back once the disk recovers, not
-an empty folder until restart. Pinned by
-`a_repair_spent_on_the_checkpoint_store_parks_instead_of_terminating`. After
+an empty folder until restart. After
 the budget is spent (or short-circuited terminal) the engine
 broadcasts `SyncEvent::Terminated(last_error)` for the affected
 scope (per-scope re-establishment) or for the account
@@ -181,13 +180,7 @@ handle) exhausts as `PushUnsubscribe` with
 `OperatorOverrideReason::PushTeardownRetryBudgetExhausted`, one aborted by the
 RECREATE ask (a fault or no answer; a held ask slot degrades instead) as `PushSubscribe` with
 `PushRecreateRetryBudgetExhausted`, and every other failure as
-`EstablishCursor` with `EstablishRetryBudgetExhausted`. Pinned by
-`account_restart_exhaustion_names_failed_open`,
-`account_restart_exhaustion_names_failed_topology_discovery`,
-`account_restart_exhaustion_names_failed_membership_read`,
-`account_restart_exhaustion_names_the_stalled_checkpoint_store` and
-`a_restart_exhausted_on_an_old_push_teardown_refusal_names_the_teardown`. The
-tail then pauses with
+`EstablishCursor` with `EstablishRetryBudgetExhausted`. The tail then pauses with
 `PauseReason::RetryBudgetExhausted`. Before it publishes anything it takes the
 reopen lock and rechecks the request (stamp, scope attribution, and for an
 unstamped request the generation installed when the restart began), as the
@@ -204,9 +197,7 @@ give-ups and by an operator-override pause a walk raised) it is parked as a
 (a parked obligation, a pending clear it then joins, a cursor, a deletion) or
 its fence moved. `Resume`, not `Restart`: a failed restart is no evidence
 against the walk's acknowledged progress. An enterprise user who resumes the
-account expects the interrupted folder to fill in. Pinned by
-`a_walk_restart_that_exhausts_its_budget_keeps_the_scope_for_resume`.
-Account exhaustion then publishes
+account expects the interrupted folder to fill in. Account exhaustion then publishes
 `AccountControl::Pause(PauseReason::RetryBudgetExhausted)` and
 flips the boundary to `Pause` so workers park, unless detach has already
 published `Stop`. Auto-pause and `resume_account` preserve `Stop` atomically,
@@ -215,11 +206,7 @@ still see teardown rather than wait indefinitely for an acknowledgement.
 Consumers subscribe
 to the per-account `AccountControl` broadcast via
 `SyncEngine::account_control_stream` and flip back via
-`SyncEngine::resume_account`. The account-wide shape is pinned
-end-to-end by
-`tests/supervisor_restart_budget.rs::three_failed_reopens_terminate_and_pause_the_account`,
-which runs under paused time so the recorded per-attempt open instants
-exercise the bounded reopen schedule under the shared jitter envelope.
+`SyncEngine::resume_account`.
 
 `EngineDirective::OperatorOverrideRequired { reason }` auto-pauses
 the account with `PauseReason::OperatorOverrideRequired` and emits
@@ -265,7 +252,7 @@ that every observed HTTP throttle pauses all work sharing an engine budget.
 
 **Scope pacing.** A server hint that names no throttle key - a
 `503 Retry-After`, a hinted plain 5xx, a throttle lifted to no key - records
-nothing in this bucket. Because net now hands such waits up instead of sleeping
+nothing in this bucket. Because net hands such waits up instead of sleeping
 them, a failed scope drive records the hint on the scope itself
 (`CursorRegistry::pace_scope_for_drive`, from `recovery::scope_retry_deadline`)
 while it still holds the scope's drive lease, fenced by the drive's generation
@@ -308,9 +295,7 @@ observed hold for the pinned account and scope ends, and at least the capacity
 recheck: an enterprise user whose server throttled the client expects the
 folder to fill in once the throttle lifts, not to stay empty until the next
 restart. An unserved `Restart` already parked at that epoch is kept, with its
-wake moved behind the hold, since a restart purges before it paces. Pinned by
-`a_wait_allowance_spent_on_a_hold_parks_the_scope_until_it_ends` and
-`a_hold_park_moves_a_pending_restart_behind_the_hold`. Restart retries keep the failed
+wake moved behind the hold, since a restart purges before it paces. Restart retries keep the failed
 scope's declared keys and local deadline and wait before opening another
 replacement; replacement establishment asks the replacement account for its
 declarations. Recovery repairs resolve an absolute hint once
