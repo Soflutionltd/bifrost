@@ -577,6 +577,11 @@ when no structured components were submitted. Create and update refuse the
 whole payload before I/O with `field_violations` for unsupported postal labels,
 competing primaries, or a raw-photo set or clear. An Outlook user copying a
 contact can resolve the exact fields that the destination cannot preserve.
+`contact_create_preflight` answers that refusal without the write: the same
+Account-level `route_container` the create takes (so an unheld share or a
+missing contacts family refuses alike), then `prepare_create`, with no request.
+Card reads project media as `photo_url` and never fetch bytes, so `photo` is
+`ContactPhotoState::NotRead`.
 
 The sync request helpers take capability-scoped `Account<C>` / `Client`.
 
@@ -990,13 +995,13 @@ address and refuses ambiguous matches. A match keeps its participant ID,
 can edit the list without breaking later replies. Omitted projected
 attendees are removed. The organizer and participants without a projected
 email stay on the event, and each new attendee receives a key unused in the
-stored map. A matched attendee can keep an unknown participation status when
-the stored participant also projects as unknown. The patch preserves the
-stored field, allowing an Outlook user to edit another invitee without
-inventing a reply. Create, new attendees on update, and status changes
-require a known status.
+stored map. A matched attendee can keep an unknown role or participation
+status when the corresponding stored field also projects as unknown. The
+patch preserves that field so an Outlook user can edit another invitee
+without inventing a role or reply. Create and new attendees on update
+require a known role and status. Changing either field requires a known value.
 
-RSVP resolves authenticated email aliases from Basic credentials and RFC 9670 Principal/get when available, then patches the matching participant's `participationStatus` by dotted path; without a known email it falls back to the single non-owner attendee, and ambiguous events return unsupported. Shared attendees write `expectReply: true`; `ROLE` / `CUTYPE` information represented by the shared attendee role maps through JSCalendar roles. Unknown outbound shared roles and unknown enabled inbound JSCalendar roles or participation status strings return `Unsupported`. If the server lacks the relevant capability, flags are false and calls return JMAP-stamped `Unsupported`.
+RSVP resolves authenticated email aliases from Basic credentials and RFC 9670 Principal/get when available, then patches the matching participant's `participationStatus` by dotted path; without a known email it falls back to the single non-owner attendee, and ambiguous events return unsupported. Shared attendees write `expectReply: true`; `ROLE` / `CUTYPE` information represented by the shared attendee role maps through JSCalendar roles. Unknown enabled inbound JSCalendar roles or unknown participation status strings return `Unsupported`. If the server lacks the relevant capability, flags are false and calls return JMAP-stamped `Unsupported`.
 
 ## Error model
 
@@ -2411,9 +2416,11 @@ Hydration buckets ids by registry route so one Email/get cannot mix accounts.
 Blob and raw-message reads select one slot for both the Email/get and download
 legs. Single-message and thread hydration use the same registry lookup and
 qualify returned message, thread, container and attachment ids with the owning
-account. Thread-keyed mutations also select that slot before expanding the
-thread; delete_thread qualifies its resolved Trash id with the routed account
-before comparing owners or deciding to expunge.
+account. Hydration treats an empty native `threadId` as no thread before
+qualification, so an Outlook user opening a lone search match sees a message
+without a conversation. Thread-keyed mutations also select that slot before
+expanding the thread; delete_thread qualifies its resolved Trash id with the
+routed account before comparing owners or deciding to expunge.
 
 Discovery reads seeded scopes and owner memberships directly from slots, with
 Email then Mailbox first when seeded, followed by shared accounts in lexical

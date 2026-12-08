@@ -4034,6 +4034,43 @@ async fn series_attendee_edit_preserves_missing_status() {
 }
 
 #[test]
+fn series_attendee_edit_preserves_missing_role() {
+    for roles in [None, Some(json!({"attendee": false, "extension": false}))] {
+        let mut stored = Map::new();
+        let mut retained = json!({"email": "retained@example.test"});
+        if let Some(roles) = roles {
+            retained["roles"] = roles;
+        }
+        stored.insert("p1".into(), retained);
+        stored.insert(
+            "p2".into(),
+            json!({"email": "edited@example.test", "roles": {"attendee": true}}),
+        );
+        let mut projected = attendees(Some(&stored)).unwrap();
+        assert_eq!(projected[0].role, AttendeeRole::Unknown);
+        projected[1].name = Some("Guest".into());
+
+        let edited = reconcile_participants(Some(&stored), &projected).unwrap();
+        assert_eq!(edited["p1"], stored["p1"]);
+        assert_eq!(edited["p2"]["name"], "Guest");
+
+        projected[0].email = "new@example.test".into();
+        projected[0].status = RsvpStatus::NeedsAction;
+        assert_eq!(
+            reconcile_participants(Some(&stored), &projected),
+            Err("JMAP cannot serialize an unknown attendee role")
+        );
+
+        projected.remove(0);
+        projected[0].role = AttendeeRole::Unknown;
+        assert_eq!(
+            reconcile_participants(Some(&stored), &projected),
+            Err("JMAP cannot serialize an unknown attendee role")
+        );
+    }
+}
+
+#[test]
 fn mailto_only_attendees_project_and_can_be_edited_or_removed() {
     let stored = serde_json::from_value(json!({
         "attendee": {

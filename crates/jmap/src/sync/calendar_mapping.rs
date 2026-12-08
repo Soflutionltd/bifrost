@@ -1310,9 +1310,6 @@ pub(super) fn reconcile_participants(
     let mut participants = Map::new();
     let mut next_key = 0_usize;
     for attendee in attendees {
-        if attendee.role == AttendeeRole::Unknown {
-            return Err("JMAP cannot serialize an unknown attendee role");
-        }
         let calendar_address = mailto_calendar_address(&attendee.email);
         let mut matches = stored.iter().filter_map(|(key, value)| {
             let entry = value.as_object()?;
@@ -1332,6 +1329,12 @@ pub(super) fn reconcile_participants(
         if let Some((key, stored_entry)) = matches.next() {
             if matches.next().is_some() || participants.contains_key(key) {
                 return Err("JMAP attendee edit matches an ambiguous stored participant");
+            }
+            // Outlook users expect to edit invitees without inventing a role
+            // for a retained participant whose stored role projects as unknown.
+            let role_changed = attendee_role(stored_entry.get("roles")) != Ok(attendee.role);
+            if role_changed && attendee.role == AttendeeRole::Unknown {
+                return Err("JMAP cannot serialize an unknown attendee role");
             }
             let mut entry = stored_entry.clone();
             if let Some(name) = &attendee.name {
@@ -1353,7 +1356,7 @@ pub(super) fn reconcile_participants(
                 );
             }
             if !is_owner(stored_entry)
-                && attendee_role(entry.get("roles")) != Ok(attendee.role)
+                && role_changed
                 && let Some(mut roles) = roles_from_attendee(attendee.role)
             {
                 if let Some(stored_roles) = entry.get("roles").and_then(Value::as_object) {
@@ -1370,6 +1373,9 @@ pub(super) fn reconcile_participants(
             }
             participants.insert(key.clone(), Value::Object(entry));
         } else {
+            if attendee.role == AttendeeRole::Unknown {
+                return Err("JMAP cannot serialize an unknown attendee role");
+            }
             if attendee.status == RsvpStatus::Unknown {
                 return Err("JMAP cannot serialize an unknown participation status");
             }
