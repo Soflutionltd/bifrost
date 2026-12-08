@@ -696,12 +696,25 @@ fn reconcile_partitioned_responses(
             outcomes.push(ItemOutcome::Failed(BatchFailure::new(batch_id, error)));
             continue;
         };
-        // A FlagsOnly success must carry the whole flag state. A body that
-        // fails validation is not trusted for the etag the next `If-Match`
-        // would send either, so the check runs before the harvest below.
-        if matches!(projection, Projection::FlagsOnly)
-            && let Err((kind, detail)) = validate_flags_value(&body)
-        {
+        // Only the requested message can supply flags, metadata or an
+        // If-Match validator. The batch index identifies the leg, not its body.
+        let requested = super::foreign::parse_message_id(&id);
+        let body_id = super::wire_item::GraphItem::decode(&body).id;
+        let validation = if !body_id.is_some_and(|native| {
+            native == requested.native_id() && super::foreign::valid_rest_mail_native(native)
+        }) {
+            Err((
+                bifrost_types::ProtocolErrorKind::ContractViolation,
+                "batch body does not identify the requested message",
+            ))
+        } else if projection == Projection::FlagsOnly {
+            // A FlagsOnly success must carry the whole flag state before
+            // the validator can be used to guard a subsequent write.
+            validate_flags_value(&body)
+        } else {
+            Ok(())
+        };
+        if let Err((kind, detail)) = validation {
             let error = super::graph_error::protocol_violation(
                 kind,
                 AccountOperation::Hydrate,
@@ -709,7 +722,7 @@ fn reconcile_partitioned_responses(
                     id: (id.0.clone()).into(),
                 }),
                 bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Acknowledged),
-                format!("Graph FlagsOnly hydration for {}: {detail}", id.0),
+                detail,
             );
             outcomes.push(ItemOutcome::Failed(BatchFailure::new(batch_id, error)));
             continue;
@@ -796,21 +809,27 @@ fn hydrated_from_value(id: ObjectId, value: &Value, projection: Projection) -> H
 /// the `Metadata` projection and the body-bearing projections that A3
 /// degrades to metadata (the real body path is `open_raw_rfc822`).
 fn metadata_or_flags(id: &ObjectId, value: &Value) -> HydratedObjectKind {
-    let folder = super::wire_item::GraphItem::decode(value)
+    // Use the requested mailbox to qualify a validated native parent.
+    // Outlook users expect a bad parent to withhold membership, never to
+    // make the message or its conversation appear in a different mailbox.
+    let Some(folder) = super::wire_item::GraphItem::decode(value)
         .parent_folder
-        .unwrap_or_default();
-    let parsed_id = super::foreign::parse_message_id(id);
+        .filter(|folder| super::foreign::valid_rest_mail_native(folder))
+    else {
+        return lenient_flags(value);
+    };
+    let requested = super::foreign::parse_message_id(id);
     let scope = CursorScope::FolderType {
-        folder: match parsed_id.owner() {
-            Some(owner) => super::foreign::encode_foreign(owner, folder),
-            None => FolderId(folder.to_string()),
-        },
+        folder: FolderId(super::foreign::qualify_with_owner(
+            requested.owner(),
+            folder,
+        )),
         ty: ObjectType::Email,
     };
     inventory_entry_from_value(&scope, value).map_or_else(
         || lenient_flags(value),
         |mut entry| {
-            if let Some(owner) = parsed_id.owner() {
+            if let Some(owner) = requested.owner() {
                 entry
                     .memberships
                     .push(MembershipScope::Owner(bifrost_types::PrincipalId(
@@ -1144,6 +1163,66 @@ mod tests {
             headers: None,
             body: Some(json!({ "id": message_id, "parentFolderId": "inbox" })),
             received: tokio::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn rest_hydration_rejects_an_uncorrelated_body_before_harvesting_etags() {
+        let ids = [
+            ObjectId("m0".into()),
+            ObjectId("shared@example.com\u{1f}m1".into()),
+            ObjectId("m2".into()),
+        ];
+        for projection in [Projection::Metadata, Projection::FlagsOnly] {
+            let response = |index: &str, body_id: Option<&str>| {
+                let mut item = ok_response(index, "unused");
+                let mut body = json!({
+                    "parentFolderId": "inbox",
+                    "isRead": true,
+                    "flag": {"flagStatus": "flagged"},
+                    "categories": [],
+                    "changeKey": format!("CK{index}"),
+                });
+                if let Some(body_id) = body_id {
+                    body["id"] = json!(body_id);
+                }
+                item.body = Some(body);
+                item
+            };
+            let mut outcomes = Vec::new();
+            let etags = reconcile_hydration_responses(
+                &ids,
+                vec![
+                    response("0", Some("stranger")),
+                    response("1", Some("m1")),
+                    response("2", None),
+                ],
+                projection,
+                &mut outcomes,
+                &|_| None,
+                &[true; 3],
+            );
+
+            assert_eq!(etags.len(), 1);
+            assert_eq!(etags[0].0, ids[1].0);
+            let [
+                ItemOutcome::Failed(wrong),
+                ItemOutcome::Succeeded(matching),
+                ItemOutcome::Failed(missing),
+            ] = outcomes.as_slice()
+            else {
+                panic!("expected two failed legs and one success: {outcomes:?}");
+            };
+            assert_eq!(matching.output.id, ids[1]);
+            for (failure, id) in [(wrong, &ids[0]), (missing, &ids[2])] {
+                assert_eq!(&failure.item, id);
+                assert_eq!(
+                    failure.error.kind(),
+                    &bifrost_types::AccountErrorKind::Protocol(
+                        bifrost_types::ProtocolErrorKind::ContractViolation
+                    )
+                );
+            }
         }
     }
 
@@ -1703,6 +1782,30 @@ mod tests {
     }
 
     #[test]
+    fn rest_hydration_with_an_unroutable_parent_omits_metadata() {
+        for requested in [
+            ObjectId("m1".into()),
+            ObjectId("shared@example.com\u{1f}m1".into()),
+        ] {
+            for parent in ["other@example.com\u{1f}inbox", "folder\u{1e}id", ""] {
+                let value = json!({
+                    "id": "m1",
+                    "conversationId": "thread",
+                    "parentFolderId": parent,
+                    "isRead": true,
+                });
+                let HydratedObjectKind::FlagsOnly { flags, version } =
+                    metadata_or_flags(&requested, &value)
+                else {
+                    panic!("invalid parent projected as metadata: {parent:?}");
+                };
+                assert!(flags.contains("\\seen"));
+                assert_eq!(version, ServerVersion::Unavailable);
+            }
+        }
+    }
+
+    #[test]
     fn flags_only_maps_graph_state_onto_the_canonical_vocabulary() {
         let value = json!({
             "isRead": true,
@@ -1742,8 +1845,8 @@ mod tests {
     #[test]
     fn every_projection_selects_the_parent_folder() {
         // `metadata_or_flags` rebuilds the membership scope from
-        // `parentFolderId`; a projection that omitted it would file every
-        // hydrated message under `FolderId("")`.
+        // `parentFolderId`. A metadata projection needs it to report
+        // folder membership.
         for projection in [
             Projection::FlagsOnly,
             Projection::Metadata,
