@@ -184,8 +184,8 @@ pub(super) fn message_from_ews_item(
         attachments,
         incomplete: false,
         size_bytes: None,
-        in_reply_to: None,
-        references: Vec::new(),
+        in_reply_to: item.threading.in_reply_to.clone(),
+        references: item.threading.references.clone(),
     }
 }
 

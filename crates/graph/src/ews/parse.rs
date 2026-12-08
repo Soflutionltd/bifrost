@@ -17,7 +17,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bifrost_types::DiagnosticText;
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 
 use super::EwsError;
 use super::xml_helpers::{extract_attribute, strip_ns, try_push_general_ref};
@@ -70,12 +70,85 @@ pub(crate) struct EwsItem {
     /// renamed by the parser. EWS omits an empty multi-valued property, so
     /// `Absent` legitimately means "no categories".
     pub(crate) categories: Observed<Vec<String>>,
+    pub(crate) threading: ReplyThreading,
     pub(crate) item_class: String,
     pub(crate) to_recipients: Vec<EwsRecipient>,
     pub(crate) cc_recipients: Vec<EwsRecipient>,
     /// Attachment METADATA only (`GetItem` returns descriptors, never
     /// bytes). The bytes come from a separate `GetAttachment` call.
     pub(crate) attachments: Vec<EwsAttachment>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReplyThreading {
+    pub(crate) message_id: Option<String>,
+    pub(crate) in_reply_to: Option<String>,
+    pub(crate) references: Vec<String>,
+}
+
+#[derive(Default)]
+struct ThreadingEvidence {
+    message_id: Observed<String>,
+    in_reply_to: Observed<String>,
+    references: Observed<String>,
+    property: Option<(Observed<u32>, Observed<String>)>,
+}
+
+impl ThreadingEvidence {
+    fn start(&mut self, local: &str, relative_depth: i32) {
+        if local == "ExtendedProperty" && relative_depth == 1 {
+            self.property = Some((Observed::Absent, Observed::Absent));
+        }
+    }
+
+    fn field_uri(&mut self, element: &BytesStart<'_>, relative_depth: i32) -> Result<(), EwsError> {
+        if relative_depth == 2
+            && let Some((tag, _)) = &mut self.property
+        {
+            let value = if attribute(element, "PropertyType")? == "String" {
+                numeric_property_tag(&attribute(element, "PropertyTag")?)
+            } else {
+                None
+            };
+            tag.record(value);
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, local: &str, relative_depth: i32, value: &str) {
+        if local == "Value"
+            && relative_depth == 2
+            && let Some((_, observed)) = &mut self.property
+        {
+            observed.record((!value.is_empty()).then(|| value.to_owned()));
+        }
+        if local == "ExtendedProperty"
+            && relative_depth == 1
+            && let Some((tag, observed)) = self.property.take()
+        {
+            let destination = match tag {
+                Observed::Value(super::ops::MESSAGE_ID_TAG) => &mut self.message_id,
+                Observed::Value(super::ops::IN_REPLY_TO_TAG) => &mut self.in_reply_to,
+                Observed::Value(super::ops::REFERENCES_TAG) => &mut self.references,
+                _ => return,
+            };
+            destination.record(observed.value().cloned());
+        }
+    }
+
+    fn into_threading(self) -> ReplyThreading {
+        ReplyThreading {
+            message_id: self.message_id.value().cloned(),
+            in_reply_to: self.in_reply_to.value().cloned(),
+            references: self
+                .references
+                .value()
+                .into_iter()
+                .flat_map(|value| value.split_whitespace())
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
 }
 
 /// One flag-bearing item property as the wire carried it.
@@ -644,6 +717,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
     let mut received_at: Option<String> = None;
     let mut body_preview: Option<String> = None;
     let mut flags = FlagEvidence::default();
+    let mut threading = ThreadingEvidence::default();
     let mut item_class = String::new();
 
     loop {
@@ -705,6 +779,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     received_at = None;
                     body_preview = None;
                     flags = FlagEvidence::default();
+                    threading = ThreadingEvidence::default();
                     item_class.clear();
                 }
                 if in_item && local == "From" {
@@ -712,6 +787,10 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                 }
                 if in_item {
                     flags.start(local, depth, item_depth);
+                    threading.start(local, depth - item_depth);
+                    if local == "ExtendedFieldURI" {
+                        threading.field_uri(e, depth - item_depth)?;
+                    }
                 }
                 if in_from && local == "Mailbox" {
                     in_mailbox = true;
@@ -757,6 +836,10 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                 }
                 if in_item {
                     flags.empty(local, depth, item_depth);
+                    if local == "ExtendedFieldURI" {
+                        threading.field_uri(e, depth + 1 - item_depth)?;
+                    }
+                    threading.end(local, depth + 1 - item_depth, "");
                 }
                 if local == "FindItemResponseMessage" {
                     responses += 1;
@@ -797,6 +880,11 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                 }
                 if in_item && !(in_mailbox && in_from) {
                     flags.end(local, depth, item_depth, &buf);
+                    threading.end(
+                        local,
+                        depth - item_depth,
+                        if current_tag == local { trimmed } else { "" },
+                    );
                 }
                 // A row's own `DateTimeReceived` (a direct child of a direct
                 // `Items` row), recorded for every class.
@@ -855,6 +943,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                             is_read: flags.is_read.clone(),
                             flag_status: flags.flag_status.clone(),
                             categories: flags.categories.clone(),
+                            threading: std::mem::take(&mut threading).into_threading(),
                             item_class: default_item_class(&item_class),
                             to_recipients: Vec::new(),
                             cc_recipients: Vec::new(),
@@ -926,6 +1015,7 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
     let mut received_at: Option<String> = None;
     let mut body_html: Option<String> = None;
     let mut flags = FlagEvidence::default();
+    let mut threading = ThreadingEvidence::default();
     // `get_item` names one id, so the answer must carry exactly one
     // top-level item with exactly one direct `ItemId`: a second item or id
     // would let identity come from one element and flags from another.
@@ -981,6 +1071,10 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                 }
                 if in_item && !in_attachments {
                     flags.start(local, depth, item_depth);
+                    threading.start(local, depth - item_depth);
+                    if local == "ExtendedFieldURI" {
+                        threading.field_uri(e, depth - item_depth)?;
+                    }
                 }
                 if in_attachments && is_attachment_tag(local) && current_attachment.is_none() {
                     attachment_depth = depth;
@@ -1064,6 +1158,10 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                 }
                 if in_item && !in_attachments {
                     flags.empty(local, depth, item_depth);
+                    if local == "ExtendedFieldURI" {
+                        threading.field_uri(e, depth + 1 - item_depth)?;
+                    }
+                    threading.end(local, depth + 1 - item_depth, "");
                 }
             }
             Ok(Event::Text(ref e)) => super::push_text(e, &mut buf)
@@ -1129,6 +1227,11 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                         _ => {}
                     }
                     flags.end(local, depth, item_depth, &buf);
+                    threading.end(
+                        local,
+                        depth - item_depth,
+                        if current_tag == local { trimmed } else { "" },
+                    );
                 }
 
                 match local {
@@ -1185,6 +1288,7 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
         is_read: flags.is_read,
         flag_status: flags.flag_status,
         categories: flags.categories,
+        threading: threading.into_threading(),
         item_class: default_item_class(&item_class),
         to_recipients,
         cc_recipients,
@@ -1301,11 +1405,15 @@ fn is_replica_list_tag(tag: &str) -> bool {
 /// `PR_INTERNET_ARTICLE_NUMBER` (`0x0E23`), in any hex spelling EWS
 /// renders or the decimal form.
 fn is_article_number_tag(tag: &str) -> bool {
+    numeric_property_tag(tag) == Some(0x0E23)
+}
+
+fn numeric_property_tag(tag: &str) -> Option<u32> {
     let tag = tag.trim();
     let hex = tag.strip_prefix("0x").or_else(|| tag.strip_prefix("0X"));
     match hex {
-        Some(hex) => u32::from_str_radix(hex, 16) == Ok(0x0E23),
-        None => tag.parse::<u32>() == Ok(0x0E23),
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => tag.parse().ok(),
     }
 }
 

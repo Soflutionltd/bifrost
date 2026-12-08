@@ -1433,6 +1433,7 @@ mod tests {
             is_read: crate::ews::Observed::Value(true),
             flag_status: crate::ews::Observed::Absent,
             categories: crate::ews::Observed::Absent,
+            threading: Default::default(),
             item_class: "IPM.Note".to_string(),
             to_recipients: Vec::new(),
             cc_recipients: Vec::new(),

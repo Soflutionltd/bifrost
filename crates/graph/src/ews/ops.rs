@@ -272,6 +272,24 @@ pub(crate) enum WindowPart {
 /// walk's limit before this fallback existed.
 pub(crate) const ARTICLE_NUMBER_TAG: &str = "0x0E23";
 
+pub(super) const MESSAGE_ID_TAG: u32 = 0x1035;
+pub(super) const IN_REPLY_TO_TAG: u32 = 0x1042;
+pub(super) const REFERENCES_TAG: u32 = 0x1039;
+
+// Extended string properties work on mixed item shapes, including a post
+// whose class is unknown. Outlook users expect the same reply links in the
+// folder view and on opening a message.
+fn threading_properties() -> String {
+    [MESSAGE_ID_TAG, IN_REPLY_TO_TAG, REFERENCES_TAG]
+        .into_iter()
+        .map(|tag| {
+            format!(
+                "\n      <t:ExtendedFieldURI PropertyTag=\"0x{tag:04X}\" PropertyType=\"String\"/>"
+            )
+        })
+        .collect()
+}
+
 fn article_uri() -> String {
     format!(r#"<t:ExtendedFieldURI PropertyTag="{ARTICLE_NUMBER_TAG}" PropertyType="Integer"/>"#)
 }
@@ -414,7 +432,7 @@ fn find_items_envelope(
       <t:FieldURI FieldURI="item:Preview"/>
       <t:FieldURI FieldURI="item:Flag"/>
       <t:FieldURI FieldURI="item:Categories"/>
-      <t:FieldURI FieldURI="item:ItemClass"/>{article_property}
+      <t:FieldURI FieldURI="item:ItemClass"/>{article_property}{threading}
     </t:AdditionalProperties>
   </m:ItemShape>
   <m:IndexedPageItemView MaxEntriesReturned="{max_entries}" Offset="{offset}" BasePoint="Beginning"/>
@@ -427,7 +445,8 @@ fn find_items_envelope(
   <m:ParentFolderIds>
     <t:FolderId Id="{escaped_folder_id}"/>
   </m:ParentFolderIds>
-</m:FindItem>"#
+</m:FindItem>"#,
+        threading = threading_properties(),
     )
 }
 
@@ -458,14 +477,15 @@ fn get_item_body(item_id: &str, shape: super::EwsItemShape) -> String {
       <t:FieldURI FieldURI="item:Body"/>
       <t:FieldURI FieldURI="item:Attachments"/>
       <t:FieldURI FieldURI="item:Flag"/>
-      <t:FieldURI FieldURI="item:Categories"/>{message_properties}
+      <t:FieldURI FieldURI="item:Categories"/>{message_properties}{threading}
     </t:AdditionalProperties>
     <t:BodyType>HTML</t:BodyType>
   </m:ItemShape>
   <m:ItemIds>
     <t:ItemId Id="{escaped_id}"/>
   </m:ItemIds>
-</m:GetItem>"#
+</m:GetItem>"#,
+        threading = threading_properties(),
     )
 }
 
@@ -698,6 +718,22 @@ mod tests {
         assert!(body.contains("<t:BodyType>HTML</t:BodyType>"));
     }
 
+    #[test]
+    fn public_folder_reply_threading_uses_class_neutral_properties() {
+        use super::super::EwsItemShape;
+
+        for body in [
+            find_items_body("folder", ItemRange::Received(None), 0, 50),
+            get_item_body("item", EwsItemShape::Post),
+            get_item_body("item", EwsItemShape::NonMessage),
+        ] {
+            for tag in ["0x1035", "0x1042", "0x1039"] {
+                assert!(body.contains(&format!(r#"PropertyTag="{tag}" PropertyType="String""#)));
+            }
+        }
+        assert!(!get_item_body("item", EwsItemShape::FlagsOnly).contains("ExtendedFieldURI"));
+    }
+
     /// The message arm, pinned verbatim: the historical body plus the flag
     /// vocabulary (`item:Flag`, `item:Categories`, `message:IsRead`) a
     /// `FlagsOnly` observation must carry whole.
@@ -715,6 +751,9 @@ mod tests {
       <t:FieldURI FieldURI="message:IsRead"/>
       <t:FieldURI FieldURI="message:ToRecipients"/>
       <t:FieldURI FieldURI="message:CcRecipients"/>
+      <t:ExtendedFieldURI PropertyTag="0x1035" PropertyType="String"/>
+      <t:ExtendedFieldURI PropertyTag="0x1042" PropertyType="String"/>
+      <t:ExtendedFieldURI PropertyTag="0x1039" PropertyType="String"/>
     </t:AdditionalProperties>
     <t:BodyType>HTML</t:BodyType>
   </m:ItemShape>

@@ -758,9 +758,9 @@ pub(crate) fn item_to_inventory_entry(
         // categories), never as "unread" or "unflagged".
         fingerprint: ews_fingerprint(item.change_key.clone(), item_flags_hash(item)),
         thread_id: None,
-        message_id: None,
-        references: Vec::new(),
-        in_reply_to: None,
+        message_id: item.threading.message_id.clone(),
+        references: item.threading.references.clone(),
+        in_reply_to: item.threading.in_reply_to.clone(),
     }
 }
 
@@ -4458,6 +4458,7 @@ mod tests {
             is_read: crate::ews::Observed::Value(is_read),
             flag_status: crate::ews::Observed::Absent,
             categories: crate::ews::Observed::Absent,
+            threading: Default::default(),
             item_class: "IPM.Note".to_string(),
             to_recipients: Vec::new(),
             cc_recipients: Vec::new(),

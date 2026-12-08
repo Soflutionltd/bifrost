@@ -27,6 +27,7 @@ fn ews_item() -> crate::ews::EwsItem {
         is_read: crate::ews::Observed::Value(true),
         flag_status: crate::ews::Observed::Absent,
         categories: crate::ews::Observed::Absent,
+        threading: Default::default(),
         item_class: "IPM.Note".to_string(),
         to_recipients: vec![crate::ews::EwsRecipient {
             email: "reader@contoso.com".to_string(),
@@ -35,6 +36,48 @@ fn ews_item() -> crate::ews::EwsItem {
         cc_recipients: Vec::new(),
         attachments: Vec::new(),
     }
+}
+
+#[test]
+fn public_folder_reply_threading_reaches_both_projections() {
+    let folder = FolderId("public".into());
+    let row = r#"<t:PostItem>
+<t:ItemId Id="reply"/>
+<t:ItemClass>IPM.Post</t:ItemClass>
+<t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="0x1035" PropertyType="String"/>
+<t:Value>&lt;reply@example.test&gt;</t:Value></t:ExtendedProperty>
+<t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="0x1042" PropertyType="String"/>
+<t:Value>&lt;parent@example.test&gt;</t:Value></t:ExtendedProperty>
+<t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="0x1039" PropertyType="String"/>
+<t:Value>&lt;root@example.test&gt;
+ &lt;parent@example.test&gt;</t:Value></t:ExtendedProperty>
+<t:Attachments><t:ItemAttachment><t:Message>
+<t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="0x1042" PropertyType="String"/>
+<t:Value>&lt;unrelated@example.test&gt;</t:Value></t:ExtendedProperty>
+</t:Message></t:ItemAttachment></t:Attachments>
+</t:PostItem>"#;
+
+    let found = crate::ews::parse_find_items_response(&format!(
+        r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items>{row}</t:Items></m:RootFolder>"#
+    ))
+    .expect("FindItem parses");
+    let entry = crate::account::public_folder::item_to_inventory_entry(
+        &found.items[0],
+        &folder,
+        "public@example.test",
+    );
+    assert_eq!(entry.message_id.as_deref(), Some("<reply@example.test>"));
+    assert_eq!(entry.in_reply_to.as_deref(), Some("<parent@example.test>"));
+    assert_eq!(
+        entry.references,
+        ["<root@example.test>", "<parent@example.test>"]
+    );
+
+    let item = crate::ews::parse_get_item_response(&format!("<m:Items>{row}</m:Items>"))
+        .expect("GetItem parses");
+    let message = message_from_ews_item(entry.id, &item, &folder, HydrationProjection::Headers);
+    assert_eq!(message.in_reply_to, entry.in_reply_to);
+    assert_eq!(message.references, entry.references);
 }
 
 // The single-id hydration door must reach the EWS arm for a public
