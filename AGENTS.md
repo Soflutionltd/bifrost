@@ -215,7 +215,7 @@ Per-crate architecture and conventions. Single source of truth for current code 
 - `reference/jmap/` - the JMAP sub-references `jmap.md` cites: `DEFERRED.md` (unimplemented spec work and accepted deferrals, including the EventSource push fallback), `API.md` (archived ADR for the pre-1.0 surface redesign), and the per-RFC implementation plans `MDN.md`, `SMIME.md`, `SHARING.md`.
 - `reference/imap.md` - bifrost-imap driver model, cancellation safety, streaming FETCH, typed IDs, auth, and the account layer under `crates/imap/src/account/` (QRESYNC / CONDSTORE / Basic cursor strategy, per-folder modseq cache, opportunistic `STORE UNCHANGEDSINCE`).
 - `reference/google.md` - bifrost-google `Account` impl: Gmail history-id seeded sync, Cloud Pub/Sub push with renewer and health stream, mutation pipeline with flag canonicalization and TRASH fallback, and Google People contacts.
-- `reference/graph.md` - bifrost-graph `Account` impl: Microsoft Graph delta-token sync, webhook push with renewal health worker plus EWS streaming fallback, cursor envelope and validation, `If-Match` etag mutations, error mapping.
+- `reference/graph.md` - bifrost-graph `Account` impl: a short index of the per-subsystem pages under `reference/graph/` (layout, account, sync, public folders, push, mail writes, search, calendars and contacts, errors) plus the contracts they share.
 - `reference/carddav.md` - bifrost-carddav standalone contact Account implementation.
 - `reference/caldav.md` - bifrost-caldav standalone calendar Account implementation.
 - `reference/smtp.md` - bifrost-smtp transport types, PIPELINING, DSN, message builder, LMTP.

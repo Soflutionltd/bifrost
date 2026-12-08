@@ -86,7 +86,7 @@ Nothing hermetic can settle these.
 - **Graph public-folder mail writes over EWS: live Exchange verification.**
   The chain is built and hermetically pinned; these remain unverified and
   need a live EWS-enabled server (behaviour is described in
-  `reference/graph.md`):
+  `reference/graph/mail-writes.md`):
   - Does `UpdateItem` with `AlwaysOverwrite` and no `ChangeKey` succeed for
     `IsRead`, `Flag` and `Categories` on public-folder items?
   - Does `NeverOverwrite` with the caller's `ChangeKey` enforce the guard for
@@ -142,7 +142,7 @@ Nothing hermetic can settle these.
   would give every tenant the degraded projection.
 - **Graph EWS public-folder keyset walk: unverified server assumptions.**
   Repair, establishment and the full scan of a public mail folder now read by
-  keyset (`keyset_walk`, reference/graph.md "EWS public-folder rebaseline"),
+  keyset (`keyset_walk`, reference/graph/public-folders.md "Keyset walk"),
   resting on: every item carries `DateTimeCreated`; neither
   `DateTimeReceived` nor `DateTimeCreated` changes while a row stays in the
   folder, and a row never gains or loses `DateTimeReceived`; an ascending
@@ -203,7 +203,7 @@ by the yardstick, then build.
   `recurrenceTimeZone`, else `originalStartTimeZone`, and keys occurrences on
   `originalStartTimeZone` (they carry no range). When both resolve and differ
   the master and its exceptions' keys are on different clocks; this is an
-  accepted limit in `reference/graph.md`. Probe: create a series, move it to
+  accepted limit in `reference/graph/calendar-contacts.md`. Probe: create a series, move it to
   another zone so `recurrenceTimeZone` diverges, read the server-expanded
   `originalStart` values across a DST boundary and a date boundary. If master
   metadata decides the right key, hydrate the master by `seriesMasterId`.
@@ -218,7 +218,7 @@ by the yardstick, then build.
 - **The Graph Search API lane's series clock is assumed, not pinned.**
   `search_with_graph_api` (`crates/graph/src/account/calendar.rs`) sends no
   `Prefer`, and `occurrence_key` and the series-zone master projection assume
-  its rows arrive on the clock the code comment and `reference/graph.md` name
+  its rows arrive on the clock the code comment and `reference/graph/calendar-contacts.md` name
   ("the zone Graph sent on the Search path"). No test drives a Search-lane
   master or occurrence with an `originalStart`, so a Search hit on a
   non-UTC series could key off its master unnoticed. Needs a live check of
