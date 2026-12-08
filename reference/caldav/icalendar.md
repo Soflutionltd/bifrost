@@ -419,7 +419,7 @@ body for the name is kept as is.
 the value rules in bifrost-types `calendar::recurrence_dates`, which
 bifrost-google shares. `EventRecurrence.rdate` and `exdate` are typed keys on
 the series clock (see
-[types.md "Recurrence syntax and observations"](../types.md#recurrence-syntax-and-observations)).
+[types/calendar.md "Recurrence date keys"](../types/calendar.md#recurrence-date-keys)).
 The reader puts each value there:
 
 - **TZID spelled as the `DTSTART` zone**: keeps its wall clock without
@@ -454,7 +454,7 @@ occurrences back.
 ### Recurrence edits
 
 Whole-schedule edits use `EventPatch::recurrence_write` (see
-[types.md](../types.md#recurrence-syntax-and-observations)).
+[types/calendar.md "Recurrence patches"](../types/calendar.md#recurrence-patches)).
 `RecurrenceEdit::Clear` removes the projected lines; `Set` with no rule and no
 dates is a no-op. `Rule` replaces or adds one RRULE with its termination;
 `End` changes only the stored RRULE's COUNT or UNTIL, keeping its header and

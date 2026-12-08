@@ -146,7 +146,7 @@ async fn page(
         .map_err(|error| ews_error(error, operation))?;
     // A zero search limit: the empty terminal page after the local checks
     // (cursor, routing snapshot) and before any EWS request, as on every
-    // search surface (reference/types.md, "Paginated results").
+    // search surface (reference/types/mail.md, "Zero-limit search").
     if limit == 0 {
         return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
     }

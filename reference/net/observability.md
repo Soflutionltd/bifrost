@@ -2,7 +2,8 @@
 
 How net propagates W3C Trace Context on its wire paths, the tracing spans and
 events it emits per exchange and per streamed body, and the optional
-metrics. The ambient `TraceContext` type is in [types.md](../types.md); the
+metrics. The ambient `TraceContext` type is in
+[types/account.md](../types/account.md#trace-context); the
 engine's task handoffs are in
 [sync/observability.md](../sync/observability.md), "Spans and metrics".
 Correlation-id validation is in

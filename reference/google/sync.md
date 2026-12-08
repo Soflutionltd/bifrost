@@ -36,7 +36,7 @@ envelope_version: 1, .. }`; Gmail does not page over time intervals.
 
 Payload header validation uses `OpaqueChangeState::open`, and
 `CursorDecodeFault::builder` owns the recovery classification (see
-[types.md](../types.md)). For Gmail:
+[types/sync-vocabulary.md](../types/sync-vocabulary.md#change-cursors)). For Gmail:
 
 | Fault | Kind | Effect |
 |---|---|---|

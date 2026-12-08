@@ -1165,8 +1165,8 @@ pub(crate) async fn search(
         }
     };
     // A zero limit: the empty terminal page after the cursor checks and
-    // before any request, as on every search surface (reference/types.md,
-    // "Paginated results").
+    // before any request, as on every search surface
+    // (reference/types/mail.md, "Zero-limit search").
     if request.limit == Some(0) {
         return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
     }
@@ -1284,8 +1284,8 @@ pub(crate) async fn directory_search(
         }
     };
     // A zero limit: the empty terminal page after the cursor checks and
-    // before any request, as on every search surface (reference/types.md,
-    // "Paginated results").
+    // before any request, as on every search surface
+    // (reference/types/mail.md, "Zero-limit search").
     if limit == Some(0) {
         return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
     }

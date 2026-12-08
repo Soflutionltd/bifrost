@@ -269,8 +269,8 @@ pub trait Account: Send + Sync {
     /// Implementations owning an `AccountNet` forward to its cap setter.
     ///
     /// This governs payload bytes above TLS, not wire rate. `None` is unlimited;
-    /// a finite cap must be positive. See `reference/net.md` for the smoothing
-    /// bound and the allowance for outstanding admissions and lower buffering.
+    /// a finite cap must be positive. See `reference/net/admission.md` ("Bandwidth
+    /// cap") for the smoothing bound and the allowance for outstanding admissions and lower buffering.
     #[admission(exempt)]
     fn set_bandwidth_cap(&self, bps: Option<crate::BandwidthCap>);
 

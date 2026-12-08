@@ -419,8 +419,8 @@ pub struct SendRequest {
     ///
     /// Rendered in UTC, floored to whole seconds. An instant whose UTC year
     /// lies outside `1900..=9999`, or that the date library cannot
-    /// represent, is refused `Request(InvalidArgument)` naming
-    /// `origination_date` before any provider I/O; see
+    /// represent, is refused `Request(Malformed)` with an `InvalidArgument`
+    /// cause naming `origination_date` before any provider I/O; see
     /// [`SendRequest::resolve_origination_date`].
     pub origination_date: Option<std::time::SystemTime>,
 }
@@ -434,7 +434,8 @@ impl SendRequest {
     ///
     /// # Errors
     ///
-    /// `Request(InvalidArgument)` with `field: Some("origination_date")`
+    /// `Request(Malformed)`, with an `InvalidArgument` cause whose
+    /// `field` is `Some("origination_date")`,
     /// when the instant is not representable or its UTC year lies outside
     /// the RFC 5322 range `1900..=9999`.
     pub fn resolve_origination_date(
@@ -461,7 +462,7 @@ impl SendRequest {
 ///
 /// # Errors
 ///
-/// Returns `Request(InvalidArgument)` for an instant outside the RFC 5322
+/// Returns `Request(Malformed)` (an `InvalidArgument` cause) for an instant outside the RFC 5322
 /// year range `1900..=9999` or an unrepresentable timestamp.
 pub fn validate_origination_date(
     at: std::time::SystemTime,

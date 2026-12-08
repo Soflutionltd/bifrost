@@ -10,7 +10,7 @@ is on [account.md "Caller-owned page cursors"](account.md#caller-owned-page-curs
 A zero `limit` on every Graph search surface (mail, contacts, directory,
 events, public folders) returns the empty terminal page after the local
 checks and before any request (see
-[types.md "Paginated results"](../types.md#paginated-results)).
+[types/mail.md "Zero-limit search"](../types/mail.md#zero-limit-search)).
 
 ## Mail search walk
 

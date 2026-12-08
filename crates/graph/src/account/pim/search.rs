@@ -428,7 +428,7 @@ pub(super) async fn search_message_rows(
         // A zero limit: the empty terminal page once every local check has
         // run (cursor binding, mailbox plan, link admission, filter compile)
         // and before any request, as on every search surface
-        // (reference/types.md, "Paginated results"). Only the first iteration
+        // (reference/types/mail.md, "Zero-limit search"). Only the first iteration
         // can get here with it: a later one follows a request.
         if request.limit == Some(0) {
             return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));

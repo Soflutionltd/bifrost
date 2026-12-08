@@ -236,7 +236,7 @@ only the account boundary mints a cursor.
 ### Range reads
 
 `events_in_range` reads the window on the viewer's clock (`EventRange::window`,
-[types.md](../types.md)). A missing or malformed bound, or a zone nobody
+[types/calendar.md](../types/calendar.md#event-ranges)). A missing or malformed bound, or a zone nobody
 resolves, is `Request(Malformed)` before any request. Google selects an
 all-day event by the calendar's midnights, not the viewer's, so a June 2
 birthday on a calendar fourteen hours ahead can end before the viewer's June 2
@@ -304,7 +304,8 @@ recurrence incomplete.
 TZIDs through the bundled tz database; the RDATE and EXDATE value rules are
 bifrost-types `calendar::recurrence_dates`, shared with bifrost-caldav. Every
 value is put on the series clock, the start's `timeZone` (its own offset when
-it names none), as [types.md "Recurrence date keys"](../types.md) defines. An
+it names none), as [types/calendar.md "Recurrence date keys"](../types/calendar.md#recurrence-date-keys)
+defines. An
 RDATE period keeps both ends and must run forwards; a nominal duration on
 another clock becomes its end. Durations follow RFC 5545, so fractions, years
 and months are not durations. The first RRULE is kept, matched
@@ -465,7 +466,7 @@ Refusals, all before any write:
   before any request, since replayed after a repair or onto another series it
   would rewrite the array without what the read lost. `create` refuses an
   incomplete recurrence even with no rule and no dates
-  ([types.md "Recurrence on create"](../types.md)).
+  ([types/calendar.md "Recurrence on create"](../types/calendar.md#recurrence-on-create)).
 - A rule or clear on a snapshot naming a series (`recurringEventId` or
   `originalStartTime`) is `Unsupported`, before the move and at the
   destination: an Outlook user editing one meeting expects only that meeting

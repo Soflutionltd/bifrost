@@ -1423,7 +1423,7 @@ async fn search_locally(
     // request: the caller asked for no events, so none are fetched or served.
     // Live state is not consulted, so a zero-limit call makes no claim about
     // whether the cursor would still resume. Same rule on every provider's
-    // search surfaces (reference/types.md, "Paginated results").
+    // search surfaces (reference/types/mail.md, "Zero-limit search").
     if request.limit == Some(0) {
         return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
     }

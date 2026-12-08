@@ -144,8 +144,8 @@ impl RecurrenceRule {
     /// RFC 5545 section 3.8.5.3 leaves the set of an RRULE whose DTSTART it
     /// does not generate undefined; RFC 8984 adds the start as an extra
     /// occurrence, Graph keeps only the pattern. Writers refuse a proven
-    /// mismatch (see `reference/types.md`, "Recurrence syntax and
-    /// observations").
+    /// mismatch (see `reference/types/calendar.md`, "Recurrence syntax
+    /// and observations").
     ///
     /// The start is period zero of its own rule, so `INTERVAL`, `COUNT` and
     /// `UNTIL` do not bear on it, and every remaining part is a constraint

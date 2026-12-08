@@ -44,7 +44,7 @@ while their scheduling and directory policies stay explicit.
 
 Factory-returned DAV accounts have `bifrost_types::ClosingAccount` as their
 outermost boundary, under the shared `Account::close` contract (see
-[types.md "Closed-account stream policy"](types.md#closed-account-stream-policy)).
+[types/account.md "Closed-account stream policy"](types/account.md#closed-account-stream-policy)).
 Work first polled after close refuses with `AccountClosed`, including
 inherited unsupported methods and new streams; pure accessors and cursor
 classification stay available. Work admitted before close keeps its
@@ -66,7 +66,7 @@ helpers go through `AccountError::unsupported`. Status mapping is on
 ## Shared entity validators
 
 `bifrost_types::EntityTag` and `ServerVersion::ETag` are owned by
-[types.md "Shared entity validators"](types.md#shared-entity-validators);
+[types/mutation.md "Shared entity validators"](types/mutation.md#shared-entity-validators);
 `CalendarEvent.version` and `ContactCard.version` carry the whole
 `ServerVersion`, ready to pass back. How a validator becomes a precondition is on
 [dav-core/writes.md](dav-core/writes.md#validators-and-preconditions).

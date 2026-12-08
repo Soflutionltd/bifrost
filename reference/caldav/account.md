@@ -90,7 +90,7 @@ The walk criteria bound into the cursor:
 
 A zero `limit` on search is answered after the cursor checks and before any
 request, with no `estimated_total` and no discovery failures (see
-[types.md "Paginated results"](../types.md#paginated-results)).
+[types/mail.md "Zero-limit search"](../types/mail.md#zero-limit-search)).
 
 ### Range queries
 
@@ -119,7 +119,7 @@ The client resolves the request bounds and sends UTC `start` and `end`;
 in stored events.
 
 The local guard is `RangeWindow::admits`, shared with JMAP and documented in
-[types.md "Calendar times and range guard"](../types.md#calendar-times-and-range-guard).
+[types/calendar.md "Row guard"](../types/calendar.md#row-guard).
 CalDAV runs it per resource (`select_range_resource`): a resource is kept
 whole, master and overrides, when any of its events is admitted, and dropped
 whole otherwise, since dropping a moved-out override while keeping its master

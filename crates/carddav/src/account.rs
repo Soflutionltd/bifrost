@@ -998,7 +998,7 @@ impl Account for CardDavAccount {
             // up to one (clamping silently served a contact the caller had
             // asked not to receive). It is answered here, after the cursor
             // checks and before any request, as on every search surface
-            // (reference/types.md, "Paginated results"): nothing is searched,
+            // (reference/types/mail.md, "Zero-limit search"): nothing is searched,
             // so the page carries no total and no discovery failures.
             if request.limit == Some(0) {
                 return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));

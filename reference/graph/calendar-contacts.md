@@ -6,8 +6,8 @@ follows, event identity, versions and deletes, event search, and the contact
 field mapping, photos, moves and deletes. Public calendars and contact books
 over EWS are on [public-folders.md](public-folders.md). Shared recurrence
 grammar and calendar time types are in
-[types.md "Recurrence syntax and observations"](../types.md#recurrence-syntax-and-observations)
-and [types.md "Calendar times and range guard"](../types.md#calendar-times-and-range-guard).
+[types/calendar.md "Recurrence syntax and observations"](../types/calendar.md#recurrence-syntax-and-observations)
+and [types/calendar.md "Calendar times and range guard"](../types/calendar.md#calendar-times-and-range-guard).
 
 Code layout: `calendar/wire.rs` owns the JSON DTOs, `calendar/time_zone.rs`
 the Windows and IANA table and zone lookup, `calendar/recurrence.rs` the
@@ -66,7 +66,7 @@ UID and a moved meeting replaces its slot. Without a master id the instance
 stays visible with no UID and `incomplete`.
 
 `originalStart` becomes `recurrence_id` on the series clock (see
-[types.md "Recurrence syntax and observations"](../types.md#recurrence-syntax-and-observations)).
+[types/calendar.md "Recurrence date keys"](../types/calendar.md#recurrence-date-keys)).
 A timed master is projected in its series zone, not on the UTC clock the
 `Prefer` spells it in: `start` and `end` become wall clocks in the range's
 `recurrenceTimeZone`, else `originalStartTimeZone`, the first that resolves,
@@ -299,7 +299,7 @@ this crate cannot read is sent back unchecked.
 editing one meeting expects only that meeting touched. A create has no stored
 series to echo, so `create` refuses a recurrence marked `incomplete` before
 any request, even with no rule (see
-[types.md "Recurrence syntax and observations"](../types.md#recurrence-syntax-and-observations)).
+[types/calendar.md "Recurrence on create"](../types/calendar.md#recurrence-on-create)).
 
 ## Event times on write
 

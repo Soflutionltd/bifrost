@@ -637,7 +637,7 @@ pub(super) async fn search(
     let client = super::super::public_folder::ews_client(account).map_err(map)?;
     // Zero limit: the empty terminal page after the local checks (cursor,
     // routing snapshot) and before any EWS request, as on every search
-    // surface (reference/types.md, "Paginated results").
+    // surface (reference/types/mail.md, "Zero-limit search").
     if request.limit == Some(0) {
         return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
     }

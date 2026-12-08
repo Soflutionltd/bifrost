@@ -150,7 +150,7 @@ still keep it in Purges. `bulk_move` requires `MembershipScope::Folder`.
 ### Absent subjects
 
 `AccountOperation::skips_absent_target` owns the ruling (see
-[types.md "Absent mutation subjects"](../types.md#absent-mutation-subjects)).
+[types/mutation.md "Absent mutation subjects"](../types/mutation.md#absent-mutation-subjects)).
 Bulk flags, moves and destroy and PIM PATCH and move apply it to 404s,
 message-scoped `NotFound` during preflight included. After an ambiguous REST
 move 404, a routed by-id source read must confirm absence before the move is
@@ -335,7 +335,7 @@ category and move setters.
   back, absent or unrecognised as `Normal`.
 - **`apply_label`, `remove_label`**: the shared convenience dispatch on the
   advertised label shape (see
-  [types.md "Durable evidence and tag ownership"](../types.md#durable-evidence-and-tag-ownership));
+  [types/account.md "Conveniences and provider hooks"](../types/account.md#conveniences-and-provider-hooks));
   Graph advertises `Category` for both kinds, so both reach `set_category`
   with the native spelling.
 

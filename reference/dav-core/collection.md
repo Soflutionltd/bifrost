@@ -178,7 +178,7 @@ version 1 cursor is refused as `SyncState(SchemaIncompatible)`, deriving
 also deletes the backfill checkpoint, and without the re-walk backfilled
 objects would keep their old id spelling. Payload headers open through
 `OpaqueChangeState::open`, and `CursorDecodeFault::builder` classifies faults
-(see [types.md "Cursor scopes and memberships"](../types.md#cursor-scopes-and-memberships)
+(see [types/sync-vocabulary.md "Change cursors"](../types/sync-vocabulary.md#change-cursors)
 for `PayloadVersion` and the decode fault rules). Entry counts are bounded by the remaining payload before allocation,
 and trailing bytes are refused; `SnapshotDecodeError.kind` names the
 structural fault.

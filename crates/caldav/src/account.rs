@@ -1044,7 +1044,7 @@ impl Account for CalDavAccount {
             )?;
             // A zero limit: the empty terminal page after the cursor checks
             // and before any request, as on every search surface
-            // (reference/types.md, "Paginated results"). Nothing is searched,
+            // (reference/types/mail.md, "Zero-limit search"). Nothing is searched,
             // so the page carries no total and no discovery failures.
             if request.limit == Some(0) {
                 return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));

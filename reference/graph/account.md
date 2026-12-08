@@ -293,7 +293,7 @@ an opaque change key as `W/"<changeKey>"`. No string converts implicitly, and
 observations, preflight maps and `MessagePatch::etag` hold typed validators;
 batch builders convert to strings only when serializing headers. Weak
 validators keep their exact spelling, and shared validation admits `W/` or
-`w/` (see [types.md "Shared entity validators"](../types.md#shared-entity-validators)).
+`w/` (see [types/mutation.md "Shared entity validators"](../types/mutation.md#shared-entity-validators)).
 
 Shared account values (`ContactCard::version`, `CalendarEvent::version`,
 fingerprint versions) are `ServerVersion::ETag` with protocol and object

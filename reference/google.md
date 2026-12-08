@@ -41,7 +41,7 @@ Each page covers one subsystem:
 
 Factory-returned accounts have `bifrost_types::ClosingAccount` as their
 outermost boundary, under the shared `Account::close` contract (see
-[types.md "Closed-account stream policy"](types.md#closed-account-stream-policy)).
+[types/account.md "Closed-account stream policy"](types/account.md#closed-account-stream-policy)).
 Calling close shuts admission synchronously: work first polled afterward
 refuses with `AccountClosed`, terminal `Cancelled`, including inherited
 unsupported methods, new streams and push registration. Pure accessors and
