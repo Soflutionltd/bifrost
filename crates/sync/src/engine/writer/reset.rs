@@ -300,20 +300,22 @@ impl Writer {
         // fence BEFORE the first await, so nothing registered so far
         // can be acknowledged after the clear. Its debt rides the
         // clear's own atomic ledger write rather than a separate one.
-        let debt = coverage.invalidate_account();
+        // The discard requests are taken in the same cut as the raise (see
+        // `invalidate_account_taking_discards`): exactly the ones it outdated.
+        let (debt, outdated) = coverage.invalidate_account_taking_discards();
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
             store
                 .accrue(ledger)
                 .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
-        // Pass 1 made every outstanding discard request stale, and a stale
-        // request is refused wherever it is delivered. If the clear fails, the
-        // rows past each lost page survive it, so the replay obligation moves
-        // onto the live ledger as a backfill purge mark before the stage below:
-        // a committed clear forgets the marks with the rows, a failed one keeps
+        // Pass 1 made every request it took stale, and a stale request is
+        // refused wherever it is delivered. If the clear fails, the rows past
+        // each lost page survive it, so the replay obligation moves onto the
+        // live ledger as a backfill purge mark before the stage below: a
+        // committed clear forgets the marks with the rows, a failed one keeps
         // them, and the failure-path write makes them durable.
-        for request in coverage.take_backfill_discards() {
+        for request in outdated {
             store
                 .accrue(ledger)
                 .owe_purge(&request.scope, PurgeLane::Backfill);
@@ -356,7 +358,7 @@ impl Writer {
         }
         // Pass 2 closes the window the clear's await opened: anything
         // registered meanwhile is retired, fenced and its debt carried.
-        let debt = coverage.invalidate_account();
+        let (debt, outdated) = coverage.invalidate_account_taking_discards();
         // Reconcile before adding new loss marks so an earlier clear cannot
         // release a mark owed for a publication that raced with it.
         let reconciled = self.reconcile_checkpoint_write().await;
@@ -368,11 +370,14 @@ impl Writer {
                 .accrue(ledger)
                 .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
-        // Requests recorded during the clear's await, now stale too. After a
-        // committed clear their rows are gone and nothing could have recreated
-        // them inside this writer turn; after a failed one they owe a purge,
-        // which the failure-path write below persists.
-        for request in coverage.take_backfill_discards() {
+        // Requests recorded during the clear's await, taken with pass 2's raise
+        // and stale. After a committed clear their rows are gone and nothing
+        // could have recreated them inside this writer turn; after a failed one
+        // they owe a purge, which the failure-path write below persists. A
+        // request recorded after pass 2's raise - during the reconcile await
+        // above, say - was not taken: it is current, about a walk this clear
+        // did not outdate, and stays outstanding for its own settlement.
+        for request in outdated {
             if cleared.is_err() {
                 store
                     .accrue(ledger)
@@ -401,7 +406,6 @@ impl Writer {
                 "account reset could not persist the debt of the publications it retired"
             );
         }
-        // A request recorded after pass 2 is current and stays outstanding.
         let _ = done.send(cleared.and(second));
     }
     pub(super) async fn reset_scope(

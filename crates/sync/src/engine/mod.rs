@@ -570,7 +570,12 @@ impl DetachingAccount {
             // settles it, so a reset queued ahead of a copy still carries the
             // loss, and the copy then arrives refused. A user whose folder
             // restarted after a page was lost expects the missing mail
-            // replayed, whichever reached the writer first.
+            // replayed, whichever reached the writer first. A loss recorded
+            // after this copy (an aborted worker mid-send, a queued writer
+            // turn importing debt) is the writer's own last look to act on,
+            // once its channel closes (`Writer::settle_final_discards`); these
+            // copies remain the fallback when a consumer call holds that
+            // channel open until the writer is aborted.
             for request in slot.coverage.outstanding_backfill_discards() {
                 let scope = request.scope.clone();
                 let recv =

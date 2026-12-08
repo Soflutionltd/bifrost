@@ -637,7 +637,15 @@ The attachment boundary closes the guarantee by contract rather than with a
 durable "scope lost pages" row: that row would need a new `CheckpointStore`
 method every downstream store implements, bought for a consumer already
 outside the persist-then-acknowledge contract.
-Detach still sends copies of the discard requests recorded BEFORE teardown, with both
+Detach still sends copies of the discard requests outstanding once the workers
+are awaited, and the writer takes one last snapshot of its own after its
+request channel closes and posted verdicts are served, dispatching each
+request through the ordinary currency check. That snapshot catches a loss
+recorded after the copies: a worker aborted inside the synchronous send that
+records a refused publication (every engine publisher holds a writer sender
+through that send, so the channel cannot close before it), or a queued writer
+turn importing debt. The copies stay as the fallback for a writer a consumer
+call keeps open until it is aborted. Detach's copies have both
 its writer awaits clamped to the writer phase's own fresh `detach_timeout`
 deadline, so a store that hangs in `retire_lane` or `put_ledger`
 cannot hang `detach`. A `pause` or `checkpoint_now` waiter parked on a
@@ -792,7 +800,10 @@ completion marker of a replay that began with the request standing
 settlement" in [page-loss.md](page-loss.md)). The orchestrator never settles. A reset moves the fence, turning every earlier
 request stale, and removes the scope's request in its own writer turn: a
 restart, disable or account clear takes it and owes a backfill purge mark in
-its place, and a scope deletion, which owes its own backfill purge, settles it
+its place (the account clear only while its clear failed, and only the
+requests its raise outdated: it takes them under the lock that raises the
+account fence, so a request recorded after either pass's raise stays current),
+and a scope deletion, which owes its own backfill purge, settles it
 under the lock that raises the fence. A stale success reply therefore cannot
 remove a replacement walk's newly recorded loss request.
 A current request still deletes resume rows; a sibling scope reset leaves it

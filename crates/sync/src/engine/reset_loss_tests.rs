@@ -33,6 +33,7 @@ struct Harness {
     coverage: Arc<PendingCoverage>,
     control: SyncControl,
     writer: WriterHandle,
+    task: tokio::task::JoinHandle<()>,
     _views: (
         crate::cancel::BoundaryView,
         tokio::sync::watch::Receiver<bifrost_types::Priority>,
@@ -67,7 +68,7 @@ async fn harness(seed: Option<BackfillCheckpoint>) -> Harness {
         Arc::clone(&coverage),
     );
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    tokio::spawn(crate::engine::ack_writer(
+    let task = tokio::spawn(crate::engine::ack_writer(
         account.clone(),
         dyn_store,
         control.clone(),
@@ -80,8 +81,64 @@ async fn harness(seed: Option<BackfillCheckpoint>) -> Harness {
         coverage,
         control,
         writer: WriterHandle::new(tx),
+        task,
         _views: (view, p, b),
     }
+}
+
+/// A loss recorded after `detach` copied the outstanding requests (a worker
+/// aborted mid-send, or a queued writer turn importing debt) must still be
+/// acted on: the writer takes its own last look once its channel closes.
+///
+/// Ablation: dropping the `settle_final_discards` call from the writer's exit
+/// path leaves the row past the hole in the store.
+#[tokio::test]
+async fn a_loss_recorded_after_the_detach_copy_is_settled_by_the_writer_exit() {
+    let scope = folder("inbox");
+    let h = harness(Some(backfill_row(&scope, b"past-the-hole"))).await;
+    // Detach's copy finds nothing; the loss lands after it.
+    assert!(h.coverage.outstanding_backfill_discards().is_empty());
+    h.coverage.note_undelivered(&scope, 1);
+
+    let Harness {
+        account,
+        store,
+        coverage,
+        writer,
+        task,
+        control,
+        ..
+    } = h;
+    drop(writer);
+    drop(control);
+    task.await.expect("writer exits");
+
+    assert_eq!(
+        store.get_backfill(&account, &scope).await.expect("read"),
+        None,
+        "the row past the lost page must not survive into the next attachment"
+    );
+    assert!(!coverage.backfill_loss_outstanding(&scope));
+}
+
+/// The account clear takes exactly the requests its fence raise outdated. A
+/// loss recorded after the raise is current and stays outstanding.
+///
+/// Pins the primitive only: the race it closes in `reset_account_for_schema_recovery`
+/// (a loss recorded during the await after pass 2's raise) needs a store hook
+/// inside the reconcile await to reproduce, which no test double offers.
+#[test]
+fn the_account_clear_takes_requests_in_its_fence_cut() {
+    let coverage = PendingCoverage::new();
+    let old = folder("old");
+    let late = folder("late");
+    coverage.note_undelivered(&old, 1);
+    let (_, taken) = coverage.invalidate_account_taking_discards();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].scope, old);
+    coverage.note_undelivered(&late, 1);
+    assert!(coverage.backfill_loss_outstanding(&late));
+    assert_eq!(coverage.outstanding_backfill_discards().len(), 1);
 }
 
 /// A restart or disable keeps the scope's backfill rows but raises the fence

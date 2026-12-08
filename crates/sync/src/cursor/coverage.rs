@@ -2385,7 +2385,33 @@ impl PendingCoverage {
     /// WHOLE carry-forward slot, and raise the account fence with a burnt id.
     /// One critical section. Retiring the entries frees their backfill
     /// capacity, so parked producers are woken.
+    #[cfg(test)]
     pub(crate) fn invalidate_account(&self) -> CoverageClaim {
+        self.invalidate_account_cut(false).0
+    }
+
+    /// [`Self::invalidate_account`] for the account clear, which also takes
+    /// every outstanding discard request in the same critical section as the
+    /// fence raise.
+    ///
+    /// Same cut, not a later take: loss recording holds the primary ledger
+    /// lock across its watermark bump and request insert, so every request in
+    /// the map at the raise is one the raise outdated (the account fence
+    /// dominates every fence a request could carry), and every request
+    /// recorded after it is current and stays. A take in a later critical
+    /// section would carry away a current request recorded in between - the
+    /// clear awaits between its second raise and anything after it - and drop
+    /// it with a committed clear, though it is about a walk the clear did not
+    /// outdate. Not a staleness filter in a later section either: the map has
+    /// one slot per scope, so a current loss could overwrite the stale entry
+    /// first, and a failed clear would then owe no purge for the older loss.
+    pub(crate) fn invalidate_account_taking_discards(
+        &self,
+    ) -> (CoverageClaim, Vec<BackfillDiscard>) {
+        self.invalidate_account_cut(true)
+    }
+
+    fn invalidate_account_cut(&self, take_discards: bool) -> (CoverageClaim, Vec<BackfillDiscard>) {
         let mut ledger = self.guard();
         ledger
             .ring
@@ -2410,9 +2436,14 @@ impl PendingCoverage {
         }
         let fence = self.burn_fence(&mut ledger);
         ledger.fences.raise_account(fence);
+        let taken = if take_discards {
+            self.take_backfill_discards()
+        } else {
+            Vec::new()
+        };
         drop(ledger);
         self.wake_capacity();
-        debt.debt_only()
+        (debt.debt_only(), taken)
     }
 
     /// The watermark the walk that published this was running under, if this
@@ -3106,12 +3137,15 @@ impl PendingCoverage {
     /// replay that began with the request standing
     /// (`settle_backfill_discard_by_proof`). Whatever is left at teardown is copied by
     /// `detach` (`outstanding_backfill_discards`) and sent before the writer
-    /// goes; the map keeps each entry until the writer settles or takes it.
+    /// goes, and the writer looks again once its channel closes
+    /// (`Writer::settle_final_discards`), which catches one recorded after
+    /// the copy; the map keeps each entry until the writer settles or takes it.
     /// A reset or account clear that outdates a request does not leave it
     /// behind: a row-preserving reset takes it after each fence raise and owes
     /// a durable backfill purge mark in its place (`carry_backfill_loss`), a
     /// deletion settles it in the same cut as each fence raise (it owes its
-    /// own backfill purge), and the account clear takes every request and owes
+    /// own backfill purge), and the account clear takes every request in the
+    /// same cut as each of its fence raises and owes
     /// the mark only while its clear failed. A detach copy that reaches the
     /// writer after such a reset is refused, the reset having taken the entry.
     pub(crate) fn note_undelivered_publication(&self, id: &AckToken) {
@@ -3297,8 +3331,9 @@ impl PendingCoverage {
             .collect()
     }
 
-    /// Take every outstanding request. For the account clear, inside its
-    /// writer turn, which owes a purge for what it takes.
+    /// Take every outstanding request. Production takes them only in the
+    /// account clear's fence cut (`invalidate_account_taking_discards`), which
+    /// calls this under the primary ledger guard.
     #[must_use]
     pub(crate) fn take_backfill_discards(&self) -> Vec<BackfillDiscard> {
         self.loss

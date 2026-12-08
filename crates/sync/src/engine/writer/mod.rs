@@ -278,6 +278,9 @@ async fn run_ack_writer(
             return;
         }
     }
+    if !writer.settle_final_discards().await {
+        return;
+    }
     writer.drain_retirements(false).await;
     if writer.store.displaced() {
         writer.stand_down();
@@ -348,6 +351,47 @@ impl Writer {
     fn stand_down(&self) {
         tracing::error!(target: "bifrost.sync.changes", account = ?self.account_id,
             "a later attachment claimed this account in the checkpoint store; the writer stops");
+    }
+
+    /// The writer's own last look at the outstanding discard requests, once
+    /// its request channel has closed and the posted verdicts are served.
+    /// Answers `false` when the writer stood down.
+    ///
+    /// `detach` sends copies of the requests it sees after awaiting the
+    /// workers, but that one-shot copy misses a loss recorded after it: a
+    /// worker aborted at the worker deadline can still be inside the
+    /// synchronous send that records a refused publication, and a writer turn
+    /// queued behind the copies can import debt that records one
+    /// (`reopen_backfill_for_debt`). Rows past such a hole can already be
+    /// durable - a scratch walk after a failed pre-retry delete, or a retained
+    /// completion marker - so the request must still be acted on. This point
+    /// orders both producers: every engine publisher holds a writer sender
+    /// through its synchronous send, so the channel cannot have closed while
+    /// one could still record, and every queued turn has been served. One
+    /// snapshot is enough; the copies stay as the fallback for a writer whose
+    /// channel a consumer call holds open until the deadline aborts it.
+    ///
+    /// Each copy goes through ordinary dispatch, so a request a reset or
+    /// settlement already took, or one detach's copy already settled, is
+    /// refused by its currency check rather than deleting again.
+    async fn settle_final_discards(&mut self) -> bool {
+        for request in self.coverage.outstanding_backfill_discards() {
+            let scope = request.scope.clone();
+            let (done, answer) = oneshot::channel();
+            self.dispatch(WriterRequest::DiscardBackfillProgress { request, done })
+                .await;
+            if self.store.displaced() {
+                self.stand_down();
+                return false;
+            }
+            if let Ok(Err(error)) = answer.await {
+                tracing::warn!(target: "bifrost.sync.backfill", account = ?self.account_id,
+                    scope = ?scope, error = %error,
+                    "could not drop the backfill rows of a walk that lost pages before \
+                     detaching; a later attach may resume past them");
+            }
+        }
+        true
     }
 
     /// One last attempt, after the queue drained, to make every purge mark
