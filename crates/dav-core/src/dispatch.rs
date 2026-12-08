@@ -20,7 +20,10 @@ use bifrost_net::{
     AccessToken, AccountNet, AccountSpec, CoordinatedTokenSource, Error as NetError,
     FollowRedirects, HopCredential, HopPolicy, MethodRewrite, Net, coordinate,
 };
-use bifrost_types::{AccountError, AccountId, AccountOperation};
+use bifrost_types::{
+    AccountError, AccountId, AccountOperation, ContactId, ErrorScope, EventId, ReconcileAction,
+    RecoveryClass,
+};
 use bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
@@ -626,21 +629,62 @@ impl DavDispatch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        self.wire_outcome(&effective_request, operation, outcome)
-            .map(|mut evidenced| {
+        match self.wire_outcome(&effective_request, operation, outcome) {
+            Ok(mut evidenced) => {
                 evidenced.sent_destination = sent_destination;
-                evidenced
-            })
-            .map_err(|error| {
-                if !request.replayable() {
-                    return error
+                Ok(evidenced)
+            }
+            Err(error) => {
+                let error = if request.replayable() {
+                    error
+                } else {
+                    error
                         .into_builder()
                         .idempotency_override(false)
                         .try_build()
-                        .expect("declaring a DAV failure unreplayable cannot invalidate it");
-                }
-                error
-            })
+                        .expect("declaring a DAV failure unreplayable cannot invalidate it")
+                };
+                Err(if request.method == *crate::MOVE {
+                    self.scope_uncertain_move(error, sent_destination)
+                } else {
+                    error
+                })
+            }
+        }
+    }
+
+    fn scope_uncertain_move(
+        &self,
+        error: AccountError,
+        destination: Option<String>,
+    ) -> AccountError {
+        let Some(destination) = destination else {
+            return error;
+        };
+        if !matches!(
+            error.recovery(),
+            RecoveryClass::Reconcile(advice)
+                if advice.guidance.actions.contains(&ReconcileAction::CheckTarget)
+        ) {
+            return error;
+        }
+
+        // A user checking whether a move succeeded needs the destination.
+        // An empty source can also mean another client deleted the item.
+        // Use the recorded header because each redirect can rebase it.
+        let scope = match self.protocol {
+            DavProtocol::CalDav => ErrorScope::Event {
+                id: EventId(destination),
+            },
+            DavProtocol::CardDav => ErrorScope::Contact {
+                id: ContactId(destination),
+            },
+        };
+        error
+            .into_builder()
+            .scope(scope)
+            .try_build()
+            .expect("valid DAV MOVE reconciliation scope")
     }
 
     /// Turn one `bifrost-net` outcome into a `DavResponse` or a classified
@@ -1065,7 +1109,7 @@ impl DavDispatch {
                     ));
                 }
                 MutationVerdict::Unreadable(why) => {
-                    return Err(response_read_error(
+                    let error = response_read_error(
                         operation,
                         format!("DAV MOVE answered 207 with an unreadable outcome: {why}"),
                         self.protocol,
@@ -1076,7 +1120,8 @@ impl DavDispatch {
                     // and a replay would GET a source the move may have emptied.
                     .idempotency_override(false)
                     .try_build()
-                    .expect("valid unreadable MOVE outcome classification"));
+                    .expect("valid unreadable MOVE outcome classification");
+                    return Err(self.scope_uncertain_move(error, sent_destination));
                 }
                 MutationVerdict::Completed => {}
             }
@@ -1456,8 +1501,7 @@ fn response_read_error_with_history(
 mod tests {
     use bifrost_net::{NetConfig, RetryPolicy, test_support::Canned};
     use bifrost_types::{
-        AccountErrorKind, AuthErrorKind, Cause, ProtocolErrorKind, ReconcileAction, RecoveryClass,
-        TransmissionState,
+        AccountErrorKind, AuthErrorKind, Cause, ProtocolErrorKind, TransmissionState,
     };
     use reqwest::header::HeaderMap;
     use std::sync::atomic::Ordering;
@@ -2871,6 +2915,47 @@ mod tests {
         let sent = transcripts(&script);
         assert_eq!(sent.len(), 3);
         assert_eq!(moved, sent[2].headers[DESTINATION]);
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_move_names_the_last_hops_destination() {
+        for (protocol, operation) in [
+            (DavProtocol::CalDav, AccountOperation::EventUpdate),
+            (DavProtocol::CardDav, AccountOperation::ContactUpdate),
+        ] {
+            for outcome in [dav_dropped_after_send(), answer(StatusCode::MULTI_STATUS)] {
+                let script = dav_script([
+                    dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/x/card.vcf"),
+                    dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/p/q/r/card.vcf"),
+                    outcome,
+                ]);
+                let dispatch = protocol_dispatch(scripted_dav_net(&script), protocol);
+                let destination = format!("{BASE}/a/d/card.vcf");
+                let error = dispatch
+                    .move_resource(
+                        &format!("{BASE}/a/b/c/card.vcf"),
+                        &destination,
+                        None,
+                        operation,
+                    )
+                    .await
+                    .expect_err("the outcome is unknown");
+                assert!(reconciles(&error));
+                let sent = transcripts(&script);
+                assert_eq!(sent.len(), 3);
+                let last_destination = sent[2].headers[DESTINATION].to_str().unwrap();
+                assert_ne!(last_destination, destination);
+                match (protocol, error.scope()) {
+                    (DavProtocol::CalDav, Some(ErrorScope::Event { id })) => {
+                        assert_eq!(id.0, last_destination);
+                    }
+                    (DavProtocol::CardDav, Some(ErrorScope::Contact { id })) => {
+                        assert_eq!(id.0, last_destination);
+                    }
+                    _ => panic!("expected a typed MOVE destination: {:?}", error.scope()),
+                }
+            }
+        }
     }
 
     #[tokio::test]

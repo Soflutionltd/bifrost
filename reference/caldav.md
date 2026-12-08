@@ -1271,9 +1271,11 @@ Supported calendar primitives:
   unreadable, duplicated, 1xx or non-completion status such as 202, a nested
   response) is an unknown outcome: `Protocol(PartialResponse)` with an
   acknowledged attempt and the idempotency override set to false, so it derives
-  `Reconcile(CheckTarget)` like a MOVE dropped mid-flight. An Outlook user must see neither a "moved" that may
-  point nowhere nor a refusal whose retry finds the source already emptied. The
-  error does not yet carry the Destination the answered hop sent.
+  `Reconcile(CheckTarget)` like a MOVE dropped mid-flight. The error's
+  `ErrorScope::Event` (CalDAV) or `ErrorScope::Contact` (CardDAV) names the
+  recorded `Destination`, including any rebasing across redirects. Check
+  that URL because an empty source can mean either the move succeeded or
+  another client deleted the item.
 
   **A move with edits never overwrites a concurrent edit.** The edits were
   built from the fetched body, so they may only replace that exact body. The
