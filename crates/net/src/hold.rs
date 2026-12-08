@@ -835,11 +835,13 @@ mod tests {
             .await
             .err()
             .expect("body deadline expires");
+        // A stalled 403 body keeps the received status (with a timeout
+        // marker on the captured prefix) instead of collapsing to Timeout.
         assert!(matches!(
             error.terminal(),
-            Error::Timeout {
-                transmission_state: TransmissionState::Acknowledged
-            }
+            Error::Status { code, body, .. }
+                if *code == StatusCode::FORBIDDEN
+                    && body.as_ref() == b"prefix ... (body read timed out)"
         ));
         let observed = observed.lock().unwrap();
         assert_eq!(observed.len(), 1);

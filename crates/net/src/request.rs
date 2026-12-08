@@ -2048,7 +2048,9 @@ async fn exchange(
                 if status == StatusCode::UNAUTHORIZED
                     && let Some(source) = hop_source.as_ref()
                 {
-                    if !auth_budget.take() {
+                    // If the diagnostic drain used the remaining time, users
+                    // still need the rejected credential's sign-in guidance.
+                    if deadline.check_body().is_err() || !auth_budget.take() {
                         return Err(Error::AuthLost {
                             transmission_state: Some(TransmissionState::Acknowledged),
                             final_response: Some(evidence),
@@ -2584,13 +2586,19 @@ async fn read_capped_response_body(
                     STATUS_BODY_CONNECTION_MARKER
                 };
                 append_status_marker(&mut buf, marker);
-                // A 429 proves the server refused this attempt. Keep its
-                // diagnostic prefix and retry hint so users can retry a
+                // Keep authentication and permission refusals so users get
+                // the sign-in or access guidance established by the headers.
+                // A 429 keeps its prefix and hint so users can retry a
                 // throttled save with a definite outcome for this attempt.
                 // A hinted 5xx also keeps its status so users can honor the
                 // server's timing. The ledger still governs replay safety.
-                let preserve_status = evidence.status == StatusCode::TOO_MANY_REQUESTS
-                    || (evidence.status.is_server_error() && evidence.retry_after.is_some());
+                let preserve_status = matches!(
+                    evidence.status,
+                    StatusCode::UNAUTHORIZED
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::TOO_MANY_REQUESTS
+                ) || (evidence.status.is_server_error()
+                    && evidence.retry_after.is_some());
                 if let Some(error) = total_error
                     && !preserve_status
                 {
@@ -4208,6 +4216,94 @@ mod tests {
         assert!(final_response.body.ends_with(STATUS_BODY_TIMEOUT_MARKER));
         assert_eq!(started.elapsed(), Duration::from_secs(5));
         assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn total_deadline_during_auth_refusal_drain_preserves_classification() {
+        use bifrost_types::{AccountErrorKind, AuthErrorKind, RemediationAction};
+
+        for (status, auth_required) in [
+            (StatusCode::UNAUTHORIZED, true),
+            (StatusCode::FORBIDDEN, true),
+            (StatusCode::FORBIDDEN, false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                reqwest::header::WWW_AUTHENTICATE,
+                hv(r#"Bearer error="insufficient_claims", claims="e30=""#),
+            );
+            let script = ScriptedDispatch::new([Canned::StreamThenStall {
+                status,
+                headers,
+                chunks: vec![Bytes::from_static(b"partial")],
+            }]);
+            let account =
+                scripted_account(&script, NetConfig::default(), Vec::new(), two_attempts());
+            let started = tokio::time::Instant::now();
+            let error = account
+                .get("https://deadline.test/resource")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .err()
+                .expect("the auth refusal remains terminal after the drain expires");
+
+            let body = match (status, error.terminal()) {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Error::AuthLost {
+                        transmission_state: Some(TransmissionState::Acknowledged),
+                        final_response: Some(response),
+                        ..
+                    },
+                ) if response.status == status => &response.body,
+                (StatusCode::FORBIDDEN, Error::Status { code, body, .. }) if *code == status => {
+                    body
+                }
+                _ => panic!("expected the received {status}, got {error:?}"),
+            };
+            assert!(body.starts_with(b"partial"));
+            assert!(body.ends_with(STATUS_BODY_TIMEOUT_MARKER));
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            assert_eq!(script.requests().len(), 1);
+
+            let classified = crate::into_account_error_with_throttle_scope(
+                error,
+                crate::NetErrorContext {
+                    provider: None,
+                    protocol: bifrost_types::Protocol::Graph,
+                    operation: bifrost_types::AccountOperation::Hydrate,
+                    scope: None,
+                },
+                crate::HttpErrorPolicy {
+                    status: crate::StatusPolicy {
+                        claims_challenge_on_403: status == StatusCode::FORBIDDEN && auth_required,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            if auth_required {
+                assert_eq!(
+                    classified.kind(),
+                    &AccountErrorKind::Authentication(AuthErrorKind::ReauthorizationRequired)
+                );
+                let Some(RemediationAction::Reauthorize {
+                    challenge: Some(challenge),
+                }) = classified.suggested_remediation()
+                else {
+                    panic!("expected the sign-in claims challenge");
+                };
+                assert_eq!(challenge.claims(), Ok("{}"));
+            } else {
+                assert_eq!(
+                    classified.kind(),
+                    &AccountErrorKind::Authorization(
+                        bifrost_types::AccessErrorKind::PermissionDenied
+                    )
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
