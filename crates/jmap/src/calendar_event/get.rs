@@ -96,6 +96,12 @@ impl CalendarEvent {
         self.properties.get("recurrenceId")?.as_str()
     }
 
+    pub(crate) fn recurrence_rule(&self) -> Option<&serde_json::Value> {
+        self.properties
+            .get("recurrenceRule")
+            .filter(|value| !value.is_null())
+    }
+
     pub(crate) fn recurrence_rules(&self) -> Option<&Vec<serde_json::Value>> {
         self.properties.get("recurrenceRules")?.as_array()
     }

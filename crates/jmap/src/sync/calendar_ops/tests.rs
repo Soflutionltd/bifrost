@@ -1288,7 +1288,7 @@ fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
     assert_eq!(fixed.properties["timeZone"], "Etc/GMT-1");
     assert_eq!(fixed.properties["duration"], "PT3600S");
     assert_eq!(
-        fixed.properties["recurrenceRules"][0]["until"],
+        fixed.properties["recurrenceRule"]["until"],
         "2026-06-29T00:30:00"
     );
     assert_eq!(
@@ -1315,7 +1315,7 @@ fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
     assert!(!saved.properties.contains_key("timeZone"));
     let clear = rekey_gate(&monday, Some(&EventRecurrence::default()), &fixed_read)
         .expect("clear recurrence by offset echo");
-    assert_eq!(clear.properties["recurrenceRules"], Value::Null);
+    assert_eq!(clear.properties["recurrenceRule"], Value::Null);
     assert!(!clear.properties.contains_key("timeZone"));
     let replaced = rekey_gate(
         &monday,
@@ -1324,7 +1324,7 @@ fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
     )
     .expect("replace recurrence by offset echo");
     assert_eq!(
-        replaced.properties["recurrenceRules"][0]["until"],
+        replaced.properties["recurrenceRule"]["until"],
         "2026-06-29T00:30:00"
     );
     assert!(!replaced.properties.contains_key("timeZone"));
@@ -1344,12 +1344,7 @@ fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
         })),
     )
     .expect("update switches to the fixed clock");
-    for property in [
-        "start",
-        "timeZone",
-        "recurrenceRules",
-        "recurrenceOverrides",
-    ] {
+    for property in ["start", "timeZone", "recurrenceRule", "recurrenceOverrides"] {
         assert_eq!(
             update.properties[property], fixed.properties[property],
             "{property}"
@@ -2134,11 +2129,11 @@ fn create_payload_stamps_jscalendar_types() {
         json!("Participant")
     );
     assert_eq!(
-        create.properties["recurrenceRules"][0]["@type"],
+        create.properties["recurrenceRule"]["@type"],
         json!("RecurrenceRule")
     );
     assert_eq!(
-        create.properties["recurrenceRules"][0]["byDay"][0]["@type"],
+        create.properties["recurrenceRule"]["byDay"][0]["@type"],
         json!("NDay")
     );
 }
@@ -2712,7 +2707,7 @@ fn recurrence_context_falls_back_to_the_current_event() {
         .expect("patch");
     // 07:00 UTC is 09:00 Oslo summer wall clock; the inclusive bound holds.
     assert_eq!(
-        built.properties["recurrenceRules"][0]["until"].as_str(),
+        built.properties["recurrenceRule"]["until"].as_str(),
         Some("2026-06-01T09:00:00")
     );
 }
@@ -2813,7 +2808,7 @@ fn edited_series() -> JmapCalendarEvent {
         "start": "2026-06-01T09:00:00",
         "timeZone": "Europe/Oslo",
         "duration": "PT1H",
-        "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly"}],
+        "recurrenceRule": {"@type": "RecurrenceRule", "frequency": "weekly"},
         "participants": {
             "p1": {"@type": "Participant", "email": "a@example.test",
                 "calendarAddress": "mailto:a@example.test",
@@ -2823,7 +2818,7 @@ fn edited_series() -> JmapCalendarEvent {
             "2026-06-08T09:00:00": {"title": "Swapped shift"},
             "2026-06-15T09:00:00": {"start": "2026-06-16T14:00:00", "duration": "PT2H"},
             "2026-06-22T09:00:00": {"participants/p1/participationStatus": "declined",
-                "uid": "ignored", "recurrenceRules": null},
+                "uid": "ignored", "recurrenceRule": null},
             "2026-06-29T09:00:00": {"excluded": true}
         }
     }))
@@ -3022,7 +3017,7 @@ fn series_edits_that_would_undo_an_exception_are_refused() {
         json!({"start": "2026-06-01T10:00:00"}),
         json!({"timeZone": "Europe/London"}),
         json!({"showWithoutTime": true}),
-        json!({"recurrenceRules": null}),
+        json!({"recurrenceRule": null}),
         json!({"recurrenceOverrides": null}),
         json!({"participants": {}}),
         json!({"locations": {"x": {"name": "Room"}}}),
@@ -3641,11 +3636,28 @@ fn recurrence_patch_clears_or_writes_recurrence_rules() {
         AccountOperation::EventUpdate,
     )
     .expect("patch");
-    assert_eq!(clear.properties.get("recurrenceRules"), Some(&Value::Null));
+    assert_eq!(clear.properties.get("recurrenceRule"), Some(&Value::Null));
     assert_eq!(
         clear.properties.get("recurrenceOverrides"),
         Some(&Value::Null)
     );
+
+    let legacy = stored_event(json!({"recurrenceRules": [{"frequency": "daily"}]}));
+    let patch = EventPatch {
+        recurrence: Some(RecurrenceEdit::Clear),
+        ..EventPatch::default()
+    };
+    let clear_legacy = jmap_patch_from_event_patch(
+        &patch,
+        &event_context_from_patch(&patch, Some(&legacy)),
+        AccountOperation::EventUpdate,
+    )
+    .expect("legacy clear");
+    assert_eq!(
+        clear_legacy.properties.get("recurrenceRules"),
+        Some(&Value::Null)
+    );
+    assert!(!clear_legacy.properties.contains_key("recurrenceRule"));
 
     // A recurrence read back with no rule and no dates and copied into a
     // patch writes no schedule: nothing recurrence-shaped reaches the wire.
@@ -3660,7 +3672,7 @@ fn recurrence_patch_clears_or_writes_recurrence_rules() {
         AccountOperation::EventUpdate,
     )
     .expect("patch");
-    assert_eq!(copied.properties.get("recurrenceRules"), None);
+    assert_eq!(copied.properties.get("recurrenceRule"), None);
     assert_eq!(copied.properties.get("recurrenceOverrides"), None);
 
     let write = patch_with_patch_context(
@@ -3680,11 +3692,9 @@ fn recurrence_patch_clears_or_writes_recurrence_rules() {
     // The read folds `excludedDates` into `exdate`, so a replacement clears
     // it rather than leave a removed exclusion in force.
     assert_eq!(write.properties.get("excludedDates"), Some(&Value::Null));
-    let rules = write.properties["recurrenceRules"]
-        .as_array()
-        .expect("rules array");
-    assert_eq!(rules[0]["frequency"].as_str(), Some("daily"));
-    assert_eq!(rules[0]["count"].as_u64(), Some(2));
+    let rule = &write.properties["recurrenceRule"];
+    assert_eq!(rule["frequency"].as_str(), Some("daily"));
+    assert_eq!(rule["count"].as_u64(), Some(2));
     assert_eq!(
         write.properties["recurrenceOverrides"]["2026-06-03T12:00:00"],
         json!({})
@@ -3729,7 +3739,7 @@ fn payload_builders_reject_a_failed_rrule_conversion_instead_of_clearing() {
         AccountOperation::EventUpdate,
     )
     .expect("clearing patch");
-    assert_eq!(clear.properties.get("recurrenceRules"), Some(&Value::Null));
+    assert_eq!(clear.properties.get("recurrenceRule"), Some(&Value::Null));
 
     let error = jmap_create_from_event(
         &EventCreate {
@@ -4610,11 +4620,9 @@ fn create_payload_writes_recurrence_rules_as_objects() {
         },
     });
 
-    let rules = create.properties["recurrenceRules"]
-        .as_array()
-        .expect("rules array");
-    assert_eq!(rules[0]["frequency"].as_str(), Some("daily"));
-    assert_eq!(rules[0]["count"].as_u64(), Some(2));
+    let rule = &create.properties["recurrenceRule"];
+    assert_eq!(rule["frequency"].as_str(), Some("daily"));
+    assert_eq!(rule["count"].as_u64(), Some(2));
     assert_eq!(
         create.properties["recurrenceOverrides"]["2026-06-03T12:00:00"],
         json!({})
@@ -4942,72 +4950,79 @@ async fn partial_recurrence_updates_pin_the_snapshot_and_keep_native_dates() {
         "@type": "RecurrenceRule", "frequency": "daily",
         "byHour": [15], "x:serverMember": {"value": true}, "until": "2026-07-01T10:00:00"
     });
-    let mut transport = ScriptedQueryTransport::new(Vec::new())
-        .with_origin()
-        .with_overrides(json!({"unreadable key": {"excluded": true}}));
-    transport.event_properties = serde_json::from_value(json!({
-        "recurrenceRules": [native_rule],
-        "excludedDates": {"2026-06-05T09:00:00": true},
-        "timeZone": "Europe/Oslo",
-        "showWithoutTime": true
-    }))
-    .expect("properties");
-    for (edit, expected_rule) in [
-        (
-            partial_rule(),
-            json!({"@type": "RecurrenceRule", "frequency": "monthly", "count": 3}),
-        ),
-        (
-            RecurrenceEdit::End(RecurrenceEnd::never()),
-            json!({
-                "@type": "RecurrenceRule", "frequency": "daily",
-                "byHour": [15], "x:serverMember": {"value": true}
-            }),
-        ),
-        (
-            RecurrenceEdit::End(RecurrenceEnd::count(7).expect("count")),
-            json!({
-                "@type": "RecurrenceRule", "frequency": "daily",
-                "byHour": [15], "x:serverMember": {"value": true}, "count": 7
-            }),
-        ),
-        (
-            partial_end("20260703"),
-            json!({
-                "@type": "RecurrenceRule", "frequency": "daily",
-                "byHour": [15], "x:serverMember": {"value": true},
-                "until": "2026-07-03T23:59:59.999999999"
-            }),
-        ),
-        (
-            partial_end("20260703T150000Z"),
-            json!({
-                "@type": "RecurrenceRule", "frequency": "daily",
-                "byHour": [15], "x:serverMember": {"value": true}, "until": "2026-07-03T17:00:00"
-            }),
-        ),
+    for (property, stored_rule) in [
+        ("recurrenceRule", native_rule.clone()),
+        ("recurrenceRules", json!([native_rule])),
     ] {
-        update(
-            transport.account(),
-            EventId("one".into()),
-            EventPatch {
-                recurrence: Some(edit),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("guarded edit");
-        let calls = transport.calls();
-        let [(get, _), (set, args)] = &calls[calls.len() - 2..] else {
-            panic!("expected a read and a write");
-        };
-        assert_eq!(get, "CalendarEvent/get");
-        assert_eq!(set, "CalendarEvent/set");
-        assert_eq!(args["ifInState"], "s1");
-        assert_eq!(
-            args["update"]["one"],
-            json!({"recurrenceRules": [expected_rule]})
-        );
+        let mut transport = ScriptedQueryTransport::new(Vec::new())
+            .with_origin()
+            .with_overrides(json!({"unreadable key": {"excluded": true}}));
+        transport.event_properties = serde_json::from_value(json!({
+            (property): stored_rule,
+            "excludedDates": {"2026-06-05T09:00:00": true},
+            "timeZone": "Europe/Oslo",
+            "showWithoutTime": true
+        }))
+        .expect("properties");
+        for (edit, expected_rule) in [
+            (
+                partial_rule(),
+                json!({"@type": "RecurrenceRule", "frequency": "monthly", "count": 3}),
+            ),
+            (
+                RecurrenceEdit::End(RecurrenceEnd::never()),
+                json!({
+                    "@type": "RecurrenceRule", "frequency": "daily",
+                    "byHour": [15], "x:serverMember": {"value": true}
+                }),
+            ),
+            (
+                RecurrenceEdit::End(RecurrenceEnd::count(7).expect("count")),
+                json!({
+                    "@type": "RecurrenceRule", "frequency": "daily",
+                    "byHour": [15], "x:serverMember": {"value": true}, "count": 7
+                }),
+            ),
+            (
+                partial_end("20260703"),
+                json!({
+                    "@type": "RecurrenceRule", "frequency": "daily",
+                    "byHour": [15], "x:serverMember": {"value": true},
+                    "until": "2026-07-03T23:59:59.999999999"
+                }),
+            ),
+            (
+                partial_end("20260703T150000Z"),
+                json!({
+                    "@type": "RecurrenceRule", "frequency": "daily",
+                    "byHour": [15], "x:serverMember": {"value": true}, "until": "2026-07-03T17:00:00"
+                }),
+            ),
+        ] {
+            update(
+                transport.account(),
+                EventId("one".into()),
+                EventPatch {
+                    recurrence: Some(edit),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("guarded edit");
+            let calls = transport.calls();
+            let [(get, _), (set, args)] = &calls[calls.len() - 2..] else {
+                panic!("expected a read and a write");
+            };
+            assert_eq!(get, "CalendarEvent/get");
+            assert_eq!(set, "CalendarEvent/set");
+            assert_eq!(args["ifInState"], "s1");
+            let wire_rule = if property == "recurrenceRules" {
+                json!([expected_rule])
+            } else {
+                expected_rule
+            };
+            assert_eq!(args["update"]["one"], json!({(property): wire_rule}));
+        }
     }
 }
 
@@ -5074,6 +5089,7 @@ fn partial_recurrence_refuses_unsafe_snapshots_and_clock_edits() {
         ..Default::default()
     };
     for (key, value) in [
+        ("recurrenceRule", daily.clone()),
         ("recurrenceRules", json!([daily, daily])),
         ("recurrenceRules", json!([null])),
         ("recurrenceRules", json!({})),

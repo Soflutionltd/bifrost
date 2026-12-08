@@ -236,6 +236,7 @@ const IGNORED_OVERRIDE_PROPERTIES: &[&str] = &[
 
 /// Series-level properties an occurrence never inherits from its master.
 const SERIES_ONLY_PROPERTIES: &[&str] = &[
+    "recurrenceRule",
     "recurrenceRules",
     "excludedRecurrenceRules",
     "recurrenceOverrides",
@@ -837,14 +838,7 @@ pub(super) fn recurrence_from_jmap(
             "JMAP excludedRecurrenceRules cannot be represented by the shared recurrence model",
         );
     }
-    let rules = event.recurrence_rules().map(Vec::as_slice).unwrap_or(&[]);
-    if rules.len() > 1 {
-        return Err(
-            "multiple JMAP recurrenceRules cannot be represented by the shared recurrence model",
-        );
-    }
-    let rrule = rules
-        .first()
+    let rrule = single_stored_rule(event)?
         .map(|rule| rrule_from_jmap_recurrence_rule(rule, start, is_all_day, timezone))
         .transpose()?
         .flatten();
@@ -1133,15 +1127,19 @@ pub(super) fn jmap_patch_from_event_patch(
             .and_then(Value::as_str);
         refuse_unsynchronized_rule(rule, wire_start, context.is_all_day, operation)?;
     }
+    let legacy = if recurrence.is_some() || partial {
+        context
+            .current
+            .map(uses_legacy_rule)
+            .transpose()
+            .map_err(|message| unsupported(operation, message))?
+            .unwrap_or(false)
+    } else {
+        false
+    };
     if let Some(recurrence) = recurrence {
-        match encode_shared_rule(rule, written_start.as_ref(), context.is_all_day, operation)? {
-            Some(rule) => {
-                out.recurrence_rules(vec![rule]);
-            }
-            None => {
-                out.set_property("recurrenceRules", Value::Null);
-            }
-        }
+        let rule = encode_shared_rule(rule, written_start.as_ref(), context.is_all_day, operation)?;
+        write_rule_patch(&mut out, legacy, rule);
         let key_start = if utc_echo {
             written_start.as_ref()
         } else {
@@ -1206,9 +1204,54 @@ pub(super) fn jmap_patch_from_event_patch(
         };
         // An Outlook user expects individually added and cancelled meetings
         // to survive a rule edit, even when their stored dates cannot be read.
-        out.recurrence_rules(vec![rule]);
+        write_rule_patch(&mut out, legacy, Some(rule));
     }
     Ok(out)
+}
+
+// The calendars capability gives no recurrence dialect. Use the stored
+// spelling on edits because an Outlook user expects the same series to change.
+// With no spelling to follow, use the draft-26 singular property.
+fn uses_legacy_rule(event: &JmapCalendarEvent) -> Result<bool, &'static str> {
+    let legacy = event.property("recurrenceRules");
+    let has_legacy_rule = legacy.is_some_and(|value| {
+        !value.is_null() && value.as_array().is_none_or(|rules| !rules.is_empty())
+    });
+    if event.recurrence_rule().is_some() {
+        if has_legacy_rule {
+            return Err("JMAP event contains both recurrenceRule and recurrenceRules");
+        }
+        return Ok(false);
+    }
+    Ok(legacy.is_some() && (has_legacy_rule || event.property("recurrenceRule").is_none()))
+}
+
+fn single_stored_rule(event: &JmapCalendarEvent) -> Result<Option<&Value>, &'static str> {
+    if !uses_legacy_rule(event)? {
+        return Ok(event.recurrence_rule());
+    }
+    match event.property("recurrenceRules") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_array().map(Vec::as_slice) {
+            Some([]) => Ok(None),
+            Some([rule]) => Ok(Some(rule)),
+            _ => Err("JMAP recurrenceRules must contain at most one rule"),
+        },
+    }
+}
+
+fn write_rule_patch(out: &mut CalendarEventPatch, legacy: bool, rule: Option<Value>) {
+    match (legacy, rule) {
+        (true, Some(rule)) => {
+            out.recurrence_rules(vec![rule]);
+        }
+        (true, None) => {
+            out.set_property("recurrenceRules", Value::Null);
+        }
+        (false, rule) => {
+            out.recurrence_rule(rule.unwrap_or(Value::Null));
+        }
+    }
 }
 
 /// Inspect shapes without projecting the dates or decoding the stored pattern.
@@ -1233,14 +1276,10 @@ fn validate_partial_recurrence<'a>(
     {
         return Err(unsupported_shape());
     }
-    let rule = match property("recurrenceRules") {
-        None => None,
-        Some(value) => match value.as_array().map(Vec::as_slice) {
-            Some([]) => None,
-            Some([rule]) => Some(rule.as_object().ok_or_else(unsupported_shape)?),
-            _ => return Err(unsupported_shape()),
-        },
-    };
+    let rule = single_stored_rule(stored)
+        .map_err(|message| unsupported(operation, message))?
+        .map(|rule| rule.as_object().ok_or_else(unsupported_shape))
+        .transpose()?;
     let mut has_dates = false;
     for name in ["recurrenceOverrides", "excludedDates"] {
         if let Some(value) = property(name) {
@@ -1540,7 +1579,7 @@ pub(super) fn write_event_create(
     if let Some(rule) =
         encode_shared_rule(rule.as_ref(), Some(&written), event.is_all_day(), operation)?
     {
-        target.recurrence_rules(vec![rule]);
+        target.recurrence_rule(rule);
     }
     let overrides = overrides_on_written_clock(
         &event.recurrence,
@@ -1559,7 +1598,7 @@ pub(super) fn write_event_create(
 ///
 /// A patched occurrence is keyed by its original start and edits the master
 /// by JSON pointer. Changing the series start, zone or all-day mode moves
-/// the occurrences the keys name; replacing `recurrenceRules` or
+/// the occurrences the keys name; replacing a recurrence rule or
 /// `recurrenceOverrides` drops or rebases them (the shared model carries no
 /// patch to write back); and the whole-map `locations` and `participants`
 /// writes re-key entries that an override may point into or reference. An
@@ -1572,10 +1611,11 @@ pub(super) fn patch_disturbs_occurrences(
     patch: &CalendarEventPatch,
     current: &JmapCalendarEvent,
 ) -> bool {
-    const GUARDED: [&str; 7] = [
+    const GUARDED: [&str; 8] = [
         "start",
         "timeZone",
         "showWithoutTime",
+        "recurrenceRule",
         "recurrenceRules",
         "recurrenceOverrides",
         "locations",
@@ -2971,16 +3011,12 @@ pub(super) fn refuse_rekeyed_overrides(
     let all_day = |value: Option<&Value>| value.and_then(Value::as_bool).unwrap_or(false);
     let stored_mode = all_day(stored.property("showWithoutTime"));
     let mode = all_day(effective("showWithoutTime"));
-    if supplied.is_none()
-        && mode != stored_mode
-        && let Some(rules) = stored_rules(stored, "recurrenceRules")
-    {
+    if supplied.is_none() && mode != stored_mode {
         fn text(value: Option<&Value>) -> &str {
             value.and_then(Value::as_str).unwrap_or_default()
         }
         let reads = |start, mode, zone| {
-            rules
-                .iter()
+            stored_repeat_rules(stored)
                 .all(|rule| rrule_from_jmap_recurrence_rule(rule, start, mode, zone).is_ok())
         };
         if reads(text(stored_start), stored_mode, zone(stored_zone))
@@ -3006,10 +3042,9 @@ pub(super) fn refuse_rekeyed_overrides(
     // pattern. Only where the stored start was itself on the pattern, so a
     // series already held that way is not refused for what it held.
     if supplied.is_none()
-        && let Some(rules) = stored_rules(stored, "recurrenceRules")
         && let (Some(Some(new)), Some(Some(old))) = (wall(effective("start")), wall(stored_start))
     {
-        for rule in rules.iter().filter_map(decoded_stored_rule) {
+        for rule in stored_repeat_rules(stored).filter_map(decoded_stored_rule) {
             if rule.admits_start(new, mode) == Some(false)
                 && rule.admits_start(old, stored_mode) != Some(false)
             {
@@ -3028,14 +3063,14 @@ pub(super) fn refuse_rekeyed_overrides(
             .is_some_and(|keys| !keys.is_empty())
     };
     let kept_rule_unsafe = || {
-        stored_rules(stored, "recurrenceRules").is_some_and(|rules| {
-            rules.iter().any(|rule| {
-                rule.get("until").is_some()
-                    || (start.is_some_and(start_clock_moves) && decoded_stored_rule(rule).is_none())
-            })
+        stored_repeat_rules(stored).any(|rule| {
+            rule.get("until").is_some()
+                || (start.is_some_and(start_clock_moves) && decoded_stored_rule(rule).is_none())
         })
     };
-    let keyed = stored_rules(stored, "excludedRecurrenceRules").is_some()
+    let keyed = stored
+        .excluded_recurrence_rules()
+        .is_some_and(|rules| !rules.is_empty())
         || (supplied.is_none()
             && (has_keys("recurrenceOverrides")
                 || has_keys("excludedDates")
@@ -3049,11 +3084,13 @@ pub(super) fn refuse_rekeyed_overrides(
     Ok(())
 }
 
-fn stored_rules<'a>(event: &'a JmapCalendarEvent, name: &str) -> Option<&'a Vec<Value>> {
+// The move guards inspect every supplied rule, even when hydration would
+// refuse the event. Either wire property can hold a cutoff on the old clock.
+fn stored_repeat_rules(event: &JmapCalendarEvent) -> impl Iterator<Item = &Value> {
     event
-        .property(name)
-        .and_then(Value::as_array)
-        .filter(|rules| !rules.is_empty())
+        .recurrence_rule()
+        .into_iter()
+        .chain(event.recurrence_rules().into_iter().flatten())
 }
 
 fn decoded_stored_rule(rule: &Value) -> Option<bifrost_types::calendar::RecurrenceRule> {
@@ -3067,13 +3104,10 @@ fn decoded_stored_rule(rule: &Value) -> Option<bifrost_types::calendar::Recurren
 // A kept cutoff belongs to the old clock. As with an undecodable rule,
 // the move guard handles it independently of the UTC-equivalence proof.
 fn stored_rule_off_clock(event: &JmapCalendarEvent, start: &EventTime) -> bool {
-    stored_rules(event, "recurrenceRules").is_some_and(|rules| {
-        rules
-            .iter()
-            .filter(|rule| rule.get("until").is_none())
-            .filter_map(decoded_stored_rule)
-            .any(|rule| !rule_on_written_clock(&rule, start))
-    })
+    stored_repeat_rules(event)
+        .filter(|rule| rule.get("until").is_none())
+        .filter_map(decoded_stored_rule)
+        .any(|rule| !rule_on_written_clock(&rule, start))
 }
 
 // The JSCalendar event-query `after`/`before` filter conditions are

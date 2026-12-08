@@ -190,6 +190,7 @@ crate::define_open_property_enum! {
         FreeBusyStatus => "freeBusyStatus",
         RecurrenceId => "recurrenceId",
         RecurrenceIdTimeZone => "recurrenceIdTimeZone",
+        RecurrenceRule => "recurrenceRule",
         RecurrenceRules => "recurrenceRules",
         RecurrenceOverrides => "recurrenceOverrides",
         ExcludedRecurrenceRules => "excludedRecurrenceRules",

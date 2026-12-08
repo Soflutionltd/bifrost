@@ -134,6 +134,11 @@ macro_rules! ce_setters {
                 self
             }
 
+            pub(crate) fn recurrence_rule(&mut self, rule: serde_json::Value) -> &mut Self {
+                self.properties.insert("recurrenceRule".into(), rule);
+                self
+            }
+
             pub(crate) fn recurrence_rules(&mut self, rules: Vec<serde_json::Value>) -> &mut Self {
                 self.properties
                     .insert("recurrenceRules".into(), serde_json::Value::Array(rules));
