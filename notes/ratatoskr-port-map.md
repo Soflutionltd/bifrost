@@ -313,7 +313,7 @@ Highest value-to-effort: shared IMAP folders are ordinary folders behind a
 NAMESPACE prefix, so once scoped they reuse the entire CONDSTORE/QRESYNC
 `changes_stream` with **no new sync code**. Landed; the spec was retired at
 landing, so the durable record is git history (the A5c landing commit) and the
-reference docs: `reference/imap.md` "Shared / other-user folders (A5c)",
+reference docs: `reference/imap/account.md` "Shared folders",
 `reference/sync.md` `DisableScope`, `reference/error-model.md` `ScopeRevoked`.
 
 **Codec table correction (was stale).** The port-map originally listed

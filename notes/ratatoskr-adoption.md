@@ -218,7 +218,7 @@ at spec time.
   permission denial routes through `EngineDirective::DisableScope` (deletes that
   scope's cursor, broadcasts a scoped warning) while siblings keep syncing - it
   is NOT account-wide auth loss.
-- A5c delivered (see `reference/imap.md` "Shared / other-user folders (A5c)",
+- A5c delivered (see `reference/imap/account.md` "Shared folders",
   `reference/sync.md` `DisableScope`, `reference/error-model.md` `ScopeRevoked`):
   NAMESPACE-driven shared/other-user folder discovery with per-principal owner
   derivation, advisory ACL/MYRIGHTS read-gating at discovery, owner-tagged

@@ -212,7 +212,7 @@ shrink is not reclaimed; a claim holds its unit through rate admission and
 its whole body; credential refresh is single-flight outside the queues, so
 an open can wait on a refresh a backfill started (it needs that token anyway,
 and holds no claim); IMAP mail does not admit through net
-([imap.md](../imap.md)).
+([imap/account.md](../imap/account.md#work-class-priority)).
 
 ## Registry identities
 
