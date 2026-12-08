@@ -1077,7 +1077,7 @@ async fn the_public_page_door_refuses_a_caller_built_retirement() {
                 event,
                 crate::cursor::CoverageClaim {
                     lane_generation: None,
-                    reports: Vec::new(),
+                    reports: Default::default(),
                     generation: h.coverage.next_generation(),
                 },
                 h.coverage.scope_fence(&plain),
@@ -1402,7 +1402,7 @@ async fn the_public_page_door_refuses_a_checkpoint_of_another_scope() {
                     event,
                     crate::cursor::CoverageClaim {
                         lane_generation: None,
-                        reports: Vec::new(),
+                        reports: Default::default(),
                         generation: h.coverage.next_generation(),
                     },
                     h.coverage.scope_fence(under),

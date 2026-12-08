@@ -574,10 +574,11 @@ rejection.
   uses registration's fold before the survivor is published. It records no
   folded watermark either, so the engine's acknowledgement of the superseded id
   falls back to that id's own receipt and re-applies its claim (redundant, not
-  lossy), while `PendingCoverage::claim` reports it unknown. Each token retains
+  lossy), while `PendingCoverage::claim` reports it unknown. Each token encodes
   its cumulative evidence so any saved page can still be acknowledged after
-  restart, less the adjacent duplicate proofs `absorb` collapses; replacing that evidence with a compact reference requires a durable
-  evidence owner and a separately defined acknowledgement contract.
+  restart, less the adjacent duplicate proofs (equal domain and generation)
+  `absorb` collapses. In memory, receipts share that evidence; why the encoded
+  size is not bounded further is in `backfill.md`.
 
 ### Receiver membership
 

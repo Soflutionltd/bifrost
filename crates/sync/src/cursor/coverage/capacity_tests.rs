@@ -58,7 +58,7 @@ impl Harness {
             checkpoint.clone(),
             CoverageClaim {
                 lane_generation: None,
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation: crate::cursor::WalkGeneration::for_test(0),
             },
         );
@@ -205,7 +205,7 @@ async fn a_departure_records_only_the_pages_it_had_sent() {
         page(&scope_a(), "page:10:20", 1),
         CoverageClaim {
             lane_generation: None,
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -281,7 +281,7 @@ async fn a_departure_judges_each_subsumed_page_by_its_own_stamp() {
         page(&scope_a(), "page:0:10", 2),
         CoverageClaim {
             lane_generation: None,
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -379,7 +379,7 @@ async fn a_page_not_yet_sent_is_never_swept() {
         page(&scope_a(), "page:0:10", 1),
         CoverageClaim {
             lane_generation: None,
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );

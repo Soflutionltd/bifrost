@@ -141,7 +141,7 @@ async fn a_departure_after_done_voids_its_acknowledgement() {
                 Checkpoint::Change(crate::test_common::cursor_for(&scope(), b"next")),
                 CoverageClaim {
                     lane_generation: None,
-                    reports: Vec::new(),
+                    reports: Default::default(),
                     generation: WalkGeneration::for_test(3),
                 },
                 PendingCoverage::initial_fence(),
@@ -360,7 +360,7 @@ async fn an_admitted_replay_answered_durable_stays_durable_on_retry() {
         next.clone(),
         CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: WalkGeneration::for_test(3),
         },
     );
@@ -433,7 +433,7 @@ async fn an_unversioned_admitted_replay_cannot_confirm_an_establishment() {
         next.clone(),
         CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: WalkGeneration::for_test(3),
         },
     );

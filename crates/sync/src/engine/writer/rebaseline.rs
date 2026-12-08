@@ -258,7 +258,7 @@ impl Writer {
                                 checkpoint.clone(),
                                 crate::cursor::CoverageClaim {
                                     lane_generation,
-                                    reports: Vec::new(),
+                                    reports: Default::default(),
                                     generation: coverage.next_generation(),
                                 },
                                 end.key.fence,

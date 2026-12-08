@@ -21,21 +21,20 @@ an entry wrong.
 Each entry names the hunt scope(s) that reported it. The raw reports are in the
 commit that precedes this file's.
 
-## BUG-176 - Open rulings and design residue from the wave 10 to 16 lateral findings
+## BUG-1170 - A subsumed backfill page retains its whole receipt where it needs only identity and delivery facts
 
-**Reported by:** wave 10 to 16 fixers (lateral). The rest of the bundle landed
-or was refused; one design item remains.
+**Reported by:** BUG-176 spar (lateral, a proposal rather than a defect).
 
-- Sync `PendingCoverage::supersede` (standalone public form) cannot update a
-  receipt a consumer already saved, and `AckToken` receipts hold the cumulative
-  claim. Narrowed: `CoverageClaim::absorb` now collapses adjacent identical
-  `Complete` proofs, so a clean single-domain walk is one proof per token and
-  linear retained evidence. Residue: degraded evidence, and clean pages over
-  distinct domains, still accumulate per page. A hard bound needs a durable
-  evidence owner (a store row tokens reference) and a new acknowledgement
-  contract. A cheaper in-process alternative, unbuilt: share report prefixes
-  between receipts (persistent list) so memory is linear while each token
-  still encodes standalone; serialized size stays cumulative.
+`SubsumedPage` in `crates/sync/src/cursor/coverage.rs` holds a full `AckToken`
+(an `Arc<PublicationReceipt>` with its coverage claim), but the departure sweep
+and capacity accounting read only its identity, `delivered_at` and readers, and
+a folded acknowledgement reads evidence from the token the consumer presents.
+Since claims share storage (`ReportList`), retention is already linear; slimming
+the record to identity plus the small authority fields would also let old proof
+branches be reclaimed once no consumer token or pending claim names them. The
+same applies to the folded watermarks that hold whole tokens only to compare
+them. Check every reader of `page.id` (retire, ack lookup in reverse, eviction
+carry-forward of `claims.pending`) before narrowing.
 
 ## BUG-190 - A Graph subscription row this process does not know still 409s every subscribe for its resource
 

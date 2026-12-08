@@ -428,7 +428,7 @@ impl PagePublisher {
             return Ok(InventoryPublication::Refused(
                 crate::cursor::CoverageClaim {
                     lane_generation: None,
-                    reports: Vec::new(),
+                    reports: Default::default(),
                     generation,
                 },
             ));
@@ -480,7 +480,7 @@ impl PagePublisher {
         } else {
             let empty = crate::cursor::CoverageClaim {
                 lane_generation: None,
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation,
             };
             // This page belongs to the prefix Done would certify, even though
@@ -793,7 +793,7 @@ impl PagePublisher {
                     // claim back as well would record it twice.
                     return PagePublish::LedgerMismatch(crate::cursor::CoverageClaim {
                         lane_generation: None,
-                        reports: Vec::new(),
+                        reports: Default::default(),
                         generation,
                     });
                 }

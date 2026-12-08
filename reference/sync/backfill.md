@@ -451,12 +451,27 @@ That retained history is unbounded PER PARTITION, and for the `Full` plan -
 which is what JMAP Email uses - there is one partition per scope, so it is
 unbounded over the whole scope's backfill: one `AckToken`, its
 `PublicationReceipt` and its coverage claim per page the consumer read and did
-not acknowledge. Each such claim is cumulative, but `CoverageClaim::absorb`
-collapses every maximal run of adjacent `Complete` reports over an identical
-domain and generation to one, so a clean walk over one partition domain holds one proof per
-claim and the retained evidence grows linearly in pages. Degraded reports, and
-proofs separated by any other report, are never merged, so a walk with debt or
-with distinct clean domains still grows faster.
+not acknowledge. Each such claim is cumulative, but the claims share storage:
+a claim's reports are a `ReportList`, and a fold makes the survivor's list a new
+segment over the folded live list, so each retained receipt costs only the
+reports its own publication added. Retained evidence is therefore linear in the
+partition's pages whatever the reports are. Debt-only projections (the
+watermark-mismatch fold, the departure sweep's demotion) share the longest
+proof-free prefix, so repeated demotions do not copy the chain again.
+`CoverageClaim::absorb` also collapses every maximal run of adjacent `Complete`
+reports over an identical domain and generation to one, an invariant every
+`ReportList` construction keeps.
+
+Only memory is shared. Each ENCODED token is standalone and cumulative, so a
+consumer that saves every page's token without acknowledging stores bytes that
+grow with the square of the pages carrying debt. That is the price of the
+restart contract - any saved page token acknowledges alone after a crash - and a
+hard bound was refused. A durable evidence row referenced by tokens needs a
+store write before each page is handed out, a lifetime for rows that saved
+tokens may name indefinitely, and a missing-row outcome that cannot certify a
+position past unknown debt; a token encoding only its delta ends "acknowledge
+only the last page". A consumer-side evidence journal that reconstructs a
+standalone token on demand is the candidate if the byte cost ever matters.
 Marking is keyed on the numbering: a reader the delivery gate never handed out
 is not the acknowledger, and letting its read free the producer would let a walk
 run a whole ring ahead of whoever answers for the pages.

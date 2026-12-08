@@ -249,7 +249,7 @@ fn an_evicted_backfill_page_counts_as_lost() {
             }),
             CoverageClaim {
                 lane_generation: None,
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation: WalkGeneration::for_test(1),
             },
         );

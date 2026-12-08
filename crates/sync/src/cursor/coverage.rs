@@ -44,6 +44,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bifrost_types::{Checkpoint, CursorScope, InventoryCoverageReport};
 
+mod reports;
+pub(crate) use reports::ReportList;
+
 /// Engine-issued identity for one checkpoint publication.
 ///
 /// Monotonic identity plus the immutable receipt needed to acknowledge after
@@ -409,7 +412,12 @@ pub struct CoverageClaim {
     /// and stamping them all with one generation would let an older walk's
     /// proof discharge debt a newer walk observed, or make older debt read as
     /// newer.
-    pub(crate) reports: Vec<StampedReport>,
+    ///
+    /// Stored as a shared-prefix sequence: a fold makes the survivor's list
+    /// a new segment over the folded live list, so the receipts of a
+    /// partition's superseded pages share their common evidence in memory
+    /// (see `reports::ReportList`).
+    pub(crate) reports: ReportList,
     /// The newest generation any report carries (or the publishing walk's,
     /// for a claim with none). Only the acknowledgement token's header reads
     /// it; every ingestion reads the per-report stamp.
@@ -468,7 +476,8 @@ impl CoverageClaim {
                 report,
                 generation,
                 origin: Some(super::ledger::ReportOrigin::mint()),
-            }],
+            }]
+            .into(),
             generation,
         }
     }
@@ -491,15 +500,15 @@ impl CoverageClaim {
     /// degraded page - stays a separator, because `Complete(D); Degraded(a);
     /// Complete(D)` discharges `a` and the shorter sequence would not.
     /// Degraded reports are never merged; they are the debt itself.
-    pub fn absorb(&mut self, mut other: Self) {
-        other.reports.append(&mut self.reports);
-        self.reports = other.reports;
-        self.reports.dedup_by(|later, earlier| {
-            later.is_complete()
-                && earlier.is_complete()
-                && later.domain == earlier.domain
-                && later.generation == earlier.generation
-        });
+    ///
+    /// The collapse is an invariant of `ReportList` (every construction
+    /// applies it), so a fold checks only the seam and this claim's own
+    /// reports. `other`'s list is shared, not copied: this is what keeps a
+    /// partition's retained receipts linear rather than quadratic.
+    pub fn absorb(&mut self, other: Self) {
+        let mut reports = other.reports;
+        reports.extend(std::mem::take(&mut self.reports));
+        self.reports = reports;
         self.generation = self.generation.max(other.generation);
     }
 
@@ -515,7 +524,7 @@ impl CoverageClaim {
     /// objects nobody sees again.
     #[must_use]
     pub fn debt_only(mut self) -> Self {
-        self.reports.retain(|report| !report.is_complete());
+        self.reports = self.reports.debt_only();
         self
     }
 
@@ -528,7 +537,7 @@ impl CoverageClaim {
     /// `Complete` report.
     #[must_use]
     pub fn proves(&self) -> bool {
-        self.reports.iter().any(|report| report.is_complete())
+        self.reports.proves()
     }
 }
 
@@ -715,8 +724,14 @@ struct BoundaryEntry {
     /// The cumulative claim is also intentional restart evidence: an application
     /// can save any page token and retry its acknowledgement after a crash. A
     /// number-only receipt would lose both that page's debt and its coverage
-    /// proof. Bounding this requires a durable evidence owner and a new token
-    /// contract, not dropping evidence from tokens already handed out.
+    /// proof. In memory those claims share storage (`ReportList`): each
+    /// receipt's list extends the one it folded, so the retained evidence is
+    /// linear in the partition's pages, not quadratic. Each ENCODED token stays
+    /// standalone and cumulative. A hard bound was refused: a durable evidence
+    /// row would need a store write before every page is handed out, a
+    /// lifetime for rows a consumer's saved tokens may name forever, and a
+    /// missing-row outcome that cannot certify past unknown debt; encoding only
+    /// a delta would end "acknowledge only the last page".
     /// Filed rather than fixed: dropping a read subsumed page's receipt claim once
     /// every eligible reader has read it would bound this, at the cost of the
     /// departure sweep no longer being able to judge that page's completion
@@ -1569,7 +1584,7 @@ impl PendingCoverage {
     ) -> AckToken {
         self.publish(CoverageClaim {
             lane_generation: None,
-            reports: Vec::new(),
+            reports: Default::default(),
             generation,
         })
     }
@@ -1810,9 +1825,8 @@ impl PendingCoverage {
         // and both of the reset's passes walk straight past it. A publication
         // absorbs what it can actually make durable and leaves the rest carried.
         if let Some(carried) = ledger.claims.carried.take() {
-            let (mine, theirs): (Vec<_>, Vec<_>) = carried
+            let (mine, theirs) = carried
                 .reports
-                .into_iter()
                 .partition(|report| stream.scope() == Some(&report.domain.scope));
             if !mine.is_empty() {
                 claim.absorb(CoverageClaim {
@@ -2442,7 +2456,7 @@ impl PendingCoverage {
             .retain(|entry| entry.stream.scope().is_none());
         let mut debt = ledger.claims.carried.take().unwrap_or(CoverageClaim {
             lane_generation: None,
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::PendingCoverage::initial_generation(),
         });
         let ids: Vec<_> = ledger
@@ -4016,7 +4030,7 @@ impl PendingCoverage {
         });
         let mut carried = CoverageClaim {
             lane_generation: None,
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::PendingCoverage::initial_generation(),
         };
         for id in &ids {
@@ -4034,14 +4048,13 @@ impl PendingCoverage {
         // volatile slot and was gone. The reset is the writer's one durable
         // transition for the scope, so it has to be where that debt lands.
         if let Some(pending) = ledger.claims.carried.take() {
-            let (mine, theirs): (Vec<_>, Vec<_>) = pending
+            let (mine, theirs) = pending
                 .reports
-                .into_iter()
                 .partition(|report| report.domain.scope == *scope);
             for report in mine {
                 carried.absorb(CoverageClaim {
                     lane_generation: None,
-                    reports: vec![report],
+                    reports: vec![report].into(),
                     generation: pending.generation,
                 });
             }
@@ -4146,8 +4159,9 @@ impl PendingCoverage {
     /// same reports twice is redundant rather than lossy.
     // A receipt already saved in an external transaction cannot be changed by
     // this registry; mutating shared memory would only fix same-process
-    // clones, not saved bytes. Bounding receipts or making this fold durable
-    // needs a durable evidence owner and a new acknowledgement contract.
+    // clones, not saved bytes. Making this fold durable would need a durable
+    // evidence owner and a new acknowledgement contract, which were refused
+    // (see `BoundaryEntry::subsumed`).
     pub fn supersede(&self, superseded: AckToken, survivor: AckToken) {
         if superseded.1.account != self.account || survivor.1.account != self.account {
             return;
@@ -4591,7 +4605,7 @@ mod tests {
             backfill_checkpoint(b"page"),
             CoverageClaim {
                 lane_generation: None,
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation: pending.next_generation(),
             },
         );
@@ -4637,7 +4651,7 @@ mod tests {
         OpaqueChangeState, PrimaryCause, ProtocolKind, RequestCause,
     };
 
-    fn scope() -> CursorScope {
+    pub(super) fn scope() -> CursorScope {
         CursorScope::Type(ObjectType::Email)
     }
 
@@ -4835,7 +4849,7 @@ mod tests {
             )
             .expect_err("stale");
         assert_eq!(refused.generation, claim.generation);
-        let encoded = |reports: &[super::StampedReport]| {
+        let encoded = |reports: &super::ReportList| {
             let mut ledger = crate::cursor::DebtLedger::default();
             for stamped in reports {
                 ledger.ingest(&stamped.report, stamped.generation, 1);
@@ -4982,7 +4996,7 @@ mod tests {
         assert!(matches!(p.claim_repair(repair), ClaimLookup::Apply(_)));
     }
 
-    fn degraded(key: &str) -> InventoryCoverageReport {
+    pub(super) fn degraded(key: &str) -> InventoryCoverageReport {
         let error = AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::Malformed {
             detail: DiagnosticText::support_only("unrepresentable"),
         }))
@@ -5981,6 +5995,40 @@ mod tests {
         assert_eq!(claim.reports.len(), 1, "the live claim");
     }
 
+    /// Superseded degraded pages stay retained with their receipts while the
+    /// consumer reads without acknowledging. Each receipt must share the
+    /// evidence of the page it folded rather than hold its own copy, or the
+    /// retained reports grow with the square of the partition's pages.
+    #[test]
+    fn superseded_receipts_share_their_folded_evidence() {
+        let publications = PendingCoverage::new();
+        let mut receipts = Vec::new();
+        for page in 0..4u8 {
+            receipts.push(publications.register(
+                backfill_checkpoint(b"one-partition"),
+                CoverageClaim::new(
+                    degraded(&format!("k{page}")),
+                    crate::cursor::WalkGeneration::for_test(1),
+                ),
+            ));
+        }
+        assert_eq!(publications.retained_history(), 3);
+        for pair in receipts.windows(2) {
+            assert_eq!(
+                pair[1].1.claim.reports.len(),
+                pair[0].1.claim.reports.len() + 1
+            );
+            assert!(
+                pair[1]
+                    .1
+                    .claim
+                    .reports
+                    .shares_storage_with(&pair[0].1.claim.reports),
+                "a later receipt must extend the earlier one in place"
+            );
+        }
+    }
+
     /// Only ADJACENT equal proofs collapse. A degraded report between two
     /// proofs of the same domain is discharged by the second, so neither proof
     /// may go, and no degraded report is ever merged.
@@ -5993,6 +6041,7 @@ mod tests {
                 .into_iter()
                 .map(|report| super::StampedReport::unidentified(report, generation))
                 .collect::<Vec<_>>()
+                .into()
         };
         let mut claim = CoverageClaim {
             lane_generation: None,
@@ -6184,7 +6233,7 @@ mod retirement_generation_tests {
                 account_reset: 0,
                 lane,
             }),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: coverage.next_generation(),
         }
     }

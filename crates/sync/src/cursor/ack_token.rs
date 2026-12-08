@@ -425,7 +425,7 @@ fn decode_body(mut reader: Reader<'_>, version: u8) -> Result<AckToken, Error> {
             checkpoint,
             claim: CoverageClaim {
                 lane_generation,
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation,
             },
             walk_watermark,
@@ -581,7 +581,7 @@ mod tests {
             checkpoint(b"saved"),
             CoverageClaim {
                 lane_generation: None,
-                reports: stamped.clone(),
+                reports: stamped.clone().into(),
                 generation,
             },
         );
@@ -835,7 +835,7 @@ mod tests {
         let token = issuing.publish_settling(
             CoverageClaim {
                 lane_generation: None,
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation: issuing.next_generation(),
             },
             Some(settlement),

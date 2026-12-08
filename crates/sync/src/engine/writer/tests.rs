@@ -780,7 +780,7 @@ async fn provisional_ack_abort_case(case: &str) {
     };
     let empty_claim = || crate::cursor::CoverageClaim {
         lane_generation: Some(generation),
-        reports: Vec::new(),
+        reports: Default::default(),
         generation: crate::cursor::WalkGeneration::for_test(0),
     };
     // "publication": a repair-lane token from another ledger, rejected.
@@ -854,7 +854,7 @@ async fn a_reattach_insert_keeps_a_row_acknowledged_during_its_setup() {
         checkpoint.clone(),
         crate::cursor::CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -5321,7 +5321,7 @@ async fn a_committed_ack_cannot_publish_a_retired_lane_to_the_snapshot() {
         checkpoint,
         crate::cursor::CoverageClaim {
             lane_generation: Some(original.generations().change),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -5377,7 +5377,7 @@ async fn a_local_restart_survives_a_crash_behind_an_in_store_ack() {
             Checkpoint::Change(cursor.clone()),
             crate::cursor::CoverageClaim {
                 lane_generation: Some(generation),
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation: crate::cursor::WalkGeneration::for_test(2),
             },
         );
@@ -5881,7 +5881,7 @@ async fn ckpt_resolution_refuses_a_watermarked_replay_after_store_retirement() {
         Checkpoint::Change(change_cursor(b"before-retirement")),
         crate::cursor::CoverageClaim {
             lane_generation: Some(lane.generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: coverage.next_generation(),
         },
     );
@@ -5962,7 +5962,7 @@ async fn backfill_pages_acknowledged_follows_the_frontier_and_the_commit() {
             Checkpoint::Backfill(backfill_row(&scope, partition, 1)),
             crate::cursor::CoverageClaim {
                 lane_generation: Some(lane.generation),
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation: coverage.next_generation(),
             },
         );

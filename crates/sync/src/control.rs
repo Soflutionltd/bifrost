@@ -808,7 +808,7 @@ impl SyncControl {
             checkpoint,
             crate::cursor::CoverageClaim {
                 lane_generation,
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation: crate::cursor::PendingCoverage::initial_generation(),
             },
             expected_fence,
@@ -842,7 +842,7 @@ impl SyncControl {
                 checkpoint,
                 crate::cursor::CoverageClaim {
                     lane_generation,
-                    reports: Vec::new(),
+                    reports: Default::default(),
                     generation,
                 },
                 expected_fence,
@@ -878,7 +878,7 @@ impl SyncControl {
             checkpoint,
             crate::cursor::CoverageClaim {
                 lane_generation,
-                reports: Vec::new(),
+                reports: Default::default(),
                 generation,
             },
         )

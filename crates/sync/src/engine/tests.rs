@@ -140,7 +140,7 @@ fn publish_a_marker(
         crate::cursor::CoverageClaim {
             // These fixtures mint markers on a fresh backfill lane.
             lane_generation: Some(crate::LaneGeneration::default()),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
         walk_watermark,
@@ -488,7 +488,7 @@ async fn a_marker_ack_retried_after_a_store_failure_keeps_the_scopes_rows() {
         &page,
         crate::cursor::CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -573,7 +573,7 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
         &page,
         crate::cursor::CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -590,7 +590,7 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
         &backfill_checkpoint(bifrost_types::Partition(b"page:10:20".to_vec())),
         crate::cursor::CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -2885,7 +2885,7 @@ async fn a_withheld_completion_sentinel_is_not_announced_durable() {
         &completion,
         crate::cursor::CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(1),
         },
     );
@@ -3480,7 +3480,7 @@ async fn an_aborted_reattach_spares_a_cursor_an_ack_has_claimed() {
         &Checkpoint::Change(cursor("acked")),
         crate::cursor::CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -4998,7 +4998,7 @@ async fn an_already_persisted_change_ack_promotes_no_provisional_row() {
         &checkpoint,
         crate::cursor::CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -5054,7 +5054,7 @@ async fn a_replayed_ack_does_not_promote_a_replacement_row() {
         &checkpoint,
         crate::cursor::CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
@@ -5127,7 +5127,7 @@ async fn a_prior_attachments_change_receipt_does_not_rewind_the_durable_cursor()
         &newer,
         crate::cursor::CoverageClaim {
             lane_generation: Some(generation),
-            reports: Vec::new(),
+            reports: Default::default(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
