@@ -76,6 +76,103 @@ pub struct MessageAttachment {
     pub truncated: bool,
 }
 
+/// A reference to one stored part occurrence of a draft, for removing it with
+/// [`crate::DraftEdit::remove_parts`].
+///
+/// It names an occurrence, never content: two parts with identical bytes are
+/// two references. It is bound to the exact stored version of the draft it
+/// was read from (the provider's message id, its part id, and a witness of
+/// that part's blob and header fields), so after any save that replaces the
+/// draft a fresh read is needed, and a reference that no longer names the
+/// same stored part makes the whole edit refuse rather than remove a
+/// different one. Valid only with the account that returned it, like the
+/// draft handle itself. Opaque to consumers; constructed by protocol crates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentPart {
+    message: ObjectId,
+    part: String,
+    blob: String,
+    headers: Vec<(String, String)>,
+}
+
+impl AttachmentPart {
+    /// For protocol crates: the message the part belongs to, the provider's
+    /// part id, and the witness (the part's blob id and its header fields
+    /// in order, as the provider reports them).
+    pub fn new(
+        message: ObjectId,
+        part: String,
+        blob: String,
+        headers: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            message,
+            part,
+            blob,
+            headers,
+        }
+    }
+
+    /// The message the part belongs to.
+    pub fn message(&self) -> &ObjectId {
+        &self.message
+    }
+
+    /// Set the message id, for a protocol crate that qualifies hydrated ids
+    /// after building the reference.
+    pub fn set_message(&mut self, message: ObjectId) {
+        self.message = message;
+    }
+
+    /// The provider's part id.
+    pub fn part(&self) -> &str {
+        &self.part
+    }
+
+    /// The witnessed blob id.
+    pub fn blob(&self) -> &str {
+        &self.blob
+    }
+
+    /// The witnessed header fields, in order.
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+}
+
+/// One stored part of a draft that `draft_update` can remove by reference:
+/// an attachment or a named inline resource (a Content-ID or
+/// Content-Location the HTML may load). Listed separately from
+/// [`Message::attachments`], which keeps its reader meaning; every field
+/// here describes the same stored part the reference names.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct DraftPart {
+    pub part: AttachmentPart,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    /// Bare Content-ID, no angle brackets.
+    pub content_id: Option<String>,
+    pub content_location: Option<String>,
+    pub size: Option<u64>,
+    pub source: AttachmentSource,
+}
+
+impl DraftPart {
+    /// For protocol crates.
+    pub fn new(part: AttachmentPart, source: AttachmentSource) -> Self {
+        Self {
+            part,
+            filename: None,
+            content_type: None,
+            content_id: None,
+            content_location: None,
+            size: None,
+            source,
+        }
+    }
+}
+
 /// One hydrated message returned by `message_hydrate` or sitting
 /// inside a `ThreadHydration`.
 ///
@@ -115,6 +212,12 @@ pub struct Message {
     pub body_html: Option<String>,
     /// Decoded attachment metadata and, where available, content source.
     pub attachments: Vec<MessageAttachment>,
+    /// The stored parts of a draft that `draft_update` can remove by
+    /// reference. Empty when the message is not a draft, the projection
+    /// carries no body, the provider has no part-level removal (only JMAP
+    /// has one), or the draft's structure is not one its editor can change:
+    /// empty means no removable occurrence was established.
+    pub draft_parts: Vec<DraftPart>,
     /// Total size in bytes when the protocol exposes it.
     pub size_bytes: Option<u64>,
     /// In-Reply-To header value.

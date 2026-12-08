@@ -234,11 +234,12 @@ pub(super) async fn attachment_parts(
         // Carry the Content-ID so a `cid:` reference in the HTML body
         // resolves to this part. JMAP's `cid` property is the bare token
         // (no angle brackets); strip any the caller supplied.
-        if let Some(cid) = attachment.content_id.as_deref().map(|cid| {
-            cid.trim()
-                .trim_matches(|c| c == '<' || c == '>')
-                .to_string()
-        }) && !cid.is_empty()
+        // The draft edit plans takeovers from the same normalizer.
+        if let Some(cid) = attachment
+            .content_id
+            .as_deref()
+            .map(super::draft_edit::bare_cid)
+            && !cid.is_empty()
         {
             part = part.with_content_id(cid);
         } else {

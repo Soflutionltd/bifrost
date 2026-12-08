@@ -277,6 +277,10 @@ fn stored_with_body() -> serde_json::Value {
 }
 
 async fn update(server: &DraftServer, patch: DraftPatch) -> Result<DraftUpdated, AccountError> {
+    update_edit(server, patch.into()).await
+}
+
+async fn update_edit(server: &DraftServer, edit: DraftEdit) -> Result<DraftUpdated, AccountError> {
     let client = crate::client::Client::with_transport(
         server.clone(),
         session(),
@@ -285,7 +289,7 @@ async fn update(server: &DraftServer, patch: DraftPatch) -> Result<DraftUpdated,
     .unwrap();
     let mail: MailAccount = crate::sync::registry::Slot::new(client, "primary");
     let submission = mail.view::<crate::core::capability::Submission>().unwrap();
-    draft_update(mail, Some(submission), handle("d1"), patch).await
+    draft_update(mail, Some(submission), handle("d1"), edit).await
 }
 
 /// A draft handle as the account mints it: qualified with its account.
@@ -1022,5 +1026,172 @@ fn write_leg_classifier_reads_the_wire_answer() {
     for (name, error, expected) in cases {
         let (_, application) = write_leg_error(error, AccountOperation::DraftUpdate);
         assert_eq!(application, expected, "{name}");
+    }
+}
+
+/// mixed[html, logo (Content-ID, no disposition), banner (Content-Location
+/// only), banner copy (same bytes, another location)].
+fn stored_with_resources() -> serde_json::Value {
+    let mut stored = stored_with_body();
+    let leaf = |id: &str, blob: &str, extra: serde_json::Value| {
+        let mut headers = vec![json!({"name": "Content-Type", "value": " image/png"})];
+        headers.extend(extra.as_array().unwrap().iter().cloned());
+        json!({"partId": id, "blobId": blob, "type": "image/png", "headers": headers})
+    };
+    let mut logo = leaf(
+        "3",
+        "logo",
+        json!([{"name": "Content-ID", "value": " <logo@x>"}]),
+    );
+    logo["cid"] = json!("logo@x");
+    stored["bodyStructure"] = json!({"type": "multipart/mixed", "headers": [
+        {"name": "Content-Type", "value": " multipart/mixed; boundary=\"b\""}
+    ], "subParts": [
+        {"partId": "2", "blobId": "hblob", "type": "text/html", "headers": [
+            {"name": "Content-Type", "value": " text/html; charset=utf-8"}
+        ]},
+        logo,
+        leaf("4", "png", json!([{"name": "Content-Location", "value": " https://x/a.png"}])),
+        leaf("5", "png", json!([{"name": "Content-Location", "value": " https://x/b.png"}])),
+    ]});
+    stored
+}
+
+/// The reference a hydration of `stored` would hand out for `part_id`.
+fn reference(stored: &serde_json::Value, part_id: &str) -> bifrost_types::AttachmentPart {
+    let part = stored["bodyStructure"]["subParts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["partId"] == part_id)
+        .unwrap();
+    let headers = part["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|header| {
+            (
+                header["name"].as_str().unwrap().to_string(),
+                header["value"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    bifrost_types::AttachmentPart::new(
+        bifrost_types::ObjectId(handle("d1").0),
+        part_id.to_string(),
+        part["blobId"].as_str().unwrap().to_string(),
+        headers,
+    )
+}
+
+fn created_parts(server: &DraftServer) -> Vec<serde_json::Value> {
+    let sets = server.args("Email/set");
+    let create = sets[0]["create"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    create["bodyStructure"]["subParts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_named_inline_resource_is_removed_by_its_reference() {
+    let stored = stored_with_resources();
+    let server = DraftServer::new(stored.clone());
+    let edit = DraftEdit::from(DraftPatch::default()).removing([reference(&stored, "3")]);
+    let updated = update_edit(&server, edit).await.unwrap();
+    assert!(matches!(updated.original, OriginalDraft::Replaced));
+    let blobs = created_parts(&server)
+        .iter()
+        .map(|part| part["blobId"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(blobs, ["hblob", "png", "png"], "only the logo goes");
+
+    // Of two byte-identical location-only copies, exactly the named one
+    // goes, and a full list (which would keep both) applies to the rest.
+    let server = DraftServer::new(stored.clone());
+    let mut patch = DraftPatch::default();
+    patch.attachments_inline = Some(Vec::new());
+    let edit = DraftEdit::from(patch).removing([reference(&stored, "4")]);
+    let _updated = update_edit(&server, edit).await.unwrap();
+    let parts = created_parts(&server);
+    assert_eq!(parts.len(), 3, "{parts:?}");
+    assert_eq!(parts[2]["header:Content-Location"], " https://x/b.png");
+    assert_eq!(parts[1]["blobId"], "logo");
+}
+
+#[tokio::test]
+async fn a_removal_that_cannot_be_resolved_refuses_before_any_effect() {
+    let stored = stored_with_resources();
+    let mut other = reference(&stored, "3");
+    other = bifrost_types::AttachmentPart::new(
+        bifrost_types::ObjectId(handle("d0").0),
+        other.part().to_string(),
+        other.blob().to_string(),
+        other.headers().to_vec(),
+    );
+    let mut swapped = reference(&stored, "5");
+    swapped = bifrost_types::AttachmentPart::new(
+        swapped.message().clone(),
+        "4".to_string(),
+        swapped.blob().to_string(),
+        swapped.headers().to_vec(),
+    );
+    let body = bifrost_types::AttachmentPart::new(
+        bifrost_types::ObjectId(handle("d1").0),
+        "2".to_string(),
+        "hblob".to_string(),
+        Vec::new(),
+    );
+    let gone = bifrost_types::AttachmentPart::new(
+        bifrost_types::ObjectId(handle("d1").0),
+        "9".to_string(),
+        "x".to_string(),
+        Vec::new(),
+    );
+    let cases = [
+        ("another message", vec![other]),
+        (
+            "a byte-identical copy under another location",
+            vec![swapped],
+        ),
+        ("a body leaf", vec![body]),
+        ("no part", vec![gone]),
+        (
+            "one part twice",
+            vec![reference(&stored, "3"), reference(&stored, "3")],
+        ),
+    ];
+    for (name, parts) in cases {
+        let mut server = DraftServer::new(stored.clone());
+        // A staging Email to clean up: the refusal must come first.
+        server.stagings = vec!["st1"];
+        let mut patch = DraftPatch::default();
+        patch.attachments_inline = Some(vec![bifrost_types::AttachmentInline {
+            filename: "a.txt".into(),
+            mime: "text/plain".into(),
+            data: bytes::Bytes::from_static(b"a"),
+            inline: false,
+            content_id: None,
+        }]);
+        let error = update_edit(&server, DraftEdit::from(patch).removing(parts))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(_)
+            ),
+            "{name}: {error:?}"
+        );
+        assert!(
+            server.uploads.lock().unwrap().is_empty(),
+            "{name}: uploaded"
+        );
+        assert!(server.args("Email/set").is_empty(), "{name}: wrote");
     }
 }

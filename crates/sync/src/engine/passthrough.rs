@@ -906,10 +906,10 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
         draft: bifrost_types::DraftHandle,
-        patch: bifrost_types::DraftPatch,
+        edit: bifrost_types::DraftEdit,
     ) -> Result<bifrost_types::DraftUpdated, Error> {
         self.direct_call(account_id, "draft_update", |account| {
-            account.draft_update(draft, patch)
+            account.draft_update(draft, edit)
         })
         .await
     }

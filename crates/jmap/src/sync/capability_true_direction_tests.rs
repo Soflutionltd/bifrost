@@ -1157,7 +1157,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         account
             .draft_update(
                 DraftHandle(crate::sync::foreign::encode_object(PRIMARY, "d1")),
-                patch,
+                patch.into(),
             )
             .await,
     );
@@ -1203,6 +1203,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             "id": "d1",
             "keywords": {"$draft": true},
             "from": [{"email": "user@example.test"}],
+            "header:From:all": [" user@example.test"],
             "to": [{"email": "to@example.test"}],
             "cc": [{"email": "cc@example.test"}],
             "bcc": [{"email": "bcc@example.test"}]

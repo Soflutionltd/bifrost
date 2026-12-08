@@ -3242,6 +3242,7 @@ struct SendTransport {
     fail_probe_after_submission: bool,
     missing_email: bool,
     draft_keywords: Option<serde_json::Value>,
+    draft_from_fields: Vec<&'static str>,
     implicit_email_state: Option<&'static str>,
     /// How the implicit Email/set (emitted only while
     /// `implicit_email_state` is set) answers for the Email: `"applied"`,
@@ -3332,6 +3333,7 @@ impl SendTransport {
             fail_probe_after_submission,
             missing_email,
             draft_keywords: Some(serde_json::json!({"$DrAfT": true})),
+            draft_from_fields: vec![" identity@example.test"],
             implicit_email_state: None,
             implicit_answer: "applied",
             create_http_status: None,
@@ -3731,6 +3733,12 @@ impl crate::test_wire::ServerDouble for SendTransport {
                                         serde_json::json!([{"email": "identity@example.test"}]);
                                     email["to"] =
                                         serde_json::json!([{"email": "rcpt@example.test"}]);
+                                }
+                                if args["properties"].as_array().is_some_and(|names| {
+                                    names.iter().any(|name| name == "header:From:all")
+                                }) {
+                                    email["header:From:all"] =
+                                        serde_json::json!(self.draft_from_fields);
                                 }
                                 if args["properties"]
                                     .as_array()
@@ -5225,7 +5233,7 @@ async fn separate_submission_account_routes_receipts_and_drafts() {
         mail.clone(),
         Some(submission.clone()),
         draft.clone(),
-        bifrost_types::DraftPatch::default(),
+        bifrost_types::DraftPatch::default().into(),
     )
     .await
     .unwrap();
@@ -6233,6 +6241,44 @@ async fn draft_send_refuses_a_draft_already_submitted() {
             "EmailSubmission/query"
         ]
     );
+}
+
+#[tokio::test]
+async fn draft_send_refuses_multiple_from_fields_before_staging_or_submission() {
+    for (scheduled, origination) in [
+        (None, None),
+        (
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800)),
+            None,
+        ),
+        (None, Some(pressed_send())),
+    ] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.draft_from_fields = vec![" other@elsewhere.test", " identity@example.test"];
+        let error = draft_send_at(
+            crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                send_state_map(),
+            )
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+            bifrost_types::DraftHandle(pq("email-old")),
+            None,
+            scheduled,
+            origination,
+            u32::MAX as usize,
+        )
+        .await
+        .expect_err("a second From field makes the draft author ambiguous");
+
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        ));
+        assert!(transport.uploads().is_empty());
+        assert!(transport.calls("Email/import").is_empty());
+        assert!(transport.calls("EmailSubmission/set").is_empty());
+    }
 }
 
 async fn draft_send_against(

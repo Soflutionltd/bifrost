@@ -1435,7 +1435,7 @@ impl Account for ImapAccount {
     fn draft_update(
         &self,
         _draft: DraftHandle,
-        _patch: DraftPatch,
+        _patch: bifrost_types::DraftEdit,
     ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         settings::unsupported_value(AccountOperation::DraftUpdate)
     }

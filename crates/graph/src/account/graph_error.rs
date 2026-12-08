@@ -1077,6 +1077,17 @@ pub(crate) fn unsupported_account_error(operation: AccountOperation) -> AccountE
         .expect("valid account error classification")
 }
 
+/// A `draft_update` naming stored parts to remove: Graph has no part-level
+/// removal, so the request shape is refused before any request.
+#[must_use]
+pub(crate) fn remove_parts_refused(operation: AccountOperation) -> AccountError {
+    unsupported_account_error(operation)
+        .into_builder()
+        .unsupported_reason(bifrost_types::UnsupportedReason::RequestShape)
+        .try_build()
+        .expect("valid account error classification")
+}
+
 /// Build an `AccountError` for ONE item a batch surface cannot address.
 ///
 /// The per-item twin of [`unsupported_account_error`], carrying the item's

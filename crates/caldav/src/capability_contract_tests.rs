@@ -281,7 +281,7 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
         caps,
         draft_update,
         AccountOperation::DraftUpdate,
-        account.draft_update(DraftHandle("d1".to_string()), DraftPatch::default())
+        account.draft_update(DraftHandle("d1".to_string()), DraftPatch::default().into())
     );
     refuses!(
         caps,

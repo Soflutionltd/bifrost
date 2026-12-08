@@ -121,6 +121,7 @@ async fn message_from_gmail(
         body_text,
         body_html,
         attachments,
+        draft_parts: Vec::new(),
         incomplete,
         size_bytes: message.size_estimate.and_then(non_negative_i64),
         in_reply_to: header_from(headers, "In-Reply-To"),

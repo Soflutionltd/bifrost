@@ -1754,7 +1754,7 @@ impl Account for StubAccount {
     fn draft_update(
         &self,
         _draft: DraftHandle,
-        _patch: DraftPatch,
+        _patch: bifrost_types::DraftEdit,
     ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::DraftUpdate)) })
     }

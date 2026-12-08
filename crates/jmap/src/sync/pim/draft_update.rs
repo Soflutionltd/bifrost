@@ -7,7 +7,10 @@
 //! 1. Resolve the caller's identity into From, on the caller's patch alone.
 //! 2. Read the stored draft and the Email state, and refuse one that is no
 //!    longer a draft (`$draft` gone) or has a pending submission: a scheduled
-//!    message is not edited by saving a draft over it.
+//!    message is not edited by saving a draft over it. A body or attachment
+//!    edit is planned on that read (removals resolved, the stored side of
+//!    the new body built and checked) before the staging cleanup and any
+//!    upload, so every refusal the stored draft can cause has no effect.
 //! 3. Write the replacement guarded by that exact state (`draft_edit` decides
 //!    how), with the stored keywords and mailboxes and a fresh Message-ID. A
 //!    `stateMismatch` re-reads and re-checks from step 2, a bounded number of
@@ -26,7 +29,7 @@
 //! object types with no joint precondition, so a submission another client
 //! creates between them is not seen.
 
-use super::draft_edit::{self, BodyRequest};
+use super::draft_edit::{self, BodyPlanRequest};
 use super::drafts::apply_draft_identity;
 use super::submission::write_leg_error;
 use super::{MailAccount, SubmissionAccount, to_acct_err};
@@ -37,7 +40,7 @@ use crate::sync::error::{finish_partial, is_state_mismatch, unsupported_error};
 use crate::sync::mail_set::{Guard, execute};
 use crate::sync::state_cache;
 use bifrost_types::{
-    AccountError, AccountFuture, AccountOperation, Application, DraftHandle, DraftPatch,
+    AccountError, AccountFuture, AccountOperation, Application, DraftEdit, DraftHandle, DraftPatch,
     DraftUpdated, ErrorScope, ObjectId, OriginalDraft, PartialCommitBuilder, PrimaryLeg,
     StepEffect, StepReplay, StepTargets, TargetCorrelation, TargetRef, TargetRole,
     UnsupportedReason,
@@ -53,10 +56,33 @@ pub(crate) fn draft_update(
     mail: MailAccount,
     submission: Option<SubmissionAccount>,
     draft: DraftHandle,
-    patch: DraftPatch,
+    edit: DraftEdit,
 ) -> AccountFuture<Result<DraftUpdated, AccountError>> {
     Box::pin(async move {
         let source = EmailId::new(mail.family_wire(&draft.0, OP)?);
+        let patch = edit.patch;
+        let remove_parts = edit.remove_parts;
+        // Every reference must name a part of this very Email, before any
+        // read: one minted for another message, or for a version this draft
+        // replaced, refuses the whole edit rather than being skipped.
+        for part in &remove_parts {
+            if mail.family_wire(&part.message().0, OP)? != source.as_str() {
+                return Err(refused(
+                    &mail,
+                    &source,
+                    UnsupportedReason::RequestShape,
+                    "a removed part belongs to another message or to an earlier version of this draft",
+                ));
+            }
+        }
+        let removals = remove_parts
+            .iter()
+            .map(|part| draft_edit::Removal {
+                part: part.part(),
+                blob: part.blob(),
+                headers: part.headers(),
+            })
+            .collect::<Vec<_>>();
         // Before any read or staged upload. An entry the shared rule refuses
         // would otherwise split on read-back or be dropped, turning a
         // non-empty References edit into a clear.
@@ -66,7 +92,7 @@ pub(crate) fn draft_update(
             OP,
         )?;
         let patch = apply_draft_identity(&mail, patch, OP).await?;
-        let header_only = draft_edit::is_header_only(&patch);
+        let header_only = draft_edit::is_header_only(&patch) && removals.is_empty();
         let empty = header_only && draft_edit::patched_header_names(&patch).is_empty();
         // One save instant for both paths: a draft sorts by when it was last
         // saved, and import would otherwise derive it from a Received header.
@@ -77,6 +103,16 @@ pub(crate) fn draft_update(
             attempt += 1;
             let stored = read_stored(&mail, &source, header_only).await?;
             check_editable(&mail, &stored.email, &source, submission.as_ref(), OP).await?;
+            // Everything the stored draft can refuse is settled here, on the
+            // read just made and before the staging cleanup or any upload:
+            // the removals resolve against this tree and the rebuilt body is
+            // planned and checked. Repeated on every attempt, so a retry
+            // never writes a plan made from an earlier read.
+            let plan = if header_only {
+                None
+            } else {
+                Some(plan_rebuilt(&mail, &stored, &patch, &removals)?)
+            };
             // A staging Email a restamped `draft_send` made from this draft:
             // one that was submitted refuses the edit; an unsubmitted one is
             // removed under `stored.state`, so the write below is fenced
@@ -99,10 +135,11 @@ pub(crate) fn draft_update(
             // Each writer mints from the From it will emit. Keep the id
             // across retries: a state mismatch created no replacement, and
             // we re-read the same Email, whose headers are immutable.
-            let outcome = if header_only {
-                write_spliced(&mail, &stored, &patch, &mut message_id, saved_at).await
-            } else {
-                write_rebuilt(&mail, &stored, &patch, &mut message_id, saved_at).await
+            let outcome = match plan {
+                None => write_spliced(&mail, &stored, &patch, &mut message_id, saved_at).await,
+                Some(plan) => {
+                    write_rebuilt(&mail, &stored, &patch, plan, &mut message_id, saved_at).await
+                }
             };
             match outcome {
                 Ok(written) => break written,
@@ -503,24 +540,54 @@ fn protocol_stamped(error: AccountError) -> AccountError {
         .expect("valid JMAP draft header error")
 }
 
+/// Plan a body or attachment edit against the stored draft just read: the
+/// stored header fields must be present, every removal must resolve, and
+/// the stored side of the new body must be buildable. Pure; makes no request.
+fn plan_rebuilt(
+    mail: &MailAccount,
+    stored: &Stored,
+    patch: &DraftPatch,
+    removals: &[draft_edit::Removal<'_>],
+) -> Result<draft_edit::BodyPlan, AccountError> {
+    let email = &stored.email;
+    let id = email.id().cloned().unwrap_or_else(|| EmailId::new(""));
+    let refuse = |message| refused(mail, &id, UnsupportedReason::DataRepresentation, message);
+    let root = email
+        .body_structure()
+        .ok_or_else(|| refuse("the server did not return the stored draft's body"))?;
+    if email.header_list().is_none() {
+        return Err(refuse(
+            "the server did not return the stored draft's header fields",
+        ));
+    }
+    let removed = draft_edit::resolve_removals(root, removals).map_err(refuse)?;
+    draft_edit::plan_body(
+        root,
+        BodyPlanRequest {
+            text: patch.body_text.clone(),
+            html: patch.body_html.clone(),
+            replace_attachments: patch.attachments_inline.is_some(),
+            added_cids: draft_edit::inline_content_ids(
+                patch.attachments_inline.as_deref().unwrap_or_default(),
+            ),
+            removed,
+        },
+    )
+    .map_err(refuse)
+}
+
 /// Body or attachment edit: a new Email built through `Email/set`, the
 /// stored body tree edited by role and every untouched part carried by blob.
 async fn write_rebuilt(
     mail: &MailAccount,
     stored: &Stored,
     patch: &DraftPatch,
+    plan: draft_edit::BodyPlan,
     message_id: &mut Option<String>,
     saved_at: jiff::Timestamp,
 ) -> Result<Written, Write> {
     let email = &stored.email;
     let id = email.id().cloned().unwrap_or_else(|| EmailId::new(""));
-    let root = email.body_structure().ok_or_else(|| {
-        data_refusal(
-            mail,
-            &id,
-            "the server did not return the stored draft's body",
-        )
-    })?;
     let headers = email.header_list().ok_or_else(|| {
         data_refusal(
             mail,
@@ -528,14 +595,6 @@ async fn write_rebuilt(
             "the server did not return the stored draft's header fields",
         )
     })?;
-    if draft_edit::has_duplicate_content_id(patch.attachments_inline.as_deref().unwrap_or_default())
-    {
-        return Err(data_refusal(
-            mail,
-            &id,
-            "two new attachments claim the same Content-ID",
-        ));
-    }
     let added = super::body::attachment_parts(
         mail,
         patch.attachments_inline.clone().unwrap_or_default(),
@@ -544,16 +603,7 @@ async fn write_rebuilt(
     )
     .await
     .map_err(Write::Failed)?;
-    let body = draft_edit::edit_body(
-        root,
-        BodyRequest {
-            text: patch.body_text.clone(),
-            html: patch.body_html.clone(),
-            replace_attachments: patch.attachments_inline.is_some(),
-            added,
-        },
-    )
-    .map_err(|message| data_refusal(mail, &id, message))?;
+    let body = plan.finish(added);
 
     let patched = draft_edit::patched_header_names(patch);
     let mut create = crate::email::EmailCreate::new(None);

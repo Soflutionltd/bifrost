@@ -535,3 +535,38 @@ fn a_named_non_text_leaf_is_an_attachment() {
     let edit = edit_body(&stored, request(Some(Some("x")), None)).unwrap();
     assert_eq!(to_json(&edit.structure)["subParts"][1]["blobId"], "logo");
 }
+
+/// A part id is trusted only when it names one part of the whole tree: a
+/// container reusing an attachment's id, or a leaf with none, establishes
+/// no removable occurrence at all.
+#[test]
+fn removable_occurrences_need_unique_part_ids_across_the_whole_tree() {
+    assert_eq!(editable_occurrences(&builder_draft()).unwrap().len(), 2);
+    let mut shadowed = multipart("multipart/alternative", vec![plain_leaf(), html_leaf()]);
+    shadowed["partId"] = json!("3");
+    let stored = part(multipart("multipart/mixed", vec![shadowed, logo(), pdf()]));
+    assert!(editable_occurrences(&stored).is_err());
+    let mut anonymous = logo();
+    anonymous.as_object_mut().unwrap().remove("partId");
+    let stored = part(multipart(
+        "multipart/mixed",
+        vec![
+            multipart("multipart/alternative", vec![plain_leaf(), html_leaf()]),
+            anonymous,
+        ],
+    ));
+    assert!(editable_occurrences(&stored).is_err());
+}
+
+/// Removal drops exactly the named part and leaves the body alone; with
+/// nothing left beside it the body becomes the root again.
+#[test]
+fn a_removed_part_is_dropped_before_the_list_rules() {
+    let edit = edit_body_removing(
+        &builder_draft(),
+        request(None, None),
+        vec!["3".to_string(), "4".to_string()],
+    )
+    .unwrap();
+    assert_eq!(to_json(&edit.structure)["type"], "multipart/alternative");
+}

@@ -369,6 +369,7 @@ fn fetch_to_message_in(
             .as_ref()
             .map(|message| message.headers.message_ids("References"))
             .unwrap_or_default(),
+        draft_parts: Vec::new(),
         incomplete,
     })
 }

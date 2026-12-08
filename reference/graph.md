@@ -3708,7 +3708,9 @@ Send / draft lifecycle is draft-backed so the trait returns an id: `POST
 Items id is rediscovered via sync/search), returning the draft id.
 Inline attachments encode into `fileAttachment` JSON; standalone
 `attachment_upload` is unsupported (over-limit -> `host_attachment` ->
-OneDrive); `draft_update` patches mutable fields (no attachment replace).
+OneDrive); `draft_update` patches mutable fields (no attachment replace, and a
+non-empty `DraftEdit::remove_parts` is refused as `Unsupported` with
+`RequestShape` before any request).
 Graph identity ids are email addresses. Draft create and update use the selected
 identity's address as From when the patch omits From. An explicit From or
 explicit clear takes precedence. An Outlook user expects a sender selection to

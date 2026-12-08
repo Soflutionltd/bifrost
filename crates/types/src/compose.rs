@@ -590,8 +590,9 @@ pub fn validate_scheduled(
 /// replaces only visible attachments (an attachment disposition, or no
 /// Content-ID or Content-Location). A named inline resource the body may
 /// show is kept unless a new part with the same Content-ID takes its place,
-/// because no reading of the HTML can prove it unused. Two new parts with
-/// one Content-ID are refused.
+/// because no reading of the HTML can prove it unused; it is removed by
+/// naming it in [`DraftEdit::remove_parts`]. Two new parts with one
+/// Content-ID are refused.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct DraftPatch {
@@ -615,6 +616,45 @@ pub struct DraftPatch {
     /// References for threading, in order: `None` leaves it, an empty list
     /// clears it.
     pub references: Option<Vec<String>>,
+}
+
+/// What `draft_update` applies: a [`DraftPatch`] plus the stored parts to
+/// remove. Only `draft_update` takes it, so a create can never carry a
+/// removal. `From<DraftPatch>` builds an edit that removes nothing.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct DraftEdit {
+    pub patch: DraftPatch,
+    /// Stored parts to drop, each named by the reference a hydration of
+    /// this exact draft version returned in `Message::draft_parts`. They
+    /// are removed first; `patch.attachments_inline` (the full list) and
+    /// the Content-ID takeover rule then apply to what remains. A
+    /// reference naming another message or version, no part, a body part,
+    /// or a part matched twice refuses the whole edit before anything is
+    /// written: a removal is never silently skipped. Only JMAP implements
+    /// it; Gmail and Graph refuse a non-empty list.
+    pub remove_parts: Vec<crate::AttachmentPart>,
+}
+
+impl DraftEdit {
+    pub fn new(patch: DraftPatch) -> Self {
+        Self {
+            patch,
+            remove_parts: Vec::new(),
+        }
+    }
+
+    /// The same edit, also removing `parts`.
+    pub fn removing(mut self, parts: impl IntoIterator<Item = crate::AttachmentPart>) -> Self {
+        self.remove_parts.extend(parts);
+        self
+    }
+}
+
+impl From<DraftPatch> for DraftEdit {
+    fn from(patch: DraftPatch) -> Self {
+        Self::new(patch)
+    }
 }
 
 /// What `draft_update` returns once the edit was saved.

@@ -1385,7 +1385,7 @@ impl Account for JmapAccount {
     fn draft_update(
         &self,
         draft: DraftHandle,
-        patch: DraftPatch,
+        patch: bifrost_types::DraftEdit,
     ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         let draft_account = match self.mail_for_draft(&draft, AccountOperation::DraftUpdate) {
             Ok(account) => account,

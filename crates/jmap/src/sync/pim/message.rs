@@ -7,9 +7,9 @@ use crate::email::{
 };
 use crate::thread::{ThreadGet, ThreadId as JmapThreadId};
 use bifrost_types::{
-    AccountError, AccountFuture, AccountOperation, AttachmentSource, BlobCapabilities,
-    BlobEncoding, BlobHandle, BlobId, HydrationProjection, Importance, MailboxId, MembershipScope,
-    Message, MessageAttachment, ObjectId, ThreadHydration, ThreadId,
+    AccountError, AccountFuture, AccountOperation, AttachmentPart, AttachmentSource,
+    BlobCapabilities, BlobEncoding, BlobHandle, BlobId, DraftPart, HydrationProjection, Importance,
+    MailboxId, MembershipScope, Message, MessageAttachment, ObjectId, ThreadHydration, ThreadId,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -130,6 +130,7 @@ pub(crate) fn thread_hydrate(
                 &mut message.attachments,
                 &mail,
             );
+            qualify_draft_parts(&mut message.draft_parts, &message.id, &mail);
             messages.push(message);
         }
         // The hydration's own id is the id the CALLER submitted, verbatim,
@@ -253,6 +254,7 @@ pub(crate) fn message_hydrate(
             &mut hydrated.attachments,
             &mail,
         );
+        qualify_draft_parts(&mut hydrated.draft_parts, &hydrated.id, &mail);
         Ok(hydrated)
     })
 }
@@ -290,9 +292,20 @@ fn message_properties(projection: HydrationProjection) -> Vec<EmailProperty> {
             EmailProperty::Attachments,
         ]);
     }
+    if matches!(
+        projection,
+        HydrationProjection::Full | HydrationProjection::FullWithBlobs
+    ) {
+        // The tree a draft's editor reads, from the same snapshot as the
+        // rest of the message: `draft_parts` is built from it alone.
+        properties.push(EmailProperty::BodyStructure);
+    }
     properties
 }
 
+/// The body-part properties hydration asks for. A superset of what the draft
+/// editor reads (`draft_update`'s stored read), so `draft_parts` comes from
+/// a tree the editor would classify and witness identically.
 pub(super) fn body_properties() -> Vec<BodyProperty> {
     vec![
         BodyProperty::PartId,
@@ -302,7 +315,63 @@ pub(super) fn body_properties() -> Vec<BodyProperty> {
         BodyProperty::Type,
         BodyProperty::Cid,
         BodyProperty::Disposition,
+        BodyProperty::Location,
+        BodyProperty::Headers,
+        BodyProperty::SubParts,
     ]
+}
+
+/// The stored parts `draft_update` can remove from `email`, each with a
+/// reference bound to `email`'s wire id (qualified later by
+/// [`qualify_draft_parts`]). Empty unless the Email is a draft whose tree
+/// the editor accepts: a reference is handed out exactly where the writer
+/// would honour it at this read.
+fn draft_parts(email: &Email) -> Vec<DraftPart> {
+    if !email.keywords().contains(&crate::email::DRAFT_KEYWORD) {
+        return Vec::new();
+    }
+    let (Some(id), Some(root)) = (email.id(), email.body_structure()) else {
+        return Vec::new();
+    };
+    let Ok(parts) = super::draft_edit::editable_occurrences(root) else {
+        return Vec::new();
+    };
+    parts
+        .into_iter()
+        .filter_map(|part| {
+            let (blob, headers) = super::draft_edit::witness(part)?;
+            let reference = AttachmentPart::new(
+                ObjectId(id.to_string()),
+                part.part_id()?.to_string(),
+                blob,
+                headers,
+            );
+            let mut draft_part = DraftPart::new(reference, attachment_source(part)?);
+            draft_part.filename = part.name().map(str::to_string);
+            draft_part.content_type = part.content_type().map(str::to_string);
+            draft_part.content_id = part.content_id().map(super::draft_edit::bare_cid);
+            draft_part.content_location = part.content_location().map(str::to_string);
+            draft_part.size = part.size();
+            Some(draft_part)
+        })
+        .collect()
+}
+
+/// Qualify the references and blob sources of `draft_parts` the way
+/// [`qualify_message_ids`] qualified the message: `id` is the message's
+/// already-qualified id.
+pub(super) fn qualify_draft_parts(
+    draft_parts: &mut [DraftPart],
+    id: &ObjectId,
+    mail: &super::MailAccount,
+) {
+    let account = mail.id_str();
+    for part in draft_parts {
+        part.part.set_message(id.clone());
+        if let AttachmentSource::Blob(blob) = &mut part.source {
+            blob.id = BlobId(crate::sync::foreign::encode_object(account, &blob.id.0));
+        }
+    }
 }
 
 fn email_to_message(email: Email, projection: HydrationProjection) -> Message {
@@ -391,6 +460,14 @@ fn email_to_message(email: Email, projection: HydrationProjection) -> Message {
             .iter()
             .filter_map(attachment_from_part)
             .collect(),
+        draft_parts: if matches!(
+            projection,
+            HydrationProjection::Full | HydrationProjection::FullWithBlobs
+        ) {
+            draft_parts(&email)
+        } else {
+            Vec::new()
+        },
         size_bytes: email.size(),
         in_reply_to: email.in_reply_to().and_then(|ids| ids.first().cloned()),
         references: email.references().map(<[_]>::to_vec).unwrap_or_default(),
@@ -415,27 +492,108 @@ fn collect_body_values(parts: Option<&[EmailBodyPart]>, email: &Email) -> Option
 }
 
 pub(super) fn attachment_from_part(part: &EmailBodyPart) -> Option<MessageAttachment> {
-    let id = part.blob_id()?.to_string();
-    let size = part.size();
-    let content_type = part.content_type().map(ToString::to_string);
     Some(MessageAttachment {
         filename: part.name().map(str::to_string),
-        content_type: content_type.clone(),
+        content_type: part.content_type().map(ToString::to_string),
         content_id: part.content_id().map(str::to_string),
         inline: part.content_disposition() == Some("inline"),
-        size,
-        source: AttachmentSource::Blob(BlobHandle {
-            id: BlobId(id),
-            size,
-            content_type,
-            digest: None,
-            capabilities: BlobCapabilities {
-                supports_range: false,
-                supports_parallel: false,
-                digest_available_pre_download: false,
-                encoding: BlobEncoding::Raw8Bit,
-            },
-        }),
+        size: part.size(),
+        source: attachment_source(part)?,
         truncated: false,
     })
+}
+
+/// A part's content as an openable blob, unqualified.
+fn attachment_source(part: &EmailBodyPart) -> Option<AttachmentSource> {
+    Some(AttachmentSource::Blob(BlobHandle {
+        id: BlobId(part.blob_id()?.to_string()),
+        size: part.size(),
+        content_type: part.content_type().map(ToString::to_string),
+        digest: None,
+        capabilities: BlobCapabilities {
+            supports_range: false,
+            supports_parallel: false,
+            digest_available_pre_download: false,
+            encoding: BlobEncoding::Raw8Bit,
+        },
+    }))
+}
+
+#[cfg(test)]
+mod draft_part_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn email(keywords: serde_json::Value) -> Email {
+        let image = |id: &str, location: &str| {
+            json!({"partId": id, "blobId": "png", "type": "image/png", "size": 7,
+            "location": location, "headers": [
+                {"name": "Content-Type", "value": " image/png"},
+                {"name": "Content-Location", "value": format!(" {location}")}
+            ]})
+        };
+        serde_json::from_value(json!({
+            "id": "d1", "keywords": keywords,
+            "bodyStructure": {"type": "multipart/mixed", "headers": [
+                {"name": "Content-Type", "value": " multipart/mixed; boundary=\"b\""}
+            ], "subParts": [
+                {"partId": "1", "blobId": "hblob", "type": "text/html", "headers": [
+                    {"name": "Content-Type", "value": " text/html"}
+                ]},
+                image("2", "https://x/a.png"),
+                image("3", "https://x/b.png"),
+            ]},
+            // The reader list omits the images: draft parts do not read it.
+            "attachments": []
+        }))
+        .unwrap()
+    }
+
+    /// A draft's removable parts come from its tree, one reference per
+    /// occurrence, and each resolves in the editor; a non-draft has none.
+    #[test]
+    fn draft_parts_are_the_editor_occurrences_and_resolve_back() {
+        let draft = email(json!({"$draft": true}));
+        let message = email_to_message(draft.clone(), HydrationProjection::Full);
+        assert!(message.attachments.is_empty());
+        let parts = &message.draft_parts;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts
+                .iter()
+                .map(|part| part.content_location.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["https://x/a.png", "https://x/b.png"]
+        );
+        assert_ne!(
+            parts[0].part, parts[1].part,
+            "identical bytes, two occurrences"
+        );
+        let removals = parts
+            .iter()
+            .map(|part| super::super::draft_edit::Removal {
+                part: part.part.part(),
+                blob: part.part.blob(),
+                headers: part.part.headers(),
+            })
+            .collect::<Vec<_>>();
+        let root = draft.body_structure().unwrap();
+        assert_eq!(
+            super::super::draft_edit::resolve_removals(root, &removals).unwrap(),
+            ["2", "3"]
+        );
+
+        let read = email(json!({"$seen": true}));
+        assert!(
+            email_to_message(read, HydrationProjection::Full)
+                .draft_parts
+                .is_empty()
+        );
+        let headers_only = email(json!({"$draft": true}));
+        assert!(
+            email_to_message(headers_only, HydrationProjection::Headers)
+                .draft_parts
+                .is_empty()
+        );
+    }
 }

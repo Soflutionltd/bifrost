@@ -238,7 +238,7 @@ impl Account for ScriptAccount {
     fn draft_update(
         &self,
         _draft: DraftHandle,
-        _patch: DraftPatch,
+        _patch: bifrost_types::DraftEdit,
     ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         unreachable!("unexpected account door")
     }

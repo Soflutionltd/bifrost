@@ -103,10 +103,10 @@ pub use filter::{
 // Mail composition types.
 pub use compose::{
     Address, AttachmentHandle, AttachmentInline, CancelSendReceipt, CorrelationToken,
-    DraftDiscardFailure, DraftHandle, DraftPatch, DraftRestoration, DraftUpdated, IdentityId,
-    OriginalDraft, RecipientNotAccepted, RecipientOutcome, ScheduledSend, ScheduledSendHandle,
-    SendAs, SendReceipt, SendRequest, SentCopy, SentCopyNotFiled, StagingAction, StagingEmail,
-    StagingOutcome, SubmissionRef, validate_scheduled,
+    DraftDiscardFailure, DraftEdit, DraftHandle, DraftPatch, DraftRestoration, DraftUpdated,
+    IdentityId, OriginalDraft, RecipientNotAccepted, RecipientOutcome, ScheduledSend,
+    ScheduledSendHandle, SendAs, SendReceipt, SendRequest, SentCopy, SentCopyNotFiled,
+    StagingAction, StagingEmail, StagingOutcome, SubmissionRef, validate_scheduled,
 };
 
 // Container / label / mutation-target types.
@@ -198,7 +198,8 @@ pub use coverage::{
 
 // Threading + hydration types.
 pub use hydration::{
-    AttachmentSource, HydrationProjection, Importance, Message, MessageAttachment, ThreadHydration,
+    AttachmentPart, AttachmentSource, DraftPart, HydrationProjection, Importance, Message,
+    MessageAttachment, ThreadHydration,
 };
 
 // Newtype ids.

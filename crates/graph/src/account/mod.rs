@@ -1178,13 +1178,21 @@ impl Account for GraphAccount {
     fn draft_update(
         &self,
         draft: DraftHandle,
-        patch: DraftPatch,
+        edit: bifrost_types::DraftEdit,
     ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         let account = self.clone();
         Box::pin(async move {
+            // Part-level removal is JMAP's alone. Refused whole rather than
+            // ignored: an Outlook user who deleted an image expects it gone,
+            // never a "saved" draft that still sends it.
+            if !edit.remove_parts.is_empty() {
+                return Err(graph_error::remove_parts_refused(
+                    bifrost_types::AccountOperation::DraftUpdate,
+                ));
+            }
             // Graph PATCHes a draft in place: its handle does not change.
             let handle = draft.clone();
-            pim::draft_update(account, draft, patch)
+            pim::draft_update(account, draft, edit.patch)
                 .await
                 .map(|()| bifrost_types::DraftUpdated::in_place(handle))
         })

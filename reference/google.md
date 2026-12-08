@@ -649,7 +649,9 @@ learns blind recipients:
   The correlation token identifies the receipt locally. Users expect an
   acknowledged send to appear sent, since reporting failure invites a duplicate.
 - `draft_create`, `draft_update`, `draft_discard`, `draft_send` call
-  Gmail drafts endpoints. `draft_update` fetches the draft in `full`,
+  Gmail drafts endpoints. A non-empty `DraftEdit::remove_parts` is refused
+  as `Unsupported` with `RequestShape` before any request (part-level
+  removal is JMAP's alone). `draft_update` fetches the draft in `full`,
   projects editable fields into `MailDocument`, applies the patch, then
   replaces the draft with the re-rendered raw MIME. A patch selecting a
   sending identity without a From override saves that identity's send-as

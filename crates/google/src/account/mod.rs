@@ -933,8 +933,23 @@ impl Account for GoogleAccount {
     fn draft_update(
         &self,
         draft: DraftHandle,
-        patch: DraftPatch,
+        edit: bifrost_types::DraftEdit,
     ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
+        // Part-level removal is JMAP's alone. Refused whole rather than
+        // ignored: an Outlook user who deleted an image expects it gone,
+        // never a "saved" draft that still sends it.
+        if !edit.remove_parts.is_empty() {
+            let error = AccountError::unsupported(
+                AccountOperation::DraftUpdate,
+                bifrost_types::Protocol::Gmail,
+            )
+            .into_builder()
+            .unsupported_reason(bifrost_types::UnsupportedReason::RequestShape)
+            .try_build()
+            .expect("valid Gmail draft removal refusal");
+            return Box::pin(async move { Err(error) });
+        }
+        let patch = edit.patch;
         self.shutdown_future(
             AccountOperation::DraftUpdate,
             pim::draft_update(

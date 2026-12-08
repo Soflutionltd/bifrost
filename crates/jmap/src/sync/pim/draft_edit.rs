@@ -10,7 +10,9 @@
 //!   Only a stored body whose structure has one reading is edited: a plain
 //!   leaf, an HTML leaf or a two-branch `multipart/alternative`, optionally
 //!   the first child of a `multipart/mixed` whose other children are
-//!   attachments. Anything else is refused before any write, because an
+//!   attachments. A stored attachment or named inline resource the caller
+//!   names by reference is dropped. Anything else is refused before any
+//!   write, because an
 //!   enterprise user who changed one part of a draft expects the rest of it
 //!   to be exactly as they left it, never silently rearranged.
 
@@ -261,18 +263,6 @@ pub(super) struct BodyEdit {
     pub(super) values: HashMap<String, EmailBodyValue>,
 }
 
-/// What a body edit asks for. `text` and `html` follow `DraftPatch`:
-/// `None` keeps the stored representation, `Some(None)` removes it.
-pub(super) struct BodyRequest {
-    pub(super) text: Option<Option<String>>,
-    pub(super) html: Option<Option<String>>,
-    /// `attachments_inline` was given: it is the full attachment list, so
-    /// the stored attachments are replaced rather than kept.
-    pub(super) replace_attachments: bool,
-    /// The caller's new attachment leaves, already uploaded.
-    pub(super) added: Vec<EmailBodyPart>,
-}
-
 /// The roles a stored body's parts play, when its structure has only one
 /// reading.
 struct Stored<'a> {
@@ -444,45 +434,204 @@ fn carry(
     ))
 }
 
-/// Whether two caller attachments claim one Content-ID. Checked before any
-/// upload, so a refused edit writes nothing at all.
-pub(super) fn has_duplicate_content_id(inline: &[bifrost_types::AttachmentInline]) -> bool {
-    let mut seen = Vec::new();
-    inline
-        .iter()
-        .filter_map(|attachment| attachment.content_id.as_deref())
-        .map(bare_cid)
-        .filter(|cid| !cid.is_empty())
-        .any(|cid| {
-            let duplicate = seen.contains(&cid);
-            seen.push(cid);
-            duplicate
-        })
-}
-
-fn bare_cid(cid: &str) -> String {
+/// The normalized form of a Content-ID: no surrounding whitespace or angle
+/// brackets. The one normalizer shared by the plan (duplicate and takeover
+/// checks) and the uploader (the outgoing part), so the two cannot disagree
+/// about which stored part a new one supersedes.
+pub(super) fn bare_cid(cid: &str) -> String {
     cid.trim()
         .trim_matches(|c| c == '<' || c == '>')
         .to_string()
 }
 
-/// Rebuild the stored body with the requested edits, or refuse.
-pub(super) fn edit_body(
+/// The Content-IDs the caller's inline attachments will carry, normalized,
+/// known before any upload.
+pub(super) fn inline_content_ids(inline: &[bifrost_types::AttachmentInline]) -> Vec<String> {
+    inline
+        .iter()
+        .filter_map(|attachment| attachment.content_id.as_deref())
+        .map(bare_cid)
+        .filter(|cid| !cid.is_empty())
+        .collect()
+}
+
+/// The stored parts of a draft its editor can remove by reference: the
+/// classifier's attachments, provided every part in the whole tree has a
+/// part id where a leaf needs one and no id occurs twice (a multipart node
+/// carrying an id counts, so a malformed container cannot shadow an
+/// attachment). Shared by hydration, which issues references only for these
+/// parts, and by the edit, which resolves references against them, so a
+/// reference exists exactly where the writer accepts it at that read.
+pub(super) fn editable_occurrences(
     root: &EmailBodyPart,
-    request: BodyRequest,
-) -> Result<BodyEdit, &'static str> {
+) -> Result<Vec<&EmailBodyPart>, &'static str> {
+    let stored = classify(root)?;
+    let mut ids = Vec::new();
+    let mut stack = vec![root];
+    while let Some(part) = stack.pop() {
+        match part.part_id() {
+            Some(id) => {
+                if ids.contains(&id) {
+                    return Err("the stored draft names two of its parts with one part id");
+                }
+                ids.push(id);
+            }
+            None if is_leaf(part) => {
+                return Err("the server did not identify every part of the stored draft");
+            }
+            None => {}
+        }
+        stack.extend(part.sub_parts().unwrap_or_default());
+    }
+    Ok(stored.attachments)
+}
+
+/// What a reference witnesses about the part it names: its blob id and its
+/// header fields, in order, exactly as the server reported them. Two
+/// identical images under different Content-Locations share a blob but not
+/// headers, so a renumbered tree cannot pass one off as the other.
+pub(super) fn witness(part: &EmailBodyPart) -> Option<(String, Vec<(String, String)>)> {
+    let blob = part.blob_id()?.to_string();
+    let headers = part
+        .headers()?
+        .iter()
+        .map(|header| (header.name().to_string(), header.value().to_string()))
+        .collect();
+    Some((blob, headers))
+}
+
+/// A removal the caller asked for, as the edit sees it: the part id and the
+/// witness the reference carried.
+pub(super) struct Removal<'a> {
+    pub(super) part: &'a str,
+    pub(super) blob: &'a str,
+    pub(super) headers: &'a [(String, String)],
+}
+
+/// Resolve every removal against the stored tree, or refuse the whole edit:
+/// a part id given twice, naming no part, naming a part that is not a
+/// removable attachment (a body leaf, a container), or naming a part whose
+/// blob or headers differ from what the reference witnessed. Never a
+/// fallback search for another occurrence.
+pub(super) fn resolve_removals(
+    root: &EmailBodyPart,
+    removals: &[Removal<'_>],
+) -> Result<Vec<String>, &'static str> {
+    if removals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let editable = editable_occurrences(root)?;
+    let mut resolved: Vec<String> = Vec::new();
+    for removal in removals {
+        if resolved.iter().any(|id| id == removal.part) {
+            return Err("the edit names one stored part twice");
+        }
+        let Some(part) = find_part(root, removal.part) else {
+            return Err("a removed part is no longer in the stored draft");
+        };
+        if !editable
+            .iter()
+            .any(|candidate| std::ptr::eq(*candidate, part))
+        {
+            return Err("a removed part is part of the draft's body, not an attachment");
+        }
+        match witness(part) {
+            Some((blob, headers)) if blob == removal.blob && headers == removal.headers => {}
+            _ => return Err("a removed part no longer matches the stored draft"),
+        }
+        resolved.push(removal.part.to_string());
+    }
+    Ok(resolved)
+}
+
+fn find_part<'a>(root: &'a EmailBodyPart, id: &str) -> Option<&'a EmailBodyPart> {
+    let mut stack = vec![root];
+    while let Some(part) = stack.pop() {
+        if part.part_id() == Some(id) {
+            return Some(part);
+        }
+        stack.extend(part.sub_parts().unwrap_or_default());
+    }
+    None
+}
+
+/// What a body edit asks for, everything known before any upload. `text`
+/// and `html` follow `DraftPatch`: `None` keeps the stored representation,
+/// `Some(None)` removes it.
+pub(super) struct BodyPlanRequest {
+    pub(super) text: Option<Option<String>>,
+    pub(super) html: Option<Option<String>>,
+    /// `attachments_inline` was given: it is the full attachment list, so
+    /// the stored attachments are replaced rather than kept.
+    pub(super) replace_attachments: bool,
+    /// The normalized Content-IDs of the caller's new inline attachments
+    /// ([`inline_content_ids`]).
+    pub(super) added_cids: Vec<String>,
+    /// Part ids of stored parts to drop, from [`resolve_removals`].
+    pub(super) removed: Vec<String>,
+}
+
+/// A rebuilt body whose stored side is settled and checked: only the
+/// caller's uploaded parts are still to come. Built before any write, so
+/// every refusal the stored draft can cause precedes the staging cleanup
+/// and the uploads; [`BodyPlan::finish`] cannot fail.
+#[derive(Debug)]
+pub(super) struct BodyPlan {
+    core: EmailBodyPart,
+    values: HashMap<String, EmailBodyValue>,
+    carried: Vec<EmailBodyPart>,
+    /// The kept body is one leaf whose own non-Content fields would be lost
+    /// at the root, so it needs a wrapper if nothing ends up beside it.
+    wrap_when_alone: bool,
+}
+
+impl BodyPlan {
+    /// The final body: the carried stored attachments, then `added`.
+    pub(super) fn finish(self, added: Vec<EmailBodyPart>) -> BodyEdit {
+        let mut attachments = self.carried;
+        attachments.extend(added);
+        let structure = if attachments.is_empty() {
+            if self.wrap_when_alone {
+                EmailBodyPart::new()
+                    .with_content_type("multipart/mixed")
+                    .with_sub_part(self.core)
+            } else {
+                self.core
+            }
+        } else {
+            attachments.into_iter().fold(
+                EmailBodyPart::new()
+                    .with_content_type("multipart/mixed")
+                    .with_sub_part(self.core),
+                EmailBodyPart::with_sub_part,
+            )
+        };
+        BodyEdit {
+            structure,
+            values: self.values,
+        }
+    }
+}
+
+/// Plan the rebuilt body with the requested edits, or refuse.
+pub(super) fn plan_body(
+    root: &EmailBodyPart,
+    request: BodyPlanRequest,
+) -> Result<BodyPlan, &'static str> {
     let stored = classify(root)?;
     let mut values = HashMap::new();
 
-    let mut added_cids = Vec::new();
-    for cid in request.added.iter().filter_map(EmailBodyPart::content_id) {
-        let cid = bare_cid(cid);
+    let mut added_cids: Vec<&String> = Vec::new();
+    for cid in &request.added_cids {
         if added_cids.contains(&cid) {
             return Err("two new attachments claim the same Content-ID");
         }
         added_cids.push(cid);
     }
 
+    // Explicit removals go first: a stored part the caller named by
+    // reference is dropped, and the rules below apply to what remains.
+    //
     // A full attachment list (`replace_attachments`) decides the visible
     // attachments: a stored part with an attachment disposition, or with no
     // name a body could use, follows it and is dropped. A named inline
@@ -490,24 +639,31 @@ pub(super) fn edit_body(
     // is kept whatever the list says: no reading of the HTML, or of the
     // stylesheets it loads, can prove it unused, and an enterprise user who
     // edited the attachments expects the body they did not touch to keep its
-    // images. The one exception is a new part with the same Content-ID,
-    // which takes over that name. The stored part then goes, or stays under
-    // its Content-Location alone when it has one, so exactly one part answers
+    // images. An Outlook user who deleted an image from the body expects it
+    // not sent, so the caller removes one by naming the stored occurrence
+    // (`DraftEdit::remove_parts`, the `partId` bound to this Email and
+    // witnessed by its blob and headers). A content key (blob id plus
+    // Content-ID) would not do: identical bytes share a blob id on
+    // content-addressed servers, and location-only copies have no Content-ID
+    // at all, so it would refuse or remove the wrong copy. The other
+    // exception is a new part with the same Content-ID, which takes over
+    // that name. The stored part then goes, or stays under its
+    // Content-Location alone when it has one, so exactly one part answers
     // each `cid:` reference.
-    //
-    // Removing such a resource needs an explicit request naming the stored
-    // occurrence (its `partId`, bound to this Email). A content key (blob id
-    // plus Content-ID) is not one: identical bytes share a blob id on
-    // content-addressed servers, and location-only copies have no
-    // Content-ID at all, so it would refuse or remove the wrong copy.
     let mut attachments = Vec::new();
     for part in &stored.attachments {
+        if part
+            .part_id()
+            .is_some_and(|id| request.removed.iter().any(|removed| removed == id))
+        {
+            continue;
+        }
         // Only a full list supersedes: an additive edit carries uploaded
         // handles, which never name a Content-ID.
         let superseded = request.replace_attachments
             && part
                 .content_id()
-                .is_some_and(|cid| added_cids.contains(&bare_cid(cid)));
+                .is_some_and(|cid| added_cids.contains(&&bare_cid(cid)));
         let keep = if superseded {
             has_location(part)
         } else if request.replace_attachments {
@@ -519,7 +675,6 @@ pub(super) fn edit_body(
             attachments.push(carry(part, false, superseded)?);
         }
     }
-    attachments.extend(request.added);
 
     // A lone leaf with nothing beside it becomes the new message root. The
     // stored root leaf's non-Content fields are the message's and are left
@@ -534,7 +689,6 @@ pub(super) fn edit_body(
         None => stored.html.is_some(),
         Some(html) => html.is_some(),
     };
-    let promoted = attachments.is_empty() && keeps_plain != keeps_html;
     let as_root = |part: &EmailBodyPart| std::ptr::eq(part, root);
     let has_own_fields = |part: &EmailBodyPart| {
         !as_root(part)
@@ -544,7 +698,9 @@ pub(super) fn edit_body(
                 .iter()
                 .any(|header| !header.name().to_ascii_lowercase().starts_with("content-"))
     };
-    let wrap = promoted
+    // Whether nothing ends up beside the body is known only once the
+    // caller's uploads are in: `finish` decides.
+    let wrap_when_alone = keeps_plain != keeps_html
         && [
             (request.text.is_none(), stored.plain),
             (request.html.is_none(), stored.html),
@@ -587,21 +743,57 @@ pub(super) fn edit_body(
         (Some(only), None) | (None, Some(only)) => only,
         (None, None) => super::body::text_leaf("text", "text/plain", String::new(), &mut values),
     };
-    let structure = if wrap {
-        EmailBodyPart::new()
-            .with_content_type("multipart/mixed")
-            .with_sub_part(core)
-    } else if attachments.is_empty() {
-        core
-    } else {
-        attachments.into_iter().fold(
-            EmailBodyPart::new()
-                .with_content_type("multipart/mixed")
-                .with_sub_part(core),
-            EmailBodyPart::with_sub_part,
-        )
-    };
-    Ok(BodyEdit { structure, values })
+    Ok(BodyPlan {
+        core,
+        values,
+        carried: attachments,
+        wrap_when_alone,
+    })
+}
+
+/// The whole-part shape the pure tests drive: the added parts given whole.
+#[cfg(test)]
+pub(super) struct BodyRequest {
+    pub(super) text: Option<Option<String>>,
+    pub(super) html: Option<Option<String>>,
+    pub(super) replace_attachments: bool,
+    pub(super) added: Vec<EmailBodyPart>,
+}
+
+/// Plan and finish in one step, deriving the added Content-IDs from the
+/// added parts the way the writer derives them from the inline list.
+#[cfg(test)]
+pub(super) fn edit_body(
+    root: &EmailBodyPart,
+    request: BodyRequest,
+) -> Result<BodyEdit, &'static str> {
+    edit_body_removing(root, request, Vec::new())
+}
+
+#[cfg(test)]
+pub(super) fn edit_body_removing(
+    root: &EmailBodyPart,
+    request: BodyRequest,
+    removed: Vec<String>,
+) -> Result<BodyEdit, &'static str> {
+    let added_cids = request
+        .added
+        .iter()
+        .filter_map(EmailBodyPart::content_id)
+        .map(bare_cid)
+        .filter(|cid| !cid.is_empty())
+        .collect();
+    let plan = plan_body(
+        root,
+        BodyPlanRequest {
+            text: request.text,
+            html: request.html,
+            replace_attachments: request.replace_attachments,
+            added_cids,
+            removed,
+        },
+    )?;
+    Ok(plan.finish(request.added))
 }
 
 #[cfg(test)]

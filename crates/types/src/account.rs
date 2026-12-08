@@ -434,7 +434,7 @@ pub trait Account: Send + Sync {
     /// coverage or omit the checkpoint so the demand stays owed.
     ///
     /// The engine holds the scope's live drive lease for the whole walk.
-    /// See "Rebaseline sweeps" in `reference/sync.md`.
+    /// See "Rebaseline sweeps" in `reference/sync/rebaseline.md`.
     #[admission(SyncInventory)]
     fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
         unsupported_inventory_stream(
@@ -1269,14 +1269,15 @@ pub trait Account: Send + Sync {
     ) -> AccountFuture<Result<crate::Created<DraftHandle>, AccountError>>;
 
     /// Update an existing draft. The patch is partial: only `Some`
-    /// fields are applied. The result carries the handle the draft has
+    /// fields are applied; [`crate::DraftEdit::remove_parts`] drops named
+    /// stored parts. The result carries the handle the draft has
     /// afterwards, which differs from `draft` on a provider that saves an
     /// edit as a replacement; see [`crate::DraftUpdated`].
     #[admission(DraftUpdate)]
     fn draft_update(
         &self,
         draft: DraftHandle,
-        patch: DraftPatch,
+        edit: crate::DraftEdit,
     ) -> AccountFuture<Result<crate::DraftUpdated, AccountError>>;
 
     /// Discard (delete) a draft without sending.
