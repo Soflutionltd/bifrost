@@ -369,7 +369,7 @@ fn project(folder: &str, node: &Node) -> Result<ContactCard, ews::EwsError> {
             .collect(),
         notes: node.value("Body"),
         photo_url: None,
-        photo: None,
+        photo: bifrost_types::ContactPhotoState::NotRead,
     })
 }
 

@@ -1593,6 +1593,23 @@ pub trait Account: Send + Sync {
         contact: ContactCreate,
     ) -> AccountFuture<Result<crate::Created<ContactId>, AccountError>>;
 
+    /// Preview a create without writing: runs exactly the destination routing
+    /// and payload preparation `contact_create` runs before any I/O, and
+    /// returns the same refusal it would for the same payload and account
+    /// state (an ineligible destination first, then
+    /// `AccountError::field_violations` naming every part the destination
+    /// cannot store at its submitted position). It sends no request and
+    /// persists nothing. `Ok` means only that local preparation passes: the
+    /// transport and the server may still refuse the real create, and it
+    /// reserves nothing. A copy flow shows the user what would be dropped
+    /// before creating anything. Gated by the same capability as
+    /// `contact_create`.
+    #[admission(ContactCreate)]
+    fn contact_create_preflight(
+        &self,
+        contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>>;
+
     /// Partially update one contact card. A stored update returns the
     /// contact's id afterwards, which a move or a provider-side relink can
     /// change; see [`crate::ContactUpdated`].

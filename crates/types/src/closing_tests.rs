@@ -257,6 +257,7 @@ impl Account for Stub {
         ) -> crate::Page<crate::ContactCard>;
         contact_get(_c: crate::ContactId) -> crate::ContactCard;
         contact_create(_c: crate::ContactCreate) -> crate::Created<crate::ContactId>;
+        contact_create_preflight(_c: crate::ContactCreate) -> ();
         contact_update(_c: crate::ContactId, _p: crate::ContactPatch) -> crate::ContactUpdated;
         contact_delete(_c: crate::ContactId) -> ();
         contact_search(_r: crate::ContactSearchRequest) -> crate::Page<crate::ContactCard>;
@@ -346,6 +347,23 @@ fn a_future_built_before_close_and_polled_after_is_refused_without_reaching_the_
     assert_closed(
         &result.expect_err("refused"),
         AccountOperation::ContainersList,
+    );
+    assert_eq!(stub.calls.load(Ordering::SeqCst), 0);
+}
+
+/// The create preview shares the create's admission: closed is closed, and
+/// the refusal names the create it previews.
+#[test]
+fn a_contact_create_preflight_after_close_is_refused_as_a_create() {
+    let (stub, gate) = gate();
+    let future = gate.contact_create_preflight(crate::ContactCreate::default());
+    drop(gate.close());
+    let result = future
+        .now_or_never()
+        .expect("a refusal is immediately ready");
+    assert_closed(
+        &result.expect_err("refused"),
+        AccountOperation::ContactCreate,
     );
     assert_eq!(stub.calls.load(Ordering::SeqCst), 0);
 }

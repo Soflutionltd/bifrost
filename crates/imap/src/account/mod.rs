@@ -1620,6 +1620,16 @@ impl Account for ImapAccount {
         unsupported_future(AccountOperation::ContactCreate)
     }
 
+    fn contact_create_preflight(
+        &self,
+        contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>> {
+        if let Some(contacts) = &self.contacts {
+            return contacts.contact_create_preflight(contact);
+        }
+        unsupported_future(AccountOperation::ContactCreate)
+    }
+
     fn contact_update(
         &self,
         contact: ContactId,

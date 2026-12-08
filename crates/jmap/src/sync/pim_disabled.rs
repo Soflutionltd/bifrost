@@ -71,6 +71,15 @@ pub(super) mod contacts {
         off(AccountOperation::ContactCreate)
     }
 
+    pub(crate) fn create_preflight(_contact: &ContactCreate) -> Result<(), AccountError> {
+        Err(super::super::error::unsupported_error(
+            AccountOperation::ContactCreate,
+            None,
+            bifrost_types::UnsupportedReason::CapabilityUnavailable,
+            OFF,
+        ))
+    }
+
     pub(crate) fn update(
         _contacts: ContactRoute,
         _contact: ContactId,

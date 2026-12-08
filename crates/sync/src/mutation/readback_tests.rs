@@ -372,6 +372,12 @@ impl Account for ScriptAccount {
     ) -> AccountFuture<Result<bifrost_types::Created<ContactId>, AccountError>> {
         unreachable!("unexpected account door")
     }
+    fn contact_create_preflight(
+        &self,
+        _contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>> {
+        unreachable!("unexpected account door")
+    }
     fn contact_update(
         &self,
         _contact: ContactId,

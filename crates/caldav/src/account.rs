@@ -554,6 +554,13 @@ impl Account for CalDavAccount {
         Kernel::unsupported_future(AccountOperation::ContactCreate)
     }
 
+    fn contact_create_preflight(
+        &self,
+        _contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>> {
+        Kernel::unsupported_future(AccountOperation::ContactCreate)
+    }
+
     fn contact_update(
         &self,
         _contact: ContactId,

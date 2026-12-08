@@ -185,21 +185,34 @@ pub(crate) fn get(
     })
 }
 
+/// The payload half of everything a create checks before any I/O, shared with
+/// the preview door so the two cannot disagree. The destination half is the
+/// Account-level route, which both doors run first.
+fn prepare_create(contact: &ContactCreate) -> Result<ContactCardCreate, AccountError> {
+    validate_contact_fields(
+        AccountOperation::ContactCreate,
+        &contact.emails,
+        &contact.phones,
+        &contact.addresses,
+        false,
+    )?;
+    Ok(jmap_create_from_contact(contact))
+}
+
+/// The create preview: [`prepare_create`] alone, with no request.
+pub(crate) fn create_preflight(contact: &ContactCreate) -> Result<(), AccountError> {
+    prepare_create(contact).map(drop)
+}
+
 /// `contact.address_book_id` is native on `contacts`' account.
 pub(crate) fn create(
     contacts: ContactRoute,
     contact: ContactCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<ContactId>, AccountError>> {
     Box::pin(async move {
-        validate_contact_fields(
-            AccountOperation::ContactCreate,
-            &contact.emails,
-            &contact.phones,
-            &contact.addresses,
-            false,
-        )?;
+        let item = prepare_create(&contact)?;
         let mut set = ContactCardSet::new();
-        let create_id = set.create_item(jmap_create_from_contact(&contact));
+        let create_id = set.create_item(item);
         let mut response = contacts
             .call(set)
             .await
@@ -583,7 +596,8 @@ fn contact_from_jmap(
         addresses,
         notes: notes(card.notes()),
         photo_url: photo_url(card.media()),
-        photo: None,
+        // JSContact media are projected as a URL; their bytes are not fetched.
+        photo: bifrost_types::ContactPhotoState::NotRead,
     })
 }
 

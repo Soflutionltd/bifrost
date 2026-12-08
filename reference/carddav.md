@@ -446,6 +446,17 @@ Supported contact primitives:
   Existing UIDs, including values ending in `.vcf` created by earlier versions,
   are preserved verbatim on updates and moves. Users expect those operations
   to retain the contact's identity in other clients, so no UID migration runs.
+- `contact_create_preflight` - the create's own pre-I/O preparation
+  (`CardDavAccount::prepare_create`: book resolution, the directory refusal,
+  the field violations, then the vCard encoder, which can refuse what the field
+  checks pass) with no request; it discards the identity it mints. The DAV
+  dispatcher's outbound-target admission runs only when a request is sent, so
+  a preview that passes can still be refused there.
+- `contact_get` and every card read report the inline photo as a
+  `ContactPhotoState`: a whole vCard was read, so it is `Absent` when no PHOTO
+  holds inline data (a URI-only PHOTO is `photo_url`), `Present` for the last
+  decodable one, and `Unavailable` when a PHOTO could be neither a URL nor
+  decoded and none could.
 - `contact_update` - fetches the current resource to preserve its content and
   applies `ContactPatch`. `expected_version: Some(ServerVersion::ETag(...))`
   sends the caller's strong validator as `If-Match`, accepting the unquoted

@@ -1077,6 +1077,19 @@ impl SyncEngine {
         .await
     }
 
+    /// Preview a contact create without writing. Forwards to
+    /// [`Account::contact_create_preflight`].
+    pub async fn contact_create_preflight(
+        &self,
+        account_id: &AccountId,
+        contact: bifrost_types::ContactCreate,
+    ) -> Result<(), Error> {
+        self.direct_call(account_id, "contact_create_preflight", |account| {
+            account.contact_create_preflight(contact)
+        })
+        .await
+    }
+
     /// Partially update one contact card. Forwards to
     /// [`Account::contact_update`].
     pub async fn contact_update(

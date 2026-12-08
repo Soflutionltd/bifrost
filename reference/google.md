@@ -855,7 +855,10 @@ travels in the body, not the URL), and clearing that field calls
 (the generated letter avatar shown when nobody provided one; an absent
 `default` is proto3 JSON for false) and prefers the provided photo People marks
 `metadata.primary`, else the first provided one, so a card reports a photo only
-when the contact has one.
+when the contact has one. The bytes are never fetched, so every card's
+`photo` is `ContactPhotoState::NotRead`. `contact_create_preflight` runs the
+create's own pre-I/O preparation (`prepare_create`: the book check, then the
+`photo_url` refusal, then the Person mapping) and sends nothing.
 
 Both `pim_methods.directory_search` (non-empty lookup) and
 `pim_methods.directory_enumerate` (empty-query enumeration) are true.

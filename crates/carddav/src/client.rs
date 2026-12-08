@@ -843,7 +843,36 @@ mod tests {
             ..ContactCreate::default()
         };
 
+        let preflight_error = account
+            .contact_create_preflight(contact.clone())
+            .await
+            .unwrap_err();
         let create_error = account.contact_create(contact.clone()).await.unwrap_err();
+        assert_eq!(preflight_error.kind(), create_error.kind());
+        assert_eq!(
+            preflight_error.field_violations(),
+            create_error.field_violations()
+        );
+        // The encoder refuses what the field checks pass, and the preview
+        // reports it; a storable payload previews clean. Neither sends.
+        let unencodable = account
+            .contact_create_preflight(ContactCreate {
+                photo_url: Some("https://x.test/a\r\nX-EVIL:1".into()),
+                ..ContactCreate::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unencodable.operation(),
+            Some(AccountOperation::ContactCreate)
+        );
+        account
+            .contact_create_preflight(ContactCreate {
+                display_name: Some("Ada".into()),
+                ..ContactCreate::default()
+            })
+            .await
+            .expect("a storable payload previews clean");
         let update_error = account
             .contact_update(
                 ContactId("https://dav.example.test/book/one.vcf".into()),

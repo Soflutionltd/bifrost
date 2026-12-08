@@ -253,6 +253,40 @@ impl CardDavAccount {
             .ok_or_else(|| Kernel::no_default(operation))
     }
 
+    /// Everything a create checks before any I/O, shared with the preview
+    /// door so the two cannot disagree: the destination book and its
+    /// eligibility first, then the fields vCard cannot store, then the
+    /// encoder, which can still refuse a payload the field checks pass. The
+    /// preview discards the minted identity; a create uses its own for both
+    /// the vCard UID and the resource path. The outbound-target admission in
+    /// the DAV dispatcher runs only when a request is sent, so it is not part
+    /// of the preview.
+    fn prepare_create(
+        client: &CardDavClient,
+        default_addressbook_url: Option<&str>,
+        contact: &ContactCreate,
+    ) -> Result<PreparedCreate, AccountError> {
+        let addressbook = Self::addressbook_url(
+            client,
+            default_addressbook_url,
+            contact.address_book_id.clone(),
+            AccountOperation::ContactCreate,
+        )?;
+        client.refuse_directory_access(&addressbook, AccountOperation::ContactCreate)?;
+        refuse_unstorable_contact_fields(
+            AccountOperation::ContactCreate,
+            contact_field_violations(&contact.emails, &contact.phones, &contact.addresses),
+        )?;
+        // Keep contact identity independent of the resource filename, as
+        // CalDAV does: users expect the same contact after a rename or move.
+        let uid = Uuid::new_v4().to_string();
+        let path = format!("{uid}.vcf");
+        let url = append_path(&addressbook, &path);
+        let data = vcard_from_create(contact, &uid)
+            .map_err(|error| write_error(AccountOperation::ContactCreate, error))?;
+        Ok(PreparedCreate { url, data })
+    }
+
     fn map_addressbook(collection: AddressBookCollection) -> AddressBook {
         let native = collection.href;
         let can_edit = collection.can_edit.unwrap_or(true);
@@ -732,24 +766,8 @@ impl Account for CardDavAccount {
         let client = Arc::clone(&self.client);
         let default_addressbook_url = self.default_addressbook_url.clone();
         Box::pin(async move {
-            let addressbook = Self::addressbook_url(
-                &client,
-                default_addressbook_url.as_deref(),
-                contact.address_book_id.clone(),
-                AccountOperation::ContactCreate,
-            )?;
-            client.refuse_directory_access(&addressbook, AccountOperation::ContactCreate)?;
-            refuse_unstorable_contact_fields(
-                AccountOperation::ContactCreate,
-                contact_field_violations(&contact.emails, &contact.phones, &contact.addresses),
-            )?;
-            // Keep contact identity independent of the resource filename, as
-            // CalDAV does: users expect the same contact after a rename or move.
-            let uid = Uuid::new_v4().to_string();
-            let path = format!("{uid}.vcf");
-            let url = append_path(&addressbook, &path);
-            let data = vcard_from_create(&contact, &uid)
-                .map_err(|error| write_error(AccountOperation::ContactCreate, error))?;
+            let PreparedCreate { url, data } =
+                Self::prepare_create(&client, default_addressbook_url.as_deref(), &contact)?;
             client
                 .put_vcard(
                     &url,
@@ -774,6 +792,19 @@ impl Account for CardDavAccount {
                 })?;
             Ok(bifrost_types::Created::identified(ContactId(url)))
         })
+    }
+
+    fn contact_create_preflight(
+        &self,
+        contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>> {
+        let result = Self::prepare_create(
+            &self.client,
+            self.default_addressbook_url.as_deref(),
+            &contact,
+        )
+        .map(drop);
+        Box::pin(async move { result })
     }
 
     // AccountOperation::ContactUpdate.skips_absent_target() is false: Outlook
@@ -1270,6 +1301,13 @@ fn project_error(operation: AccountOperation, error: &VCardParseError) -> Accoun
         operation,
         format!("CardDAV vCard could not be parsed: {}", error.0),
     )
+}
+
+/// A create that passed every local check: the resource it will PUT and the
+/// vCard body, both carrying the one identity the preparation minted.
+struct PreparedCreate {
+    url: String,
+    data: String,
 }
 
 fn refuse_unstorable_contact_fields(
@@ -2893,7 +2931,7 @@ mod tests {
             addresses: Vec::new(),
             notes: None,
             photo_url: None,
-            photo: None,
+            photo: bifrost_types::ContactPhotoState::Absent,
         };
         let mut failed_ids = vec![
             "/book/one.vcf".to_string(),
@@ -3244,7 +3282,7 @@ mod tests {
             }],
             notes: Some("First algorithm".to_string()),
             photo_url: None,
-            photo: None,
+            photo: bifrost_types::ContactPhotoState::Absent,
         };
 
         assert!(contact_matches(&contact, "lovelace"));
@@ -3280,7 +3318,7 @@ mod tests {
             addresses: Vec::new(),
             notes: None,
             photo_url: None,
-            photo: None,
+            photo: bifrost_types::ContactPhotoState::Absent,
         };
 
         let needle = "åse".to_lowercase();

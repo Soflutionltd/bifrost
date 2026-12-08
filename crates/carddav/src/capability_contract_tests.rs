@@ -481,6 +481,12 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
     );
     refuses!(
         caps,
+        contact_create,
+        AccountOperation::ContactCreate,
+        account.contact_create_preflight(ContactCreate::default())
+    );
+    refuses!(
+        caps,
         contact_update,
         AccountOperation::ContactUpdate,
         account.contact_update(ContactId("c1".to_string()), ContactPatch::default())

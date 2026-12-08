@@ -242,17 +242,28 @@ pub(crate) fn get(
     })
 }
 
+/// Everything a create checks before any I/O, shared with the preview door so
+/// the two cannot disagree: the destination book first, then the payload.
+fn prepare_create(contact: &ContactCreate) -> Result<Person, AccountError> {
+    validate_address_book(
+        contact.address_book_id.as_ref(),
+        AccountOperation::ContactCreate,
+    )?;
+    reject_photo_url_create(contact)?;
+    Ok(person_from_create(contact))
+}
+
+/// The create preview: [`prepare_create`] alone, with no request.
+pub(crate) fn create_preflight(contact: &ContactCreate) -> Result<(), AccountError> {
+    prepare_create(contact).map(drop)
+}
+
 pub(crate) fn create(
     client: Arc<GmailClient>,
     contact: ContactCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<ContactId>, AccountError>> {
     Box::pin(async move {
-        validate_address_book(
-            contact.address_book_id.as_ref(),
-            AccountOperation::ContactCreate,
-        )?;
-        reject_photo_url_create(&contact)?;
-        let person = person_from_create(&contact);
+        let person = prepare_create(&contact)?;
         let url = format!(
             "{}/people:createContact?personFields={}",
             client.people_base(),
@@ -1110,7 +1121,8 @@ fn contact_from_person(person: Person, corpus: ContactCorpus) -> ContactCard {
             .into_iter()
             .find_map(|bio| bio.value),
         photo_url: contact_photo_url(person.photos.unwrap_or_default()),
-        photo: None,
+        // People serves photos only as URLs; the bytes are never fetched.
+        photo: bifrost_types::ContactPhotoState::NotRead,
     }
 }
 

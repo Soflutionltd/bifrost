@@ -1980,6 +1980,13 @@ impl Account for StubAccount {
         Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::ContactCreate)) })
     }
 
+    fn contact_create_preflight(
+        &self,
+        _contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>> {
+        Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::ContactCreate)) })
+    }
+
     fn contact_update(
         &self,
         _contact: ContactId,

@@ -1228,6 +1228,17 @@ impl Account for GoogleAccount {
         )
     }
 
+    fn contact_create_preflight(
+        &self,
+        contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>> {
+        let result = contacts::create_preflight(&contact);
+        self.shutdown_future(
+            AccountOperation::ContactCreate,
+            Box::pin(async move { result }),
+        )
+    }
+
     fn contact_update(
         &self,
         contact: ContactId,

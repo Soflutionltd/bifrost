@@ -120,7 +120,7 @@ pub use container::{
 pub use contact::{
     AddressBook, AddressBookId, ContactAddress, ContactCard, ContactCorpus, ContactCreate,
     ContactEmail, ContactId, ContactOrganization, ContactPatch, ContactPhone, ContactPhoto,
-    ContactProvenance, ContactSearchRequest,
+    ContactPhotoState, ContactProvenance, ContactSearchRequest,
 };
 
 // Organization-directory (GAL) result type.

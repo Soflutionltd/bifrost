@@ -159,7 +159,14 @@ pub(crate) async fn get(
         return public::get(&account, folder, item).await;
     }
     let mut card = read_card(&account, &contact, AccountOperation::ContactGet).await?;
-    card.photo = read_photo(&account, &contact).await?;
+    // An Outlook user expects the card to open during a photo outage, so a
+    // photo that cannot be read leaves the card readable and says so in its
+    // photo state rather than failing the read or reporting no photo.
+    card.photo = match read_photo(&account, &contact).await {
+        Ok(Some(photo)) => bifrost_types::ContactPhotoState::Present(photo),
+        Ok(None) => bifrost_types::ContactPhotoState::Absent,
+        Err(_) => bifrost_types::ContactPhotoState::Unavailable,
+    };
     Ok(card)
 }
 
@@ -195,19 +202,18 @@ async fn read_card(
 
 /// The photo an opened card shows: `GET .../contacts/{id}/photo/$value`.
 /// Only the single-card read fetches it; list, search and public-folder
-/// cards stay photo-less, so a consumer merging those into a
-/// cache must treat their `photo: None` as unpopulated, not as removed.
+/// cards stay photo-less and report `ContactPhotoState::NotRead`.
 ///
 /// A 404 means the photo endpoint returned no image, which Graph documents
-/// for a contact without a photo, so it projects `None`. Any other failure,
-/// after the transport's retries, fails the whole read rather than
-/// projecting `None`: `None` would tell a consumer verifying an uncertain
-/// upload that the photo is absent when it is unknown, and the card read has
-/// no slot to say the photo alone could not be read. A success that is not a
-/// whole image (a status other than 200, an empty body, or a declared
-/// non-image media type) fails the read the same way, since projecting it
-/// would report a photo that is not one. The two GETs are not one snapshot:
-/// a contact deleted between them reads as having no photo.
+/// for a contact without a photo, so it is `Ok(None)` and the card reports
+/// `Absent`. Any other failure, after the transport's retries, is an error the
+/// caller turns into `Unavailable`, never `Absent`: absent would tell a
+/// consumer verifying an uncertain upload that the photo is gone when it is
+/// unknown. A success that is not a whole image (a status other than 200, an
+/// empty body, or a declared non-image media type) is an error the same way,
+/// since projecting it would report a photo that is not one; the bytes of an
+/// accepted answer are not decoded. The two GETs are not one snapshot: a
+/// contact deleted between them reads as having no photo.
 async fn read_photo(
     account: &GraphAccount,
     contact: &ContactId,
@@ -269,10 +275,10 @@ async fn read_photo(
     }))
 }
 
-pub(crate) async fn create(
-    account: GraphAccount,
-    contact: ContactCreate,
-) -> Result<bifrost_types::Created<ContactId>, AccountError> {
+/// Everything a create checks before any I/O, shared with the preview door so
+/// the two cannot disagree: the destination's eligibility first, then the
+/// payload mapping that names every field Graph cannot store.
+fn prepare_create(contact: &ContactCreate) -> Result<GraphContactPatch, AccountError> {
     if contact
         .address_book_id
         .as_ref()
@@ -280,8 +286,20 @@ pub(crate) async fn create(
     {
         return Err(read_only_book_error(AccountOperation::ContactCreate));
     }
-    let body = graph_contact_from_create(&contact)
-        .map_err(|violations| violations_error(AccountOperation::ContactCreate, violations))?;
+    graph_contact_from_create(contact)
+        .map_err(|violations| violations_error(AccountOperation::ContactCreate, violations))
+}
+
+/// The create preview: [`prepare_create`] alone, with no request.
+pub(crate) fn create_preflight(contact: &ContactCreate) -> Result<(), AccountError> {
+    prepare_create(contact).map(drop)
+}
+
+pub(crate) async fn create(
+    account: GraphAccount,
+    contact: ContactCreate,
+) -> Result<bifrost_types::Created<ContactId>, AccountError> {
+    let body = prepare_create(&contact)?;
     let path = create_url(&account, contact.address_book_id.as_ref());
     let created = account
         .mailboxes
@@ -1871,7 +1889,7 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
         addresses,
         notes: contact.personal_notes,
         photo_url: None,
-        photo: None,
+        photo: bifrost_types::ContactPhotoState::NotRead,
     }
 }
 
@@ -2846,6 +2864,58 @@ mod tests {
         assert!(client.take_rest_requests().is_empty());
     }
 
+    /// The create preview answers what the create would refuse, destination
+    /// first, and a storable payload passes without a single request.
+    #[tokio::test]
+    async fn create_preflight_answers_the_create_refusal_without_io() {
+        use bifrost_types::Account as _;
+        let (client, account) = test_account();
+        account
+            .contact_create_preflight(ContactCreate {
+                display_name: Some("Ada".into()),
+                phones: vec![phone("+1 555 0100", Some("home"), false)],
+                ..ContactCreate::default()
+            })
+            .await
+            .expect("a storable payload previews clean");
+        assert!(client.take_rest_requests().is_empty(), "no write was made");
+
+        let unstorable = ContactCreate {
+            photo_url: Some("https://example.test/a.jpg".into()),
+            ..ContactCreate::default()
+        };
+        let previewed = account
+            .contact_create_preflight(unstorable.clone())
+            .await
+            .expect_err("the preview names the refusal");
+        let created = create(account.clone(), unstorable.clone())
+            .await
+            .expect_err("the create refuses the same way");
+        assert_eq!(previewed.kind(), created.kind());
+        assert_eq!(previewed.field_violations(), created.field_violations());
+        assert_eq!(
+            previewed.field_violations(),
+            [FieldViolation::field(
+                PayloadField::PhotoUrl,
+                FieldConstraint::Unwritable
+            )]
+        );
+
+        let public = account
+            .contact_create_preflight(ContactCreate {
+                address_book_id: Some(super::super::foreign::public_address_book("folder-1")),
+                ..unstorable
+            })
+            .await
+            .expect_err("a read-only book is refused first");
+        assert_eq!(
+            public.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::ContainerKind)
+        );
+        assert!(public.field_violations().is_empty());
+        assert!(client.take_rest_requests().is_empty());
+    }
+
     use bifrost_types::{ContactSlot, FieldConstraint, FieldViolation, PayloadField};
 
     fn phone(value: &str, kind: Option<&str>, is_primary: bool) -> ContactPhone {
@@ -3150,7 +3220,7 @@ mod tests {
 
         assert_eq!(
             card.photo,
-            Some(bifrost_types::ContactPhoto {
+            bifrost_types::ContactPhotoState::Present(bifrost_types::ContactPhoto {
                 data: JPEG.to_vec(),
                 media_type: Some("image/jpeg".into()),
             })
@@ -3184,7 +3254,7 @@ mod tests {
             .expect("card read");
 
         assert_eq!(card.id, ContactId("contact-1".into()));
-        assert_eq!(card.photo, None);
+        assert_eq!(card.photo, bifrost_types::ContactPhotoState::Absent);
         let requests = client.take_rest_requests();
         assert_eq!(requests.len(), 2, "the photo was asked for");
         assert!(
@@ -3234,44 +3304,12 @@ mod tests {
         }
     }
 
-    async fn photo_read_error(photo: crate::client::ScriptedRestResponse) -> AccountError {
-        let (client, account) = test_account();
-        client.script_rest([contact_answer(), photo]);
-        let error = get(account, ContactId("contact-1".into()))
-            .await
-            .expect_err("photo unknown");
-        assert_eq!(error.operation(), Some(AccountOperation::ContactGet));
-        assert_eq!(
-            error.scope(),
-            Some(&bifrost_types::ErrorScope::Contact {
-                id: ContactId("contact-1".into()),
-            })
-        );
-        error
-    }
-
-    /// A photo read that fails for any reason other than 404 fails the read,
-    /// scoped to the contact, rather than reporting an unknown photo as
-    /// absent; the refusal keeps its own classification.
-    #[tokio::test]
-    async fn contact_get_fails_when_the_photo_is_refused() {
-        let error = photo_read_error(crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::FORBIDDEN,
-            serde_json::json!({"error": {"code": "Forbidden"}}),
-        ))
-        .await;
-        assert_eq!(
-            *error.kind(),
-            bifrost_types::AccountErrorKind::Authorization(
-                bifrost_types::AccessErrorKind::PermissionDenied
-            )
-        );
-    }
-
-    /// A success that is not a whole image is not projected as a photo.
-    #[tokio::test]
-    async fn contact_get_fails_when_the_photo_answer_is_not_an_image() {
-        for photo in [
+    fn unreadable_photo_answers() -> Vec<crate::client::ScriptedRestResponse> {
+        vec![
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::FORBIDDEN,
+                serde_json::json!({"error": {"code": "Forbidden"}}),
+            ),
             crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::OK),
             crate::client::ScriptedRestResponse::bytes(reqwest::StatusCode::PARTIAL_CONTENT, JPEG),
             crate::client::ScriptedRestResponse::json(
@@ -3279,13 +3317,57 @@ mod tests {
                 serde_json::json!({"not": "a photo"}),
             )
             .with_header("content-type", "application/json"),
-        ] {
-            let error = photo_read_error(photo).await;
+        ]
+    }
+
+    /// A photo read that fails for any reason other than 404, or answers
+    /// something that is not a whole image, still opens the card: its photo
+    /// is `Unavailable`, never `Absent`, so an upload verifier is not told
+    /// the photo is gone when it is unknown.
+    #[tokio::test]
+    async fn contact_get_opens_the_card_when_the_photo_is_unreadable() {
+        for photo in unreadable_photo_answers() {
+            let (client, account) = test_account();
+            client.script_rest([contact_answer(), photo]);
+            let card = get(account, ContactId("contact-1".into()))
+                .await
+                .expect("the card opens during a photo outage");
+            assert_eq!(card.id, ContactId("contact-1".into()));
+            assert_eq!(card.photo, bifrost_types::ContactPhotoState::Unavailable);
+            assert_eq!(client.take_rest_requests().len(), 2);
+        }
+    }
+
+    /// The photo leg's own failure keeps its classification and contact
+    /// scope, so the reason stays inspectable below the card's state.
+    #[tokio::test]
+    async fn an_unreadable_photo_is_a_scoped_error_of_the_photo_leg() {
+        let expected = [
+            bifrost_types::AccountErrorKind::Authorization(
+                bifrost_types::AccessErrorKind::PermissionDenied,
+            ),
+            bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::ParseFailed,
+            ),
+            bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::ParseFailed,
+            ),
+            bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::ParseFailed,
+            ),
+        ];
+        for (photo, kind) in unreadable_photo_answers().into_iter().zip(expected) {
+            let (client, account) = test_account();
+            client.script_rest([photo]);
+            let contact = ContactId("contact-1".into());
+            let error = read_photo(&account, &contact)
+                .await
+                .expect_err("photo unknown");
+            assert_eq!(*error.kind(), kind);
+            assert_eq!(error.operation(), Some(AccountOperation::ContactGet));
             assert_eq!(
-                *error.kind(),
-                bifrost_types::AccountErrorKind::Protocol(
-                    bifrost_types::ProtocolErrorKind::ParseFailed
-                )
+                error.scope(),
+                Some(&bifrost_types::ErrorScope::Contact { id: contact })
             );
         }
     }

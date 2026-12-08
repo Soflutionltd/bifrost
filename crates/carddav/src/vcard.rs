@@ -11,8 +11,8 @@ use bifrost_dav_core::content_line::escape_param;
 use base64::Engine;
 use bifrost_types::{
     AddressBookId, ContactAddress, ContactCard, ContactCorpus, ContactCreate, ContactEmail,
-    ContactId, ContactOrganization, ContactPatch, ContactPhone, ContactPhoto, ContactProvenance,
-    FieldConstraint, FieldViolation, PayloadField, ProtocolKind,
+    ContactId, ContactOrganization, ContactPatch, ContactPhone, ContactPhoto, ContactPhotoState,
+    ContactProvenance, FieldConstraint, FieldViolation, PayloadField, ProtocolKind,
 };
 use caldata::LineReader;
 
@@ -35,7 +35,11 @@ pub(crate) struct ParsedVCard {
     pub(crate) addresses: Vec<ContactAddress>,
     pub(crate) notes: Option<String>,
     pub(crate) photo_url: Option<String>,
-    pub(crate) photo: Option<ContactPhoto>,
+    /// A whole vCard was read, so its inline photo is never `NotRead`:
+    /// `Absent` when no PHOTO holds inline data (a URL-only PHOTO is
+    /// `photo_url`), `Present` for the last decodable one, `Unavailable` when
+    /// a PHOTO could not be decoded and none could.
+    pub(crate) photo: ContactPhotoState,
 }
 
 pub(crate) fn contact_from_vcard(
@@ -693,7 +697,7 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
         addresses: Vec::new(),
         notes: None,
         photo_url: None,
-        photo: None,
+        photo: ContactPhotoState::Absent,
     };
     let mut current_org: Option<(usize, Option<String>)> = None;
     let mut structured_name: Option<String> = None;
@@ -795,7 +799,12 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
                     parsed.photo_url = Some(url);
                 } else if let Some(photo) = inline_photo(raw_value, &content.params) {
                     // Users expect a usable picture to survive a malformed duplicate.
-                    parsed.photo = Some(photo);
+                    parsed.photo = ContactPhotoState::Present(photo);
+                } else if !matches!(parsed.photo, ContactPhotoState::Present(_)) {
+                    // A PHOTO that is neither a usable URL nor decodable
+                    // inline data: the card holds a photo this read could not
+                    // decode, which is not the same as holding none.
+                    parsed.photo = ContactPhotoState::Unavailable;
                 }
             }
             _ => {}
@@ -1231,7 +1240,7 @@ mod tests {
             contact.photo_url.as_deref(),
             Some("https://example.test/a.jpg")
         );
-        assert!(contact.photo.is_none());
+        assert_eq!(contact.photo, ContactPhotoState::Absent);
     }
 
     /// A TITLE with no ORG above it used to be dropped on read, which also
@@ -1317,7 +1326,7 @@ mod tests {
             "BEGIN:VCARD\r\nFN:Ada Lovelace\r\nPHOTO;ENCODING=b;TYPE=JPEG:AQIDBA==\r\nEND:VCARD\r\n",
         );
 
-        let photo = contact.photo.expect("inline photo");
+        let photo = contact.photo.photo().expect("inline photo");
         assert_eq!(photo.data, vec![1, 2, 3, 4]);
         assert_eq!(photo.media_type.as_deref(), Some("JPEG"));
         assert!(contact.photo_url.is_none());
@@ -1334,7 +1343,7 @@ mod tests {
             "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nPHOTO:data:image/png;base64,AQIDBA==\r\nEND:VCARD\r\n",
         );
 
-        let photo = contact.photo.expect("inline data: photo");
+        let photo = contact.photo.photo().expect("inline data: photo");
         assert_eq!(photo.data, vec![1, 2, 3, 4]);
         assert_eq!(photo.media_type.as_deref(), Some("image/png"));
         assert!(contact.photo_url.is_none());
@@ -1357,9 +1366,24 @@ mod tests {
             let source =
                 format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Ada\r\n{photos}END:VCARD\r\n");
             let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
-            let photo = contact.photo.expect("last decodable inline photo");
+            let photo = contact.photo.photo().expect("last decodable inline photo");
             assert_eq!(photo.data, vec![2]);
             assert_eq!(photo.media_type.as_deref(), Some(media_type));
+        }
+    }
+
+    /// A PHOTO that cannot be decoded, with no decodable one beside it, is a
+    /// photo this read could not see, not a card without one; a URL beside
+    /// it stays independent.
+    #[test]
+    fn an_undecodable_inline_photo_alone_is_unavailable_not_absent() {
+        for photos in [
+            "PHOTO;ENCODING=b:!\r\n",
+            "PHOTO;ENCODING=b:!\r\nPHOTO;VALUE=uri:https://example.test/a.jpg\r\n",
+        ] {
+            let source = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\n{photos}END:VCARD\r\n");
+            let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            assert_eq!(contact.photo, ContactPhotoState::Unavailable, "{photos}");
         }
     }
 
@@ -1607,7 +1631,7 @@ mod tests {
         );
 
         assert_eq!(contact.photo_url.as_deref(), Some("content://photos/1"));
-        assert!(contact.photo.is_none());
+        assert_eq!(contact.photo, ContactPhotoState::Absent);
     }
 
     /// A PHOTO URI is a URI value, not TEXT: commas and semicolons go on the
@@ -2012,7 +2036,7 @@ mod tests {
             let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
             assert_eq!(current.photo_url.as_deref(), Some("content://photos/1"));
             assert_eq!(
-                current.photo.as_ref().map(|photo| photo.data.as_slice()),
+                current.photo.photo().map(|photo| photo.data.as_slice()),
                 Some(&[1, 2, 3, 4][..])
             );
 
@@ -2050,10 +2074,13 @@ mod tests {
                     &reparsed.photo_url,
                     patch.photo_url.as_ref().unwrap_or(&current.photo_url)
                 );
-                let expected_photo = patch.photo.as_ref().unwrap_or(&current.photo);
+                let expected_photo = match &patch.photo {
+                    Some(photo) => photo.as_ref(),
+                    None => current.photo.photo(),
+                };
                 assert_eq!(
-                    reparsed.photo.as_ref().map(|photo| photo.data.as_slice()),
-                    expected_photo.as_ref().map(|photo| photo.data.as_slice())
+                    reparsed.photo.photo().map(|photo| photo.data.as_slice()),
+                    expected_photo.map(|photo| photo.data.as_slice())
                 );
             }
         }

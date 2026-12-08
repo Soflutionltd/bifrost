@@ -138,6 +138,43 @@ pub struct ContactPhoto {
     pub media_type: Option<String>,
 }
 
+/// What a read learned about a card's inline photo bytes. Independent of
+/// `ContactCard::photo_url`: a card can carry a usable URL beside any state.
+///
+/// A consumer merging cards into a cache updates its inline photo only from
+/// `Present` and `Absent`. `NotRead` and `Unavailable` say nothing about what
+/// the server stores, so neither may clear a cached photo or be echoed into a
+/// `ContactPatch::photo` removal; an upload verifier compares only against a
+/// fresh `Present`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ContactPhotoState {
+    /// This read did not fetch inline bytes: list, search and public-folder
+    /// pages, and providers whose cards carry the photo only as a URL.
+    #[default]
+    NotRead,
+    /// The read was authoritative for the photo and found none.
+    Absent,
+    /// The provider answered inline photo bytes that passed its read rules
+    /// (see each provider's reference doc). The bytes are not decoded here,
+    /// so they are not promised to be a renderable image.
+    Present(ContactPhoto),
+    /// The card was read but its photo could not be: an Outlook user expects
+    /// the card to open during a photo outage, so the photo failure does not
+    /// fail the card. Whether the server holds a photo is unknown.
+    Unavailable,
+}
+
+impl ContactPhotoState {
+    /// The photo bytes, when this read produced them.
+    pub fn photo(&self) -> Option<&ContactPhoto> {
+        match self {
+            Self::Present(photo) => Some(photo),
+            _ => None,
+        }
+    }
+}
+
 /// Unified contact card returned by contact primitives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactCard {
@@ -163,7 +200,8 @@ pub struct ContactCard {
     pub addresses: Vec<ContactAddress>,
     pub notes: Option<String>,
     pub photo_url: Option<String>,
-    pub photo: Option<ContactPhoto>,
+    /// The inline photo as this read saw it; see [`ContactPhotoState`].
+    pub photo: ContactPhotoState,
 }
 
 /// Contact creation payload.

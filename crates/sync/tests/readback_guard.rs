@@ -958,6 +958,13 @@ impl Account for FlagsAccount {
         Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::ContactCreate)) })
     }
 
+    fn contact_create_preflight(
+        &self,
+        _contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>> {
+        Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::ContactCreate)) })
+    }
+
     fn contact_update(
         &self,
         _contact: ContactId,
@@ -2980,6 +2987,12 @@ impl Account for ReassertAccount {
         _contact: ContactCreate,
     ) -> AccountFuture<Result<bifrost_types::Created<ContactId>, AccountError>> {
         self.inner.contact_create(_contact)
+    }
+    fn contact_create_preflight(
+        &self,
+        contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>> {
+        self.inner.contact_create_preflight(contact)
     }
     fn contact_update(
         &self,

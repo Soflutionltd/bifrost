@@ -105,7 +105,11 @@ non-empty list promises the operation was refused before any write leg:
 caller can edit the payload and resubmit without duplicating an effect. The
 list is complete over the checks that run locally once the destination itself
 is eligible (a refusal of the destination carries none); constraints a server
-enforces later are not promised. `ExclusiveWith` states an incompatible pair
+enforces later are not promised. For a contact create the same refusal is
+available without the write: `Account::contact_create_preflight` runs the
+create's routing and payload preparation, shared in each provider with the
+create itself, and returns its error (or `Ok` when nothing local refuses)
+without sending a request. `ExclusiveWith` states an incompatible pair
 and licenses dropping neither. Violations survive decoration and accumulate
 across builder calls. They are live-only: not exported in the diagnostic
 tiers and not persisted in the ledger digest, since the write doors return the

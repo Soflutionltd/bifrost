@@ -1760,6 +1760,23 @@ impl Account for JmapAccount {
         }
     }
 
+    fn contact_create_preflight(
+        &self,
+        contact: ContactCreate,
+    ) -> AccountFuture<Result<(), AccountError>> {
+        // The same route the create takes, so a departed share or a missing
+        // contacts family refuses the preview exactly as it would the write.
+        let result = self
+            .contacts_family()
+            .route_container(
+                contact.address_book_id.as_ref().map(|book| book.0.as_str()),
+                Operand::AddressBook,
+                AccountOperation::ContactCreate,
+            )
+            .and_then(|_| contacts::create_preflight(&contact));
+        Box::pin(async move { result })
+    }
+
     fn contact_update(
         &self,
         contact: ContactId,

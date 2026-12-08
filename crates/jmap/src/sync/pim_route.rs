@@ -622,6 +622,41 @@ mod tests {
         assert_eq!(double.calls().len(), before, "no request was sent");
     }
 
+    /// The create preview takes the create's route and payload checks and
+    /// sends nothing: a storable payload to a held share passes, a share
+    /// this session does not hold is refused as the create would be.
+    #[tokio::test]
+    async fn the_contact_create_preflight_routes_like_the_create_without_a_request() {
+        use bifrost_types::Account as _;
+        let double = OwnerDouble::new(None);
+        let account = account(double.client());
+        let before = double.calls().len();
+
+        account
+            .contact_create_preflight(bifrost_types::ContactCreate {
+                address_book_id: Some(AddressBookId(q("colleague", "b1"))),
+                display_name: Some("Ada".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("a storable payload to a held share previews clean");
+        let gone = bifrost_types::ContactCreate {
+            address_book_id: Some(AddressBookId(q("gone", "b1"))),
+            ..Default::default()
+        };
+        let previewed = account
+            .contact_create_preflight(gone.clone())
+            .await
+            .expect_err("an unheld share is refused");
+        assert_eq!(double.calls().len(), before, "no request was sent");
+        let created = account
+            .contact_create(gone)
+            .await
+            .expect_err("the create refuses the same way");
+        assert_eq!(previewed.kind(), created.kind());
+        assert_eq!(previewed.operation(), created.operation());
+    }
+
     fn session() -> crate::core::session::Session {
         serde_json::from_value(json!({
             "capabilities": {
