@@ -2113,6 +2113,11 @@ async fn exchange(
                         final_response: evidence,
                     });
                 }
+                // An expired request must still report the conflict so the
+                // user can refresh stale state before retrying the write.
+                if is_conflict_status(status) && deadline.check_body().is_err() {
+                    return Err(status_evidence(evidence));
+                }
                 let throttled_at_deadline =
                     status == StatusCode::TOO_MANY_REQUESTS && deadline.check_body().is_err();
                 if throttled_at_deadline
@@ -2547,6 +2552,13 @@ fn status_evidence(response: FinalResponse) -> Error {
     }
 }
 
+fn is_conflict_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
+    )
+}
+
 /// Drain a terminal-status body up to `STATUS_BODY_CAP`, so the error the
 /// caller reconstitutes can carry the server's explanation.
 ///
@@ -2588,6 +2600,7 @@ async fn read_capped_response_body(
                 append_status_marker(&mut buf, marker);
                 // Keep authentication and permission refusals so users get
                 // the sign-in or access guidance established by the headers.
+                // Keep conflicts so users can refresh stale state before retrying.
                 // A 429 keeps its prefix and hint so users can retry a
                 // throttled save with a definite outcome for this attempt.
                 // A hinted 5xx also keeps its status so users can honor the
@@ -2597,8 +2610,8 @@ async fn read_capped_response_body(
                     StatusCode::UNAUTHORIZED
                         | StatusCode::FORBIDDEN
                         | StatusCode::TOO_MANY_REQUESTS
-                ) || (evidence.status.is_server_error()
-                    && evidence.retry_after.is_some());
+                ) || is_conflict_status(evidence.status)
+                    || (evidence.status.is_server_error() && evidence.retry_after.is_some());
                 if let Some(error) = total_error
                     && !preserve_status
                 {
@@ -4216,6 +4229,66 @@ mod tests {
         assert!(final_response.body.ends_with(STATUS_BODY_TIMEOUT_MARKER));
         assert_eq!(started.elapsed(), Duration::from_secs(5));
         assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn total_deadline_during_412_drain_preserves_state_conflict() {
+        assert_total_deadline_during_conflict_drain(StatusCode::PRECONDITION_FAILED).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn total_deadline_during_409_drain_preserves_state_conflict() {
+        assert_total_deadline_during_conflict_drain(StatusCode::CONFLICT).await;
+    }
+
+    async fn assert_total_deadline_during_conflict_drain(status: StatusCode) {
+        use bifrost_types::{AccountErrorKind, AccountOperation, RecoveryClass, RetryDisposition};
+
+        for retry_status in [false, true] {
+            let mut headers = HeaderMap::new();
+            headers.insert(reqwest::header::ETAG, hv(r#""v2""#));
+            let script = ScriptedDispatch::new([Canned::StreamThenStall {
+                status,
+                headers,
+                chunks: vec![Bytes::from_static(b"partial")],
+            }]);
+            let mut retry = two_attempts();
+            if retry_status {
+                retry.statuses.push(status);
+            }
+            let account = scripted_account(&script, NetConfig::default(), Vec::new(), retry);
+            let started = tokio::time::Instant::now();
+            let error = account
+                .put("https://deadline.test/resource")
+                .header("If-Match", r#""v1""#)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .err()
+                .expect("the conditional write failed");
+
+            let Error::Status {
+                code,
+                headers,
+                body,
+                ..
+            } = error.terminal()
+            else {
+                panic!("expected the conflict status, got {error:?}");
+            };
+            assert_eq!(*code, status);
+            assert_eq!(headers[reqwest::header::ETAG], hv(r#""v2""#));
+            assert_eq!(body.as_ref(), b"partial ... (body read timed out)");
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            assert_eq!(script.requests().len(), 1);
+
+            let error = classify_replay_error(error, AccountOperation::EventUpdate);
+            assert_eq!(error.kind(), &AccountErrorKind::ConcurrencyConflict);
+            assert!(matches!(
+                error.recovery(),
+                RecoveryClass::Retry(advice) if advice.disposition == RetryDisposition::AfterStateRefresh
+            ));
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

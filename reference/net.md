@@ -382,6 +382,9 @@ server's timing, with replay safety still determined by the attempt ledger.
 A 401 or 403 also keeps its status, headers and marked prefix when the total
 deadline interrupts the drain. The expired request skips token refresh, so
 users still get the sign-in or permission guidance established by the response.
+An unselected 409 or 412 keeps its status, headers and marked prefix when the
+total deadline interrupts the drain. The expired request skips status retries
+so users receive the conflict and can refresh stale state before retrying.
 An inactivity timeout also marks the prefix and leaves the status and hint
 available to the normal retry decision. Other drains interrupted by the
 total deadline retain the acknowledged timeout as the terminal error alongside
