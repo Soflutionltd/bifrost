@@ -14,7 +14,7 @@
 
 use super::error::invalid_argument as malformed_time;
 use crate::calendar::{Calendar as JmapCalendar, CalendarId as JmapCalendarId, CalendarRights};
-use crate::calendar_event::value::{Duration as CalendarDuration, LocalDateTime};
+use crate::calendar_event::value::{Duration as CalendarDuration, InboundDuration, LocalDateTime};
 use crate::calendar_event::{
     CalendarEvent as JmapCalendarEvent, CalendarEventCreate, CalendarEventId, CalendarEventPatch,
 };
@@ -620,10 +620,9 @@ fn master_from_jmap(
     // keep valid siblings: an Outlook user must still see the rest of the calendar.
     // Missing duration means PT0S. Malformed or unrepresentable duration is
     // not zero: users must not see a different end silently fabricated.
-    let duration = event
-        .duration()
-        .unwrap_or("PT0S")
-        .parse::<CalendarDuration>()
+    let raw_duration = event.duration().unwrap_or("PT0S");
+    let duration = raw_duration
+        .parse::<InboundDuration>()
         .map_err(|message| to_acct_err(operation)(crate::Error::NotParsable(message.into())))?;
     if duration.signed().is_none() {
         return Err(to_acct_err(operation)(crate::Error::NotParsable(
@@ -631,18 +630,13 @@ fn master_from_jmap(
         )));
     }
     let timezone = event.time_zone().as_value().map(ToString::to_string);
-    let (start, end) = projected_times(
-        raw_start,
-        duration.as_str(),
-        is_all_day,
-        timezone.as_deref(),
-    )
-    .ok_or_else(|| {
-        to_acct_err(operation)(crate::Error::NotParsable(
-            "JSCalendar event start is invalid or its end is outside the representable range"
-                .into(),
-        ))
-    })?;
+    let (start, end) = projected_times(raw_start, raw_duration, is_all_day, timezone.as_deref())
+        .ok_or_else(|| {
+            to_acct_err(operation)(crate::Error::NotParsable(
+                "JSCalendar event start is invalid or its end is outside the representable range"
+                    .into(),
+            ))
+        })?;
     let mut incomplete = false;
     if let Some(dates) = event.excluded_dates() {
         for key in dates.keys() {
@@ -776,7 +770,7 @@ fn projected_times(
 /// part as elapsed time.
 fn local_end_at(start: civil::DateTime, duration: &str, zone: &TimeZone) -> Option<Timestamp> {
     let (days, exact) = duration
-        .parse::<CalendarDuration>()
+        .parse::<InboundDuration>()
         .ok()?
         .nominal_days_and_exact()?;
     let anchor = start.checked_add(Span::new().try_days(days).ok()?).ok()?;
@@ -897,12 +891,6 @@ pub(super) struct EventContext<'a> {
     /// the read, and leaves the stored `start`, `timeZone` and `duration`
     /// alone rather than re-deriving a duration from the two bounds.
     pub(super) stored_times: Option<(EventTime, Option<EventTime>, bool)>,
-    /// The current event's owner-roled `participants` entries, keyed as the
-    /// server stores them. `EventPatch.attendees` describes only attendees,
-    /// but JSCalendar keeps the organizer in the same `participants` map, so
-    /// a whole-map attendee write must carry these over or it deletes the
-    /// organizer. Empty when the patch has no attendees or no read was made.
-    pub(super) owner_participants: Map<String, Value>,
 }
 
 pub(super) fn rrule_has_until(patch: &EventPatch) -> bool {
@@ -996,25 +984,11 @@ pub(super) fn event_context_from_patch<'a>(
         )?;
         Some((start, end, stored_all_day))
     });
-    let owner_participants = current
-        .and_then(JmapCalendarEvent::participants)
-        .into_iter()
-        .flat_map(Map::iter)
-        .filter(|(_, value)| {
-            value
-                .as_object()
-                .and_then(|object| object.get("roles"))
-                .and_then(Value::as_object)
-                .is_some_and(|roles| role_enabled(roles, "owner"))
-        })
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
     EventContext {
         current,
         start,
         is_all_day,
         stored_times,
-        owner_participants,
     }
 }
 
@@ -1077,6 +1051,18 @@ pub(super) fn jmap_patch_from_event_patch(
     validate_start(patch.start.as_ref(), context.is_all_day, operation)?;
     let end_is_blank = patch.end.as_ref().is_some_and(is_blank_time);
     let end = patch.end.as_ref().filter(|end| !is_blank_time(end));
+    let stored_mode = context
+        .current
+        .and_then(JmapCalendarEvent::show_without_time)
+        .unwrap_or(false);
+    // An Outlook user changing the event kind expects explicit new bounds.
+    // Converting an old timed interval could guess the wrong all-day dates.
+    if context.is_all_day != stored_mode && (patch.start.is_none() || end.is_none()) {
+        return Err(unsupported(
+            operation,
+            "JMAP event mode changes must set both start and end",
+        ));
+    }
     // A read-modify-write that sends the read's own bounds back changes no
     // time field. Re-deriving the duration from them would re-encode it: a
     // stored `PT24H` comes back `P1D`, and later occurrences of the series
@@ -1120,9 +1106,7 @@ pub(super) fn jmap_patch_from_event_patch(
         (Some(start), Some(end), Some((stored_start, Some(stored_end), stored_all_day))) => {
             (fixed_echo || same_time(start, stored_start))
                 && same_time(end, stored_end)
-                && patch
-                    .is_all_day
-                    .is_none_or(|all_day| all_day == *stored_all_day)
+                && context.is_all_day == *stored_all_day
         }
         _ => false,
     };
@@ -1168,10 +1152,13 @@ pub(super) fn jmap_patch_from_event_patch(
         out.set_property("privacy", json!(jmap_visibility(visibility)));
     }
     if let Some(attendees) = &patch.attendees {
-        out.participants(merge_owner_participants(
-            &context.owner_participants,
-            attendees,
-        ));
+        out.participants(
+            reconcile_participants(
+                context.current.and_then(JmapCalendarEvent::participants),
+                attendees,
+            )
+            .map_err(|message| unsupported(operation, message))?,
+        );
     }
     if let Some(rule) = rule {
         let wire_start = out
@@ -1311,61 +1298,98 @@ fn validate_partial_recurrence<'a>(
     Ok(rule)
 }
 
-/// Merge a whole-list attendee write with the owner participants the
-/// current event holds.
-///
-/// JSCalendar keeps the organizer in the same `participants` map as the
-/// attendees, so replacing the map with only the new attendee entries
-/// would silently delete the organizer. The owner entries are carried
-/// over under their existing keys. An attendee whose email matches an
-/// owner participant updates that entry's name and participation status
-/// in place (its owner role is kept - the read path surfaces an owner as
-/// a `Chair` attendee, so a read-modify-write round trip stays stable);
-/// the rest get fresh keys that never collide with a kept one.
-pub(super) fn merge_owner_participants(
-    owner_participants: &Map<String, Value>,
+/// Keep scheduling identities and provider fields when an Outlook user
+/// edits the attendee list. The list controls attendees with a projected email, while
+/// the organizer and participants outside that projection stay on the event.
+pub(super) fn reconcile_participants(
+    stored: Option<&Map<String, Value>>,
     attendees: &[EventAttendee],
-) -> Map<String, Value> {
-    let mut participants = owner_participants.clone();
+) -> Result<Map<String, Value>, &'static str> {
+    let empty = Map::new();
+    let stored = stored.unwrap_or(&empty);
+    let mut participants = Map::new();
     let mut next_key = 0_usize;
     for attendee in attendees {
-        let owner_key = participants.iter().find_map(|(key, value)| {
-            let email = value.as_object()?.get("email")?.as_str()?;
-            email
-                .eq_ignore_ascii_case(&attendee.email)
-                .then(|| key.clone())
+        let calendar_address = mailto_calendar_address(&attendee.email);
+        let mut matches = stored.iter().filter_map(|(key, value)| {
+            let entry = value.as_object()?;
+            let email_matches = entry
+                .get("email")
+                .and_then(Value::as_str)
+                .is_some_and(|email| email.eq_ignore_ascii_case(&attendee.email));
+            let address_matches = entry
+                .get("calendarAddress")
+                .and_then(Value::as_str)
+                .is_some_and(|address| {
+                    same_calendar_address(&calendar_address, address)
+                        || mailto_email(address).is_some_and(|email| email == attendee.email)
+                });
+            (email_matches || address_matches).then_some((key, entry))
         });
-        if let Some(owner_key) = owner_key {
-            if let Some(Value::Object(entry)) = participants.get_mut(&owner_key) {
-                match &attendee.name {
-                    Some(name) => {
-                        entry.insert("name".to_string(), json!(name));
-                    }
-                    None => {
-                        entry.remove("name");
-                    }
-                }
+        if let Some((key, stored_entry)) = matches.next() {
+            if matches.next().is_some() || participants.contains_key(key) {
+                return Err("JMAP attendee edit matches an ambiguous stored participant");
+            }
+            let mut entry = stored_entry.clone();
+            if let Some(name) = &attendee.name {
+                entry.insert("name".into(), json!(name));
+            } else {
+                entry.remove("name");
+            }
+            if rsvp_status(entry.get("participationStatus").and_then(Value::as_str))
+                != Ok(attendee.status)
+            {
                 entry.insert(
-                    "participationStatus".to_string(),
+                    "participationStatus".into(),
                     json!(rsvp_value(attendee.status)),
                 );
             }
-            continue;
+            if !is_owner(stored_entry)
+                && attendee_role(entry.get("roles")) != Ok(attendee.role)
+                && let Some(mut roles) = roles_from_attendee(attendee.role)
+            {
+                if let Some(stored_roles) = entry.get("roles").and_then(Value::as_object) {
+                    roles.extend(
+                        stored_roles
+                            .iter()
+                            .filter(|(role, _)| {
+                                !PROJECTED_PARTICIPANT_ROLES.contains(&role.as_str())
+                            })
+                            .map(|(role, value)| (role.clone(), value.clone())),
+                    );
+                }
+                entry.insert("roles".into(), Value::Object(roles));
+            }
+            participants.insert(key.clone(), Value::Object(entry));
+        } else {
+            let key = loop {
+                let key = format!("p{next_key}");
+                next_key += 1;
+                if !stored.contains_key(&key) {
+                    break key;
+                }
+            };
+            participants.insert(key, new_participant(attendee));
         }
-        let mut key = format!("p{next_key}");
-        while participants.contains_key(&key) {
-            next_key += 1;
-            key = format!("p{next_key}");
-        }
-        next_key += 1;
-        let entry = participants_from_attendees(std::slice::from_ref(attendee))
-            .into_iter()
-            .next()
-            .map(|(_, value)| value)
-            .unwrap_or(Value::Null);
-        participants.insert(key, entry);
     }
-    participants
+    for (key, value) in stored {
+        if value
+            .as_object()
+            .is_some_and(|entry| is_owner(entry) || matches!(participant_email(entry), Ok(None)))
+        {
+            participants
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+    Ok(participants)
+}
+
+fn is_owner(entry: &Map<String, Value>) -> bool {
+    entry
+        .get("roles")
+        .and_then(Value::as_object)
+        .is_some_and(|roles| role_enabled(roles, "owner"))
 }
 
 /// Build a status patch for exactly one scheduling identity. An Outlook
@@ -2199,24 +2223,26 @@ pub(super) fn participants_from_attendees(attendees: &[EventAttendee]) -> Map<St
     attendees
         .iter()
         .enumerate()
-        .map(|(index, attendee)| {
-            let mut value = Map::new();
-            value.insert("@type".to_string(), json!("Participant"));
-            value.insert("email".to_string(), json!(attendee.email));
-            if let Some(name) = &attendee.name {
-                value.insert("name".to_string(), json!(name));
-            }
-            value.insert(
-                "participationStatus".to_string(),
-                json!(rsvp_value(attendee.status)),
-            );
-            value.insert("expectReply".to_string(), Value::Bool(true));
-            if let Some(roles) = roles_from_attendee(attendee.role) {
-                value.insert("roles".to_string(), Value::Object(roles));
-            }
-            (format!("p{index}"), Value::Object(value))
-        })
+        .map(|(index, attendee)| (format!("p{index}"), new_participant(attendee)))
         .collect()
+}
+
+fn new_participant(attendee: &EventAttendee) -> Value {
+    let mut value = Map::new();
+    value.insert("@type".into(), json!("Participant"));
+    write_participant_email(&mut value, &attendee.email);
+    if let Some(name) = &attendee.name {
+        value.insert("name".into(), json!(name));
+    }
+    value.insert(
+        "participationStatus".into(),
+        json!(rsvp_value(attendee.status)),
+    );
+    value.insert("expectReply".into(), Value::Bool(true));
+    if let Some(roles) = roles_from_attendee(attendee.role) {
+        value.insert("roles".into(), Value::Object(roles));
+    }
+    Value::Object(value)
 }
 
 pub(super) fn participants_from_event_create(event: &EventCreate) -> Map<String, Value> {
@@ -2224,7 +2250,7 @@ pub(super) fn participants_from_event_create(event: &EventCreate) -> Map<String,
     if let Some(organizer) = &event.organizer {
         let mut value = Map::new();
         value.insert("@type".to_string(), json!("Participant"));
-        value.insert("email".to_string(), json!(organizer.email));
+        write_participant_email(&mut value, &organizer.email);
         if let Some(name) = &organizer.name {
             value.insert("name".to_string(), json!(name));
         }
@@ -2248,41 +2274,118 @@ pub(super) fn roles_from_attendee(role: AttendeeRole) -> Option<Map<String, Valu
     Some(roles)
 }
 
+// RFC 6068 section 2 permits these characters literally in one mailbox URI.
+const MAILTO_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'!')
+    .remove(b'$')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b'*')
+    .remove(b'+')
+    .remove(b':')
+    .remove(b'@');
+
+fn mailto_calendar_address(email: &str) -> String {
+    format!(
+        "mailto:{}",
+        percent_encoding::utf8_percent_encode(email, MAILTO_ENCODE)
+    )
+}
+
+fn write_participant_email(value: &mut Map<String, Value>, email: &str) {
+    value.insert("email".into(), json!(email));
+    // The shared address is the only scheduling destination the caller gives
+    // us. An Outlook user expects invitations to reach that mailbox.
+    value.insert(
+        "calendarAddress".into(),
+        json!(mailto_calendar_address(email)),
+    );
+}
+
+fn mailto_email(address: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let (scheme, target) = address.split_once(':')?;
+    let mailbox = target
+        .split_once('?')
+        .map_or(target, |(mailbox, _)| mailbox);
+    if !scheme.eq_ignore_ascii_case("mailto")
+        || target.contains('#')
+        || mailbox.contains(',')
+        || mailbox.split('%').skip(1).any(|tail| {
+            !tail
+                .as_bytes()
+                .get(..2)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return None;
+    }
+    let email = percent_encoding::percent_decode_str(mailbox)
+        .decode_utf8()
+        .ok()?;
+    bifrost_mime::parse_addr_spec(&email)?;
+    Some(email)
+}
+
+fn participant_email(
+    entry: &Map<String, Value>,
+) -> Result<Option<std::borrow::Cow<'_, str>>, &'static str> {
+    match entry.get("email") {
+        Some(Value::String(email)) if !email.is_empty() => {
+            Ok(Some(std::borrow::Cow::Borrowed(email)))
+        }
+        None | Some(Value::Null | Value::String(_)) => {
+            // Outlook users should see an attendee when the scheduling URI
+            // supplies a mailbox. Other URI schemes have no shared email
+            // representation and stay in the stored participant map.
+            Ok(entry
+                .get("calendarAddress")
+                .and_then(Value::as_str)
+                .and_then(mailto_email))
+        }
+        Some(_) => Err("JMAP participant email is not a string"),
+    }
+}
+
 pub(super) fn attendees(
     participants: Option<&Map<String, Value>>,
 ) -> Result<Vec<EventAttendee>, &'static str> {
-    participants
+    let mut attendees = Vec::new();
+    for object in participants
         .into_iter()
         .flat_map(Map::values)
-        .filter_map(|value| value.as_object())
-        .filter(|object| object.get("email").is_some())
-        .map(|object| {
-            Ok(EventAttendee {
-                email: object
-                    .get("email")
-                    .and_then(Value::as_str)
-                    .ok_or("JMAP participant email is not a string")?
-                    .to_string(),
-                name: object
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                role: attendee_role(object.get("roles"))?,
-                status: rsvp_status(object.get("participationStatus").and_then(Value::as_str))?,
-            })
-        })
-        .collect()
+        .filter_map(Value::as_object)
+    {
+        let Some(email) = participant_email(object)? else {
+            continue;
+        };
+        attendees.push(EventAttendee {
+            email: email.into_owned(),
+            name: object
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            role: attendee_role(object.get("roles"))?,
+            status: rsvp_status(object.get("participationStatus").and_then(Value::as_str))?,
+        });
+    }
+    Ok(attendees)
 }
+
+const PROJECTED_PARTICIPANT_ROLES: [&str; 5] =
+    ["chair", "owner", "optional", "resource", "attendee"];
 
 pub(super) fn attendee_role(value: Option<&Value>) -> Result<AttendeeRole, &'static str> {
     let Some(roles) = value.and_then(Value::as_object) else {
         return Ok(AttendeeRole::Unknown);
     };
-    let known = ["chair", "owner", "optional", "resource", "attendee"];
-    if roles
-        .iter()
-        .any(|(role, enabled)| enabled.as_bool() == Some(true) && !known.contains(&role.as_str()))
-    {
+    if roles.iter().any(|(role, enabled)| {
+        enabled.as_bool() == Some(true) && !PROJECTED_PARTICIPANT_ROLES.contains(&role.as_str())
+    }) {
         return Err("JMAP participant has an unsupported role");
     }
     Ok(
@@ -2315,11 +2418,10 @@ pub(super) fn organizer(participants: Option<&Map<String, Value>>) -> Option<Eve
                 .and_then(Value::as_object)
                 .is_some_and(|roles| roles.contains_key("owner"))
                 .then(|| EventOrganizer {
-                    email: object
-                        .get("email")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
+                    email: participant_email(object)
+                        .ok()
+                        .flatten()
+                        .map_or_else(String::new, std::borrow::Cow::into_owned),
                     name: object
                         .get("name")
                         .and_then(Value::as_str)
@@ -3062,7 +3164,7 @@ pub(super) fn end_from_start_duration(
     is_all_day: bool,
     timezone: Option<&str>,
 ) -> Option<String> {
-    let parsed = duration.parse::<CalendarDuration>().ok()?;
+    let parsed = duration.parse::<InboundDuration>().ok()?;
     let offset = parsed.signed()?;
     let (days, exact) = parsed.nominal_days_and_exact()?;
     if start.is_empty() {
@@ -3096,7 +3198,7 @@ pub(super) fn end_from_start_duration(
 
 #[cfg(test)]
 pub(super) fn parse_duration_seconds(value: &str) -> Option<u64> {
-    value.parse::<CalendarDuration>().ok()?.whole_seconds()
+    value.parse::<InboundDuration>().ok()?.whole_seconds()
 }
 
 /// Event create, update and delete all come from the event-write rights

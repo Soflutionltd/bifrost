@@ -2437,15 +2437,8 @@ fn a_rule_that_does_not_generate_the_start_is_refused() {
 fn an_all_day_toggle_is_refused_only_when_a_kept_rule_stops_reading() {
     let operation = AccountOperation::EventUpdate;
     let gate = |stored: &JmapCalendarEvent| {
-        let patch = EventPatch {
-            is_all_day: Some(true),
-            ..Default::default()
-        };
-        let encoded = jmap_patch_from_event_patch(
-            &patch,
-            &event_context_from_patch(&patch, Some(stored)),
-            operation,
-        )?;
+        let mut encoded = CalendarEventPatch::default();
+        encoded.show_without_time(true);
         refuse_rekeyed_overrides(&encoded, None, None, stored, operation)
     };
     let series = |until: &str| {
@@ -2764,6 +2757,49 @@ fn typed_time_patches_own_the_wire_mode_without_a_sibling_flag() {
             assert_eq!(built.properties["start"].as_str(), Some(wire_start));
             assert_eq!(built.properties["duration"].as_str(), Some(duration));
         }
+    }
+}
+
+#[test]
+fn calendar_wire_mode_changes_require_two_nonblank_bounds() {
+    let operation = AccountOperation::EventUpdate;
+    for stored_mode in [false, true] {
+        let stored = stored_event(json!({
+            "id": "e1", "start": "2026-06-01T09:00:00", "duration": "PT1H",
+            "showWithoutTime": stored_mode
+        }));
+        let start = if stored_mode {
+            "2026-06-01T09:00:00"
+        } else {
+            "2026-06-01"
+        };
+        for (start, end) in [(None, None), (Some(time(start)), Some(time("")))] {
+            let patch = EventPatch {
+                is_all_day: Some(!stored_mode),
+                start,
+                end,
+                ..Default::default()
+            };
+            let error = jmap_patch_from_event_patch(
+                &patch,
+                &event_context_from_patch(&patch, Some(&stored)),
+                operation,
+            )
+            .expect_err("a mode change needs both bounds");
+            assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+        }
+        let echo = EventPatch {
+            is_all_day: Some(stored_mode),
+            ..Default::default()
+        };
+        assert!(
+            jmap_patch_from_event_patch(
+                &echo,
+                &event_context_from_patch(&echo, Some(&stored)),
+                operation,
+            )
+            .is_ok()
+        );
     }
 }
 
@@ -3493,6 +3529,7 @@ fn unconvertible_and_unanswered_event_ids_ride_failed_ids() {
             "e1".to_string(),
             "e2".to_string(),
             "e3".to_string(),
+            "e4".to_string(),
         ],
         &[CalendarEventId::new("e0")],
         vec![
@@ -3511,6 +3548,11 @@ fn unconvertible_and_unanswered_event_ids_ride_failed_ids() {
                     "2026-06-03T09:00:00": {"excluded": true, "title": "moved"}
                 }
             })),
+            jmap_event(json!({
+                "id": "e4",
+                "start": "2026-06-01T09:00:00",
+                "duration": "PT1\u{e9}"
+            })),
         ],
         None,
         AccountOperation::EventSearch,
@@ -3522,7 +3564,12 @@ fn unconvertible_and_unanswered_event_ids_ride_failed_ids() {
     failed_ids.sort();
     assert_eq!(
         failed_ids,
-        vec!["e0".to_string(), "e2".to_string(), "e3".to_string()]
+        vec![
+            "e0".to_string(),
+            "e2".to_string(),
+            "e3".to_string(),
+            "e4".to_string()
+        ]
     );
 }
 
@@ -3797,15 +3844,16 @@ fn an_attendee_matching_the_owner_updates_it_in_place() {
     }))
     .expect("owners");
 
-    let merged = merge_owner_participants(
-        &owners,
+    let merged = reconcile_participants(
+        Some(&owners),
         &[EventAttendee {
             email: "Owner@Example.Test".to_string(),
             name: Some("The Owner".to_string()),
             role: AttendeeRole::Chair,
             status: RsvpStatus::Accepted,
         }],
-    );
+    )
+    .expect("participants");
 
     assert_eq!(merged.len(), 1, "no duplicate participant for the owner");
     assert_eq!(merged["owner"]["roles"]["owner"].as_bool(), Some(true));
@@ -3830,15 +3878,16 @@ fn fresh_attendee_keys_skip_a_colliding_owner_key() {
     }))
     .expect("owners");
 
-    let merged = merge_owner_participants(
-        &owners,
+    let merged = reconcile_participants(
+        Some(&owners),
         &[EventAttendee {
             email: "a@example.test".to_string(),
             name: None,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         }],
-    );
+    )
+    .expect("participants");
 
     assert_eq!(merged.len(), 2);
     assert_eq!(
@@ -3847,6 +3896,115 @@ fn fresh_attendee_keys_skip_a_colliding_owner_key() {
         "the owner keeps its key"
     );
     assert_eq!(merged["p1"]["email"].as_str(), Some("a@example.test"));
+}
+
+#[test]
+fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_fields() {
+    let event = stored_event(json!({
+        "id": "e1",
+        "participants": {
+            "p0": {"email": "removed@example.test"},
+            "p1": {
+                "email": "a@example.test",
+                "calendarAddress": "mailto:scheduler@example.test",
+                "roles": {"attendee": true},
+                "expectReply": false,
+                "participationStatus": "accepted",
+                "delegatedFrom": {"p9": true}
+            },
+            "p9": {"calendarAddress": "urn:example:delegate"}
+        }
+    }));
+    let patch = EventPatch {
+        attendees: Some(vec![
+            EventAttendee {
+                email: "new@example.test".into(),
+                name: None,
+                role: AttendeeRole::Required,
+                status: RsvpStatus::NeedsAction,
+            },
+            EventAttendee {
+                email: "A@example.test".into(),
+                name: Some("A".into()),
+                role: AttendeeRole::Optional,
+                status: RsvpStatus::Tentative,
+            },
+        ]),
+        ..Default::default()
+    };
+    let encoded = jmap_patch_from_event_patch(
+        &patch,
+        &event_context_from_patch(&patch, Some(&event)),
+        AccountOperation::EventUpdate,
+    )
+    .expect("attendee patch");
+    let participants = encoded.properties["participants"].as_object().unwrap();
+    assert!(!participants.contains_key("p0"));
+    assert_eq!(participants["p2"]["email"], "new@example.test");
+    assert_eq!(
+        participants["p2"]["calendarAddress"],
+        "mailto:new@example.test"
+    );
+    assert_eq!(participants["p1"]["name"], "A");
+    assert_eq!(participants["p1"]["roles"], json!({"optional": true}));
+    assert_eq!(participants["p1"]["participationStatus"], "tentative");
+    assert_eq!(
+        participants["p1"]["calendarAddress"],
+        "mailto:scheduler@example.test"
+    );
+    assert_eq!(participants["p1"]["expectReply"], false);
+    assert_eq!(participants["p1"]["delegatedFrom"], json!({"p9": true}));
+    assert_eq!(participants["p9"], event.participants().unwrap()["p9"]);
+    let rsvp = jmap_rsvp_patch_from_participants(
+        Some(participants),
+        &["mailto:scheduler@example.test".into()],
+        RsvpStatus::Declined,
+    )
+    .expect("stored scheduling address still resolves");
+    assert_eq!(
+        rsvp.properties["participants/p1/participationStatus"],
+        "declined"
+    );
+}
+
+#[test]
+fn mailto_only_attendees_project_and_can_be_edited_or_removed() {
+    let stored = serde_json::from_value(json!({
+        "attendee": {
+            "calendarAddress": "MAILTO:guest%2Btag@example.test",
+            "roles": {"attendee": true},
+            "participationStatus": "accepted"
+        },
+        "owner": {
+            "email": null,
+            "calendarAddress": "mailto:chair@example.test",
+            "roles": {"owner": true}
+        },
+        "delegate": {"calendarAddress": "urn:example:delegate"},
+        "invalid": {"calendarAddress": "mailto:a%0A@example.test"}
+    }))
+    .unwrap();
+    let mut projected = attendees(Some(&stored)).unwrap();
+    assert_eq!(projected.len(), 2);
+    assert_eq!(projected[0].email, "guest+tag@example.test");
+    assert_eq!(projected[0].status, RsvpStatus::Accepted);
+    assert_eq!(projected[1].email, "chair@example.test");
+
+    projected[0].name = Some("Guest".into());
+    let edited = reconcile_participants(Some(&stored), &projected).unwrap();
+    assert_eq!(edited.len(), stored.len());
+    assert_eq!(edited["attendee"]["name"], "Guest");
+    assert_eq!(
+        edited["attendee"]["calendarAddress"],
+        stored["attendee"]["calendarAddress"]
+    );
+
+    projected.remove(0);
+    let edited = reconcile_participants(Some(&stored), &projected).unwrap();
+    assert!(!edited.contains_key("attendee"));
+    assert_eq!(edited["owner"], stored["owner"]);
+    assert_eq!(edited["delegate"], stored["delegate"]);
+    assert_eq!(edited["invalid"], stored["invalid"]);
 }
 
 #[test]
@@ -4058,7 +4216,7 @@ fn attendees_read_roles_from_jscalendar_roles() {
 fn participants_write_roles_to_jscalendar_roles() {
     let participants = participants_from_attendees(&[
         EventAttendee {
-            email: "required@example.test".to_string(),
+            email: "required?tag+info@example.test".to_string(),
             name: None,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
@@ -4071,6 +4229,10 @@ fn participants_write_roles_to_jscalendar_roles() {
         },
     ]);
 
+    assert_eq!(
+        participants["p0"]["calendarAddress"],
+        "mailto:required%3Ftag+info@example.test"
+    );
     assert_eq!(
         participants["p0"]["roles"]["attendee"].as_bool(),
         Some(true)
@@ -4124,6 +4286,10 @@ fn create_payload_writes_organizer_as_owner_participant() {
     assert_eq!(
         participants["owner"]["email"].as_str(),
         Some("owner@example.test")
+    );
+    assert_eq!(
+        participants["owner"]["calendarAddress"],
+        "mailto:owner@example.test"
     );
     assert_eq!(
         participants["owner"]["roles"]["owner"].as_bool(),
@@ -4587,6 +4753,11 @@ fn fractional_duration_survives_the_conversion_boundary() {
     .unwrap();
     assert_eq!(duration, "PT0.125S");
     assert_eq!(
+        end_from_start_duration("2026-06-02T12:00:00", "PT1H1.10S", false, Some("Etc/UTC"))
+            .as_deref(),
+        Some("2026-06-02T13:00:01.1")
+    );
+    assert_eq!(
         end_from_start_duration("2026-06-02T12:00:00", duration.as_str(), false, None).unwrap(),
         "2026-06-02T12:00:00.125"
     );
@@ -4594,15 +4765,17 @@ fn fractional_duration_survives_the_conversion_boundary() {
 
 #[test]
 fn malformed_server_duration_is_not_a_zero_length_event() {
-    let raw: JmapCalendarEvent = serde_json::from_value(json!({
-        "id": "e1", "start": "2026-06-02T12:00:00", "duration": "PT1H2H"
-    }))
-    .unwrap();
-    let error = event_from_jmap(raw, AccountOperation::EventGet).unwrap_err();
-    assert!(matches!(
-        error.kind(),
-        AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::ParseFailed)
-    ));
+    for duration in ["PT1H2H", "PT1\u{e9}"] {
+        let raw: JmapCalendarEvent = serde_json::from_value(json!({
+            "id": "e1", "start": "2026-06-02T12:00:00", "duration": duration
+        }))
+        .unwrap();
+        let error = event_from_jmap(raw, AccountOperation::EventGet).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::ParseFailed)
+        ));
+    }
 }
 
 fn partial_rule() -> RecurrenceEdit {

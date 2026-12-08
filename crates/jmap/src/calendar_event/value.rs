@@ -86,14 +86,13 @@ impl LocalDateTime {
 
 /// Unsigned duration with ordered weeks, days and time units.
 /// Seconds can carry up to nine fractional decimal places.
-fn duration_nanos(value: &str) -> Option<u128> {
-    let (days, time) = duration_parts(value)?;
+fn duration_nanos(days: u128, time: u128) -> Option<u128> {
     days.checked_mul(86_400_000_000_000)?.checked_add(time)
 }
 
 /// The two halves RFC 8984 section 1.4.6 keeps apart: whole nominal days
 /// (weeks count seven) and the exact time part in nanoseconds.
-fn duration_parts(value: &str) -> Option<(u128, u128)> {
+fn duration_parts(value: &str, canonical: bool) -> Option<(u128, u128)> {
     let mut rest = value.strip_prefix('P')?;
     let mut days = 0_u128;
     let mut total = 0_u128;
@@ -113,13 +112,16 @@ fn duration_parts(value: &str) -> Option<(u128, u128)> {
             }
             continue;
         }
-        let end = rest.find(|ch: char| !ch.is_ascii_digit() && ch != '.')?;
+        let end = rest
+            .bytes()
+            .position(|byte| !byte.is_ascii_digit() && byte != b'.')?;
         if end == 0 {
             return None;
         }
         let number = &rest[..end];
         let unit = *rest.as_bytes().get(end)?;
-        rest = &rest[end + 1..];
+        // Reject a non-ASCII unit before slicing past it.
+        rest = rest.get(end + 1..)?;
         let (next, multiplier) = match (unit, in_time) {
             (b'W', false) | (b'D', false) => {
                 if number.contains('.') {
@@ -143,7 +145,7 @@ fn duration_parts(value: &str) -> Option<(u128, u128)> {
             (b'S', true) => (5, 1),
             _ => return None,
         };
-        if next <= rank {
+        if next <= rank || (canonical && rank == 3 && unit == b'S') {
             return None;
         }
         rank = next;
@@ -151,6 +153,7 @@ fn duration_parts(value: &str) -> Option<(u128, u128)> {
         if whole.is_empty()
             || (!fraction.is_empty() && unit != b'S')
             || (number.contains('.') && (fraction.is_empty() || fraction.len() > 9))
+            || (canonical && fraction.ends_with('0'))
         {
             return None;
         }
@@ -176,36 +179,70 @@ fn duration_parts(value: &str) -> Option<(u128, u128)> {
     (fields > 0 && (!in_time || time_fields > 0)).then_some((days, total))
 }
 fn valid_duration(value: &str) -> bool {
-    duration_nanos(value).is_some()
+    duration_parts(value, true).is_some_and(|(days, time)| duration_nanos(days, time).is_some())
 }
-impl Duration {
+
+/// Calendar reads accept unambiguous legacy hour/second combinations and
+/// trailing fractional zeros so an Outlook user can still see those events.
+pub(crate) struct InboundDuration {
+    days: u128,
+    time: u128,
+}
+
+impl FromStr for InboundDuration {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (days, time) = duration_parts(value, false).ok_or("invalid Duration")?;
+        duration_nanos(days, time).ok_or("invalid Duration")?;
+        Ok(Self { days, time })
+    }
+}
+
+impl InboundDuration {
     pub(crate) fn signed(&self) -> Option<jiff::SignedDuration> {
-        let nanos = duration_nanos(&self.0)?;
-        let seconds = i64::try_from(nanos / 1_000_000_000).ok()?;
-        let fraction = i32::try_from(nanos % 1_000_000_000).ok()?;
-        Some(jiff::SignedDuration::new(seconds, fraction))
+        signed_nanos(duration_nanos(self.days, self.time)?)
     }
-    /// Whole nominal days (weeks as seven) and the exact time remainder,
-    /// which RFC 8984 adds to a zoned start in that order: the days to the
-    /// wall clock, the time to the resulting instant.
+
+    /// Nominal days (weeks as seven) and exact elapsed time, in application order.
     pub(crate) fn nominal_days_and_exact(&self) -> Option<(i64, jiff::SignedDuration)> {
-        let (days, time) = duration_parts(&self.0)?;
-        let seconds = i64::try_from(time / 1_000_000_000).ok()?;
-        let fraction = i32::try_from(time % 1_000_000_000).ok()?;
-        Some((
-            i64::try_from(days).ok()?,
-            jiff::SignedDuration::new(seconds, fraction),
-        ))
+        Some((i64::try_from(self.days).ok()?, signed_nanos(self.time)?))
     }
+
     #[cfg(test)]
     pub(crate) fn whole_seconds(&self) -> Option<u64> {
-        u64::try_from(duration_nanos(&self.0)? / 1_000_000_000).ok()
+        u64::try_from(duration_nanos(self.days, self.time)? / 1_000_000_000).ok()
     }
+}
+
+fn signed_nanos(nanos: u128) -> Option<jiff::SignedDuration> {
+    let seconds = i64::try_from(nanos / 1_000_000_000).ok()?;
+    let fraction = i32::try_from(nanos % 1_000_000_000).ok()?;
+    Some(jiff::SignedDuration::new(seconds, fraction))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn calendar_wire_duration_writes_require_canonical_time_fields() {
+        for (legacy, canonical) in [
+            ("PT1H1S", "PT1H0M1S"),
+            ("P1DT1H1.10S", "P1DT1H0M1.1S"),
+            ("PT1.0S", "PT1S"),
+        ] {
+            assert!(legacy.parse::<Duration>().is_err(), "{legacy}");
+            assert!(canonical.parse::<Duration>().is_ok(), "{canonical}");
+            let read = |value: &str| {
+                value
+                    .parse::<InboundDuration>()
+                    .unwrap()
+                    .nominal_days_and_exact()
+            };
+            assert_eq!(read(legacy), read(canonical));
+        }
+    }
+
     #[test]
     fn scalar_grammars_are_distinct() {
         assert!("2026-06-02T12:00:00.123".parse::<LocalDateTime>().is_ok());
