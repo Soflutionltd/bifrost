@@ -85,21 +85,22 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-875 - DedupeByClientId is projected where no client id is carried
+## BUG-1150 - Provider references describe obsolete partial-commit lookup advice
 
-**Reported by:** BUG-252 spar (lateral).
+`reference/graph/mail-writes.md` describes client-ID lookup advice for an
+uncertain send. `reference/jmap/send.md` describes it for acknowledged
+scheduled-send creates with missing ids, and `reference/caldav/account.md`
+describes it for RSVP PUT failure after a confirmed POST. Those records
+have no effect-specific lookup correlation. Align these pages with the
+partial-commit projection in `reference/error-model.md`.
 
-`reference/error-model.md` projects `DedupeByClientId` from any unresolved
-Blocking `Created` or `Submitted` effect (`crates/types/src/error/partial.rs`),
-but until `StepTargets::correlation` existed no record carried a client id,
-and today only the JMAP draft replacement sets one. The guidance tells a
-consumer to dedupe by a value most records do not hold. The projection should
-distinguish duplicate risk (still gated) from whether the effect carries a
-usable lookup, and stay effect-specific: a Message-ID that locates a created
-Email does not establish that a later submission of it was accepted. A JMAP
-per-operation keyword (written with the create, found by `hasKeyword`) is a
-correlation that survives server header repair, at the cost of persistent
-mailbox metadata; not built.
+## BUG-1151 - JMAP draft replacement lookup can miss a repaired Message-ID
+
+The uncertain replacement create records the Message-ID it wrote. A server
+that rewrites the header can leave a committed replacement invisible to
+that lookup. A per-operation keyword written with the create and found by
+`hasKeyword` is a possible follow-up. It would leave persistent mailbox
+metadata, so the trade-off needs to be settled before adopting it.
 
 ## BUG-405 - Graph REST ErrorItemNotFound on a shared mailbox may mask denial
 
@@ -144,27 +145,35 @@ base64 and has no documented per-import correlation field. Message-ID can be
 absent or shared by repeated imports. A recovery design needs provider-backed
 correlation while preserving the caller's MIME bytes and existing Graph access.
 
-## BUG-328 - The pause snapshot tracks acknowledgement writes only
+## BUG-1155 - `record_checkpoint` can re-announce a row the writer already removed
 
-**Reported by:** the cross-issuer token ordering fix (lateral, from a spar
-review; read from source, not reproduced).
+**Reported by:** the spar of the pause-snapshot store-door fix (lateral; read
+from source, not reproduced).
 
-Decided (product yardstick): `pause` reports a subset of the rows the store
-still holds, so only acknowledgement writes add to the snapshot and every
-non-ack path that deletes or replaces rows removes the lanes it touches
-before its store await (`SyncControl::forget_lanes_durable`,
-`forget_all_durable`). Instrumented: scope and account resets, the
-orchestrator's discard, the backfill read's purge settle, consumer
-`persist_backfill`, lineage begin. Residue, all in files another agent owned
-at the time: the acknowledgement path's calls of `discard_backfill` and
-`settle_purge` (`engine/writer/acknowledge.rs`; both are free functions
-without a control handle), the change-lane `settle_purge` on change reads,
-sibling-partition compaction by an acknowledged write (`apply_transition`
-drops siblings while `announce_durable` replaces only the written lane),
-`persist_established` and reattach provisional insert, commit and rollback
-deletes (`engine/writer/mod.rs`, `provisional.rs`), and the deletion deletes
-made when the ledger cannot load. Each still lets `pause` list a row the store
-no longer holds.
+`SyncControl::record_checkpoint` (public, value form) reads the lane
+generation, then announces under the retirement registry lock. A writer
+mutation that keeps the generation (a same-lane replacement, a time-window
+compaction of a sibling) or a direct `retire_lane` or account clear landing
+between the generation read and the announce is forgotten from the snapshot by
+`FencedStore` first, then re-added by the announce, so `pause` names a row
+already gone. Its doc admits the same-generation half. A fix needs row
+evidence ordered against writer mutations (for example announcing through the
+writer), not a generation comparison.
+
+## BUG-1156 - `pause` can report rows already condemned to a later delete
+
+**Reported by:** the spar of the pause-snapshot store-door fix (lateral; read
+from source, not reproduced).
+
+The snapshot holds only rows present at the sample, but some paths release
+publications before forgetting rows their own later work deletes: an
+inventory-fusion change acknowledgement releases its publication before
+`record_fused_completion` writes the marker that compacts the scope's backfill
+rows; a restart or disable (and the unloaded-ledger restart in
+`refuse_without_ledger`) invalidates the scope's publications and only then
+takes a carried backfill loss and forgets the backfill lanes. A pause sampled
+in that gap returns rows that exist but are about to go. Open decision:
+whether `pause` should also withhold condemned-but-present rows.
 
 ## BUG-396 - One observation can be debt-ingested more than once per attachment
 
@@ -493,28 +502,6 @@ reliable dialect signal for these writes so a legacy server cannot reject
 or ignore the intended recurrence. A write must not probe by submitting
 both properties or by retrying an ambiguously acknowledged create.
 
-## BUG-1107 - Copying a JMAP event loses a URI participant's contact email
-
-**Reported by:** the shared calendar-address work (lateral).
-
-`EventCreate` carries an attendee's scheduling address only, so copying a
-JMAP event whose participant has a non-mailto `calendarAddress` plus a
-contact `email` keeps the scheduling address and drops the email. Only the
-display is affected. A fix would need a contact-email slot on the shared
-attendee, which the landed ruling deliberately left out; decide whether the
-display loss is worth that.
-
-## BUG-1120 - Copying a JMAP informational recipient requests a reply
-
-**Reported by:** JMAP scheduling identity and organizer work (lateral).
-
-JMAP projects a JSCalendar `informational` recipient as Optional because
-the shared attendee role has no copied-recipient value. An unchanged
-attendee edit preserves the stored role, but a create from a read
-projection writes `optional` with `expectReply: true`. An exact copy
-would need the shared model to distinguish informational recipients from
-optional attendees.
-
 ## BUG-1135 - CalDAV RSVP can submit twice on an auto-scheduling server
 
 **Reported by:** CalDAV RSVP outbox audit (lateral, source-traced).
@@ -537,13 +524,43 @@ The same mismatch can make an organizer's successful outbox result
 inconclusive. Compare URI spellings under RFC 3986 section 6.2.2 while
 keeping the event's original address for routing.
 
-## BUG-1140 - Copying a JMAP mailto scheduling address drops URI headers
+## BUG-1145 - A JMAP participant with no participationStatus cannot be copied
 
-**Reported by:** JMAP scheduling address comparison work (lateral).
+**Reported by:** informational attendee role work (lateral, source-traced).
 
-`scheduling_address` uses `mailto_email` to project a single-mailbox URI
-as `CalendarAddress::Email`, discarding its header query. A subsequent
-create from the read projection serializes
-`mailto:ada@example.test?subject=Planning` as `mailto:ada@example.test`.
-The shared URI variant can represent the complete address. Check the
-attendee-edit matching contract before changing that projection.
+`rsvp_status` projects an absent JMAP `participationStatus` as
+`RsvpStatus::Unknown`, and `validate_shared_attendees` refuses Unknown on
+create. JSCalendar defaults the property to `needs-action`, so copying a
+read event whose participant omits it (common for information-only
+recipients) fails. Decide whether the read should apply the spec default or
+whether a copy should reset every response to unanswered.
+
+## BUG-1146 - JMAP reads and writes resource as a role, not a participant kind
+
+**Reported by:** informational attendee role work (spar finding).
+
+`attendee_role` and `roles_from_attendee` treat `resource` as a JSCalendar
+role, which JSCalendar does not define; rooms and equipment are
+`kind: "resource"` or `kind: "location"`, which the projection ignores. A
+standard resource participant from another client therefore projects by
+its roles only. The shared model also folds kind and role into one
+`AttendeeRole`, so an optional room cannot be expressed on any provider.
+
+## BUG-1147 - A JMAP owner row that is also informational projects as Chair
+
+**Reported by:** informational attendee role work (spar finding).
+
+`attendee_role` checks `owner` before `informational`, and
+`reconcile_participants` skips role writes for owner rows, so an owner who
+is also an information-only recipient reads as Chair and a role edit on that
+row is silently not written.
+
+## BUG-1148 - Exchange import may read an information-only CalDAV line as a resource
+
+**Reported by:** informational attendee role work (spar finding, unverified live).
+
+CalDAV now writes an information-only recipient as
+`CUTYPE=INDIVIDUAL;ROLE=NON-PARTICIPANT;RSVP=FALSE`. MS-OXCICAL's ATTENDEE
+import table maps `NON-PARTICIPANT` to a resource recipient regardless of
+`CUTYPE`, so an Exchange-backed CalDAV server or an Outlook import may book
+the person as a resource. Check against a live Exchange-backed server.

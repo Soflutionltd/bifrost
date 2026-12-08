@@ -315,6 +315,28 @@ fn reject_uri_attendees(
     Ok(())
 }
 
+/// Graph has no information-only attendee, and Graph never reads one, so an
+/// edit carrying [`AttendeeRole::Informational`] is an organizer asking to
+/// stop requesting someone's attendance. Writing optional would report that
+/// change as saved while the attendee is still asked, so it is refused before
+/// any I/O. A create writes the role as optional instead (see `graph_attendee`).
+fn reject_informational_attendees(
+    attendees: &[EventAttendee],
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    if attendees
+        .iter()
+        .any(|attendee| attendee.role == AttendeeRole::Informational)
+    {
+        return Err(unsupported_error(
+            operation,
+            "Graph has no information-only attendee role; an attendee edit cannot set one"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Graph has no writable event status: `isCancelled` is server-derived
 /// from cancellation actions, and there is no confirmed/tentative knob.
 /// Accept only `Confirmed` (the state a freshly created or patched Graph
@@ -579,6 +601,7 @@ pub(crate) async fn update(
     }
     if let Some(attendees) = &patch.attendees {
         reject_uri_attendees(attendees, operation)?;
+        reject_informational_attendees(attendees, operation)?;
     }
     // Prevalidate whole-schedule writes before the fetch. Resolve the range
     // anchor and any Set echo against the fetched event below.
@@ -3016,7 +3039,10 @@ fn graph_attendee(attendee: &EventAttendee) -> GraphAttendee {
         }),
         kind: Some(
             match attendee.role {
-                AttendeeRole::Optional => "optional",
+                // Graph has no information-only recipient. A create (a copied
+                // meeting) keeps them on the invitation as optional; an edit
+                // carrying the role is refused before this encoder runs.
+                AttendeeRole::Optional | AttendeeRole::Informational => "optional",
                 AttendeeRole::Resource => "resource",
                 AttendeeRole::Required | AttendeeRole::Chair | AttendeeRole::Unknown => "required",
                 _ => "required",
@@ -3917,6 +3943,23 @@ mod tests {
                 .expect_err("update must refuse a URI attendee")
                 .kind(),
             &AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+    }
+
+    #[test]
+    fn informational_attendee_is_optional_on_create_and_refused_on_edit() {
+        let fyi = EventAttendee {
+            address: CalendarAddress::Email("fyi@example.test".into()),
+            name: None,
+            role: AttendeeRole::Informational,
+            status: RsvpStatus::NeedsAction,
+        };
+        assert_eq!(graph_attendee(&fyi).kind.as_deref(), Some("optional"));
+        assert_eq!(
+            reject_informational_attendees(&[fyi], AccountOperation::EventUpdate)
+                .expect_err("edit must refuse an information-only attendee")
+                .kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         );
     }
 

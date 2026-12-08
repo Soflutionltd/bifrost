@@ -1381,6 +1381,17 @@ pub(super) fn reconcile_participants(
                     );
                 }
                 entry.insert("roles".into(), Value::Object(roles));
+                // Moving a recipient into or out of an information-only copy
+                // changes whether they are asked to reply; any other role
+                // change keeps the stored reply request.
+                let was_informational =
+                    attendee_role(stored_entry.get("roles")) == Ok(AttendeeRole::Informational);
+                if was_informational != (attendee.role == AttendeeRole::Informational) {
+                    entry.insert(
+                        "expectReply".into(),
+                        Value::Bool(expects_reply(attendee.role)),
+                    );
+                }
             }
             participants.insert(key.clone(), Value::Object(entry));
         } else {
@@ -2353,6 +2364,12 @@ pub(super) fn participants_from_attendees(
         .collect()
 }
 
+/// An Outlook user who copies a recipient for information only expects them
+/// not to be asked for a reply; every other invitee is.
+fn expects_reply(role: AttendeeRole) -> bool {
+    role != AttendeeRole::Informational
+}
+
 fn new_participant(attendee: &EventAttendee) -> Result<Value, &'static str> {
     let mut value = Map::new();
     value.insert("@type".into(), json!("Participant"));
@@ -2364,7 +2381,10 @@ fn new_participant(attendee: &EventAttendee) -> Result<Value, &'static str> {
         "participationStatus".into(),
         json!(rsvp_value(attendee.status)),
     );
-    value.insert("expectReply".into(), Value::Bool(true));
+    value.insert(
+        "expectReply".into(),
+        Value::Bool(expects_reply(attendee.role)),
+    );
     if let Some(roles) = roles_from_attendee(attendee.role) {
         value.insert("roles".into(), Value::Object(roles));
     }
@@ -2412,6 +2432,7 @@ pub(super) fn roles_from_attendee(role: AttendeeRole) -> Option<Map<String, Valu
         AttendeeRole::Optional => "optional",
         AttendeeRole::Resource => "resource",
         AttendeeRole::Chair => "chair",
+        AttendeeRole::Informational => "informational",
         _ => return None,
     };
     let mut roles = Map::new();
@@ -2508,6 +2529,14 @@ fn participant_address(
     })
 }
 
+/// A `mailto:` with header fields projects as its one mailbox, so a copy
+/// writes the bare `mailto:` and leaves `?subject=` and its kin behind: they
+/// tell a mail composer what to write, not who is invited, and the shared
+/// identity is the mailbox (see [`CalendarAddress`]). An edit still matches
+/// the stored row by that mailbox and keeps its stored spelling; RSVP
+/// identity checks compare the full URI and are a separate rule.
+/// Likewise a contact `email` beside a non-mailbox `calendarAddress` is not
+/// projected, and a copy writes the URI alone.
 fn scheduling_address(address: &str) -> Option<CalendarAddress> {
     if let Some(mailbox) = mailto_email(address) {
         Some(CalendarAddress::Email(mailbox.into_owned()))
@@ -2642,10 +2671,7 @@ pub(super) fn attendee_role(value: Option<&Value>) -> Result<AttendeeRole, &'sta
         } else if role_enabled(roles, "attendee") {
             AttendeeRole::Required
         } else if role_enabled(roles, "informational") {
-            // The shared model has no copied-recipient role. Outlook users
-            // expect to see the recipient without marking them as required.
-            // An unchanged role keeps the stored informational flag.
-            AttendeeRole::Optional
+            AttendeeRole::Informational
         } else {
             AttendeeRole::Unknown
         },

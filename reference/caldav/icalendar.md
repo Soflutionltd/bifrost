@@ -364,7 +364,14 @@ spelling. An ATTENDEE with an unprojectable address, including a
 
 An attendee patch matches stored rows by scheduling address, using stored
 order for repeated addresses. Kept rows stay in place, and the patch updates
-only the changed `CN`, `ROLE` and `PARTSTAT` fields. An RSVP changes only the
+only the changed `CN`, `ROLE` and `PARTSTAT` fields. A role change into
+Informational or Resource also rewrites the `CUTYPE` and `RSVP` that say
+which `NON-PARTICIPANT` it is: Informational keeps a stored `INDIVIDUAL` or
+`GROUP` (otherwise writes `INDIVIDUAL`) and writes `RSVP=FALSE`, Resource
+writes `CUTYPE=RESOURCE`, and a change out of Informational writes
+`RSVP=TRUE`. On read, `ROLE=NON-PARTICIPANT` is Informational only with a
+person or group `CUTYPE`; bare or with any other `CUTYPE` it stays Resource,
+the spelling Outlook, Exchange and earlier writes use for rooms. An RSVP changes only the
 answering row's `PARTSTAT` in the stored event. Keeping parameters such as
 `SCHEDULE-AGENT=NONE` preserves the guest's scheduling settings when an
 Outlook user edits the guest list or answers an invitation. The patch removes

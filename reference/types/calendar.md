@@ -438,6 +438,34 @@ mailboxes only (Graph, Google) refuse a write carrying a `Uri` attendee as
 `Unsupported` before any request: dropping the row would report success for
 a different guest list, and inventing a mailbox would invite someone else.
 
+An event copied from a read (an `EventCreate` built from a `CalendarEvent`)
+keeps every attendee's routing but not every stored byte, by decision. A
+contact email a provider stores beside a non-mailbox URI is not carried: it
+is not shown, nothing establishes it as an equivalent destination, and a
+copy must keep scheduling the URI. A `mailto:` with RFC 6068 header fields
+(`?subject=`) projects as its one mailbox and a copy writes the bare
+`mailto:`: the fields are composition hints, not who is invited, and
+projecting the whole URI as `Uri` would make mailbox-only providers refuse an
+ordinary mailbox attendee. Neither loss is worth a shared field.
+
+## Attendee roles
+
+`AttendeeRole::Informational` is a recipient copied for information only
+(JSCalendar `informational`, iCalendar `ROLE=NON-PARTICIPANT` on a person or
+group): they receive the meeting but are not asked to attend or reply. An
+Outlook user copying a meeting expects such a recipient to stay a copy rather
+than start being asked to RSVP, so the role is shared rather than projected
+as Optional. JMAP writes it as `informational` with `expectReply: false`;
+CalDAV as `CUTYPE=INDIVIDUAL;ROLE=NON-PARTICIPANT;RSVP=FALSE` (keeping a
+stored `GROUP`). A bare `NON-PARTICIPANT`, which Outlook, Exchange and
+earlier bifrost writes use for rooms, still reads as `Resource`, and
+`Resource` now writes `CUTYPE=RESOURCE` beside it. Graph and Google have no
+such role and never read one: a create writes it as optional, keeping the
+recipient on a copied invitation, and an attendee edit carrying it is refused
+as `Unsupported` before any request, since writing optional would report a
+change the organizer asked for as saved while the attendee is still asked to
+attend.
+
 ## Calendar rights
 
 `Calendar::can_create_events`, `can_update_events` and `can_delete_events`

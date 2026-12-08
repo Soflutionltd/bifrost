@@ -4641,7 +4641,7 @@ fn scheduling_regression_attendee_edit_preserves_uri_and_roles() {
     let mut projected = attendees(Some(stored)).unwrap();
     assert_eq!(projected.len(), 2);
     assert_eq!(projected[0].role, AttendeeRole::Required);
-    assert_eq!(projected[1].role, AttendeeRole::Optional);
+    assert_eq!(projected[1].role, AttendeeRole::Informational);
     projected[1].address = CalendarAddress::Uri("https://cal.example.test/users/ada".into());
     projected[1].name = Some("Ada".into());
     let edited = reconcile_participants(Some(stored), &projected).unwrap();
@@ -4653,6 +4653,50 @@ fn scheduling_regression_attendee_edit_preserves_uri_and_roles() {
     );
     assert_eq!(edited["observer"]["roles"], stored["observer"]["roles"]);
     assert_eq!(edited["observer"]["participationStatus"], "accepted");
+}
+
+#[test]
+fn informational_recipient_copies_without_requesting_a_reply() {
+    let stored = json!({
+        "p0": {
+            "calendarAddress": "mailto:fyi@example.test",
+            "roles": {"informational": true},
+            "participationStatus": "needs-action",
+            "expectReply": false
+        }
+    });
+    let projected = attendees(stored.as_object()).unwrap();
+    assert_eq!(projected[0].role, AttendeeRole::Informational);
+    let copied = participants_from_attendees(&projected).unwrap();
+    assert_eq!(copied["p0"]["roles"], json!({"informational": true}));
+    assert_eq!(copied["p0"]["expectReply"], false);
+}
+
+#[test]
+fn informational_role_edit_switches_the_reply_request() {
+    let stored = json!({
+        "a": {
+            "calendarAddress": "mailto:a@example.test",
+            "roles": {"optional": true},
+            "participationStatus": "needs-action",
+            "expectReply": true
+        },
+        "b": {
+            "calendarAddress": "mailto:b@example.test",
+            "roles": {"informational": true},
+            "participationStatus": "needs-action",
+            "expectReply": false
+        }
+    });
+    let stored = stored.as_object().unwrap();
+    let mut projected = attendees(Some(stored)).unwrap();
+    projected[0].role = AttendeeRole::Informational;
+    projected[1].role = AttendeeRole::Optional;
+    let edited = reconcile_participants(Some(stored), &projected).unwrap();
+    assert_eq!(edited["a"]["roles"], json!({"informational": true}));
+    assert_eq!(edited["a"]["expectReply"], false);
+    assert_eq!(edited["b"]["roles"], json!({"optional": true}));
+    assert_eq!(edited["b"]["expectReply"], true);
 }
 
 #[tokio::test]

@@ -1870,11 +1870,28 @@ fn google_attendee(
             GmailErrorContext::calendar_collection(operation),
         ));
     };
+    // Google has no information-only guest and never reads one. A create (a
+    // copied meeting) keeps the recipient invited as optional. An edit
+    // carrying the role is an organizer asking to stop requesting their
+    // attendance; writing optional would report that as saved while they are
+    // still asked, so it is refused here, before any I/O.
+    if attendee.role == AttendeeRole::Informational && operation != AccountOperation::EventCreate {
+        return Err(error::into_account_error(
+            crate::error::Error::unsupported_with(
+                operation,
+                "Google Calendar has no information-only guest; an attendee edit cannot set one",
+            ),
+            GmailErrorContext::calendar_collection(operation),
+        ));
+    }
     Ok(GoogleAttendee {
         email: Some(email.to_string()),
         display_name: attendee.name.clone(),
         response_status: Some(attendee_status_value(attendee.status, operation)?.to_string()),
-        optional: Some(matches!(attendee.role, AttendeeRole::Optional)),
+        optional: Some(matches!(
+            attendee.role,
+            AttendeeRole::Optional | AttendeeRole::Informational
+        )),
         resource: matches!(attendee.role, AttendeeRole::Resource).then_some(true),
         extra: Map::new(),
     })
@@ -5091,6 +5108,27 @@ mod tests {
         .expect("accepted is a representable attendee status");
         assert_eq!(google.resource, Some(true));
         assert_eq!(google.optional, Some(false));
+    }
+
+    #[test]
+    fn informational_attendee_is_optional_on_create_and_refused_on_edit() {
+        let fyi = EventAttendee {
+            address: CalendarAddress::Email("fyi@example.test".to_string()),
+            name: None,
+            role: AttendeeRole::Informational,
+            status: RsvpStatus::NeedsAction,
+        };
+        let created = google_attendee(&fyi, AccountOperation::EventCreate).expect("create");
+        assert_eq!(created.optional, Some(true));
+        assert_eq!(created.resource, None);
+        let error = google_attendee(&fyi, AccountOperation::EventUpdate).expect_err("edit");
+        assert!(
+            matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

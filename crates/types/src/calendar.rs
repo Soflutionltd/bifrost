@@ -117,6 +117,16 @@ pub enum RsvpStatus {
 }
 
 /// Attendee role.
+///
+/// [`Self::Informational`] is a recipient copied for information only
+/// (JSCalendar `informational`, iCalendar `ROLE=NON-PARTICIPANT` on a person
+/// or group): they receive the meeting but are not asked to attend or reply.
+/// An Outlook user copying a meeting expects such a recipient to stay a copy
+/// rather than start being asked to RSVP, so the role is carried through a
+/// copy. Providers with no such role (Graph, Google) write it as optional on
+/// create, which keeps the recipient on the invitation, and refuse it in an
+/// attendee edit, where reporting success while the attendee stays optional
+/// would misstate what the organizer changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AttendeeRole {
@@ -124,6 +134,7 @@ pub enum AttendeeRole {
     Optional,
     Resource,
     Chair,
+    Informational,
     Unknown,
 }
 
@@ -592,6 +603,16 @@ pub struct EventReminder {
 /// contact email. A provider that can only route to mailboxes (Graph, Google)
 /// refuses a write carrying [`Self::Uri`] as `Unsupported` before any I/O
 /// rather than dropping the row or inventing a mailbox.
+///
+/// Two copy losses are accepted here, so an event copied from a read keeps
+/// its routing but not every stored byte. A participant's separate contact
+/// email beside a non-mailbox URI is not carried: it is not shown, it is not
+/// established as an equivalent destination, and the URI is what the copy
+/// must keep scheduling. And a `mailto:` with RFC 6068 header fields
+/// (`?subject=`) projects as its one mailbox; those fields are composition
+/// hints for a message, not part of who is invited, and projecting the whole
+/// URI as [`Self::Uri`] would make mailbox-only providers refuse an ordinary
+/// mailbox attendee.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CalendarAddress {

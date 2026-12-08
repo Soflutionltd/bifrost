@@ -631,14 +631,15 @@ replies. Omitted projected attendees, URI attendees included, are removed;
 the organizer and participants with no projected address stay, and each new
 attendee gets an unused key. A matched attendee keeps an unknown role or participation status
 when the stored field also projects as unknown; create, new attendees and a
-changed role or status need known values. Shared attendees write
-`expectReply: true`, and `ROLE` / `CUTYPE` map through JSCalendar roles.
-The standard `required` role maps to Required, as does legacy `attendee`.
-The projection follows JSCalendarbis-10 section 4.4.5 precedence for
-`chair`, `required`, `optional` and `informational`. Informational
-recipients appear as Optional when they have no stronger role, so they
-remain visible without being marked required. An attendee edit that echoes
-this role preserves the stored `informational` flag.
+changed role or status need known values. New attendees write
+`expectReply: true`, except Informational ones, which write `false`; a role
+edit into or out of Informational rewrites `expectReply` to match, and any
+other edit keeps the stored value. `ROLE` / `CUTYPE` map through JSCalendar
+roles. The standard `required` role maps to Required, as does legacy
+`attendee`. The projection follows JSCalendarbis-10 section 4.4.5 precedence
+for `chair`, `required`, `optional` and `informational`. A participant whose
+strongest role is `informational` projects as `AttendeeRole::Informational`,
+so a copy of the event keeps them an information-only recipient.
 
 ## RSVP
 
