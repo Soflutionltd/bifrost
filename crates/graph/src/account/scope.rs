@@ -240,6 +240,12 @@ impl GraphScope {
         matches!(self, Self::Contacts { folder } if folder.0 == super::contacts::DEFAULT_CONTACTS_ID)
     }
 
+    /// Outlook users expect a REST message to open in the mailbox that
+    /// returned it. Check its native identity before adding routing metadata.
+    pub(super) fn admits_item_id(&self, id: &str) -> bool {
+        !matches!(self, Self::Mail { .. }) || foreign::valid_rest_mail_native(id)
+    }
+
     pub(crate) fn mint_object_id(&self, id: &str) -> ObjectId {
         match self {
             Self::Events { calendar } => ObjectId(super::calendar::join_event_id(&calendar.0, id)),
@@ -249,8 +255,10 @@ impl GraphScope {
         }
     }
 
-    pub(crate) fn thread_id(&self, id: &str) -> ThreadId {
-        ThreadId(foreign::qualify_with_owner(self.owner(), id))
+    pub(super) fn thread_id(&self, id: &str) -> Option<ThreadId> {
+        // Outlook can still show a message whose conversation cannot be routed.
+        self.admits_item_id(id)
+            .then(|| ThreadId(foreign::qualify_with_owner(self.owner(), id)))
     }
 
     pub(crate) fn membership(&self, native: Option<&str>) -> MembershipScope {
@@ -317,7 +325,7 @@ mod tests {
             "SHARED@example.com\u{1f}item"
         );
         assert_eq!(
-            scope.thread_id("thread").0,
+            scope.thread_id("thread").expect("valid thread").0,
             "SHARED@example.com\u{1f}thread"
         );
         assert_eq!(scope.membership(None), MembershipScope::Folder(folder));

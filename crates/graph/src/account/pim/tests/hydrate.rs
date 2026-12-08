@@ -23,6 +23,47 @@ fn hydration_treats_an_invalid_conversation_id_as_no_thread() {
     }
 }
 
+#[tokio::test]
+async fn by_id_hydration_rejects_an_unrelated_body_and_validator() {
+    let client = GraphClient::new("token");
+    client.script_rest([
+        crate::client::ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            json!({"id": "requested", "changeKey": "original"}),
+        ),
+        crate::client::ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            json!({"id": "unrelated", "changeKey": "wrong"}),
+        ),
+    ]);
+    let account = GraphAccount::new_for_tests(client, PushMode::GraphSubscriptions);
+    let id = ObjectId("requested".into());
+    let message = message_hydrate(account.clone(), id.clone(), HydrationProjection::Headers)
+        .await
+        .expect("matching response");
+    assert_eq!(message.id, id);
+    let original = account
+        .etag_index
+        .lock()
+        .get(&id.0)
+        .expect("cached validator");
+
+    let error = message_hydrate(account.clone(), id.clone(), HydrationProjection::Headers)
+        .await
+        .expect_err("mismatched response");
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Protocol(
+            bifrost_types::ProtocolErrorKind::ContractViolation,
+        ),
+    );
+    assert_eq!(
+        error.scope(),
+        Some(&bifrost_types::ErrorScope::Message { id: id.clone() }),
+    );
+    assert_eq!(account.etag_index.lock().get(&id.0), Some(original));
+}
+
 fn ews_item() -> crate::ews::EwsItem {
     crate::ews::EwsItem {
         parent_folder_id: None,

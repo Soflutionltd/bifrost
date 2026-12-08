@@ -1431,7 +1431,7 @@ pub(crate) async fn fetch_message_observation(
         client.api_path_prefix(),
         bifrost_net::url::encode_path_component(parsed.native_id()),
     );
-    let value = match client.get_json(Resource::Outlook, &path).await {
+    let value: Value = match client.get_json(Resource::Outlook, &path).await {
         Ok(value) => value,
         Err(error) => {
             if error.response_status() == Some(reqwest::StatusCode::NOT_FOUND) {
@@ -1443,6 +1443,25 @@ pub(crate) async fn fetch_message_observation(
             return Err(into_account_error(error, context));
         }
     };
+    // Outlook users expect to open the requested message and guard edits
+    // with its own version. Correlate before exposing either body or etag.
+    let native_id = parsed.native_id();
+    if !super::foreign::valid_rest_mail_native(native_id)
+        || value.get("id").and_then(Value::as_str) != Some(native_id)
+    {
+        let transmission = if operation == AccountOperation::Hydrate {
+            bifrost_types::TransmissionState::Acknowledged
+        } else {
+            bifrost_types::TransmissionState::Unsent
+        };
+        return Err(protocol_violation(
+            ProtocolErrorKind::ContractViolation,
+            operation,
+            Some(ErrorScope::Message { id: id.clone() }),
+            bifrost_types::AttemptCause::new(transmission),
+            "Graph by-id message response did not identify the requested message",
+        ));
+    }
     if let Some(etag) = graph_etag(&value) {
         account.etag_index.lock().insert(id.0.clone(), etag);
     }

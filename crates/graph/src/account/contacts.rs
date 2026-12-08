@@ -165,7 +165,18 @@ pub(crate) async fn get(
     card.photo = match read_photo(&account, &contact).await {
         Ok(Some(photo)) => bifrost_types::ContactPhotoState::Present(photo),
         Ok(None) => bifrost_types::ContactPhotoState::Absent,
-        Err(_) => bifrost_types::ContactPhotoState::Unavailable,
+        Err(error) => {
+            // Keep enough classification for support to distinguish a
+            // permission refusal from a retryable outage without logging
+            // contact identity, the request URL or provider response text.
+            tracing::warn!(
+                kind = ?error.kind(),
+                message_key = error.message_key(),
+                retryable = error.recovery().is_retryable(),
+                "Graph contact photo unavailable"
+            );
+            bifrost_types::ContactPhotoState::Unavailable
+        }
     };
     Ok(card)
 }

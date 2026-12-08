@@ -1806,6 +1806,31 @@ mod tests {
     }
 
     #[test]
+    fn metadata_projects_only_routable_message_and_conversation_ids() {
+        for invalid in ["shared@example.com\u{1f}id", "folder\u{1e}id", ""] {
+            let requested = ObjectId("m1".into());
+            let invalid_message = json!({"id": invalid, "parentFolderId": "inbox"});
+            assert!(matches!(
+                metadata_or_flags(&requested, &invalid_message),
+                HydratedObjectKind::FlagsOnly {
+                    version: ServerVersion::Unavailable,
+                    ..
+                }
+            ));
+            let invalid_conversation = json!({
+                "id": "m1", "conversationId": invalid, "parentFolderId": "inbox"
+            });
+            let HydratedObjectKind::Metadata(entry) =
+                metadata_or_flags(&requested, &invalid_conversation)
+            else {
+                panic!("the valid message remains readable");
+            };
+            assert_eq!(entry.id, requested);
+            assert_eq!(entry.thread_id, None);
+        }
+    }
+
+    #[test]
     fn flags_only_maps_graph_state_onto_the_canonical_vocabulary() {
         let value = json!({
             "isRead": true,

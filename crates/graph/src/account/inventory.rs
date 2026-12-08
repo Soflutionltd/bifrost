@@ -337,7 +337,7 @@ pub(super) fn inventory_entry_from_parsed(
     value: &Value,
 ) -> Option<InventoryEntry> {
     let item = super::wire_item::GraphItem::decode(value);
-    let id = item.id?.to_string();
+    let id = item.id.filter(|id| scope.admits_item_id(id))?;
     let membership = scope.membership(item.parent_folder);
     let etag = graph_etag(value);
     let (protocol, object_type) = match scope {
@@ -375,10 +375,10 @@ pub(super) fn inventory_entry_from_parsed(
         .map(|header| header.split_whitespace().map(str::to_string).collect())
         .unwrap_or_default();
     let in_reply_to = internet_header(value, "In-Reply-To");
-    let thread_id = item.conversation.map(|thread| scope.thread_id(thread));
+    let thread_id = item.conversation.and_then(|thread| scope.thread_id(thread));
 
     Some(InventoryEntry {
-        id: scope.mint_object_id(&id),
+        id: scope.mint_object_id(id),
         memberships: vec![membership],
         blob_id: None,
         fingerprint,
@@ -1947,12 +1947,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_idless_inventory_value_reports_a_scoped_contract_violation() {
+    async fn an_unusable_inventory_id_reports_a_scoped_contract_violation() {
         for value in [
             json!({"changeKey": "ck"}),
             json!({"@removed": {}}),
             json!({"id": ""}),
             json!({"id": "", "@removed": {}}),
+            json!({"id": "shared@example.com\u{1f}m1", "changeKey": "ck"}),
+            json!({"id": "folder\u{1e}m1", "@removed": {}}),
         ] {
             let client = GraphClient::new("token");
             client.script_rest([ScriptedRestResponse::json(
@@ -1983,7 +1985,7 @@ mod tests {
                     bifrost_types::InventoryObligation::Region { error, .. } => Some(error),
                     _ => None,
                 })
-                .expect("an id-less value creates a region obligation");
+                .expect("an unusable id creates a region obligation");
             assert_eq!(
                 error.kind(),
                 &bifrost_types::AccountErrorKind::Protocol(

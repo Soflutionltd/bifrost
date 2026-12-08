@@ -732,7 +732,7 @@ mod tests {
         );
     }
 
-    /// An id-less delta value is a checkpoint barrier (the rule the
+    /// An unrouteable delta id is a checkpoint barrier (the rule the
     /// inventory walk enforces with a Region obligation). The changes lane
     /// must not cross the page: emitting the delta-link checkpoint would
     /// advance the cursor past a value the stream could not represent -
@@ -740,14 +740,15 @@ mod tests {
     /// checkpoint-less batch, and the stream terminates as a contract
     /// violation.
     #[tokio::test]
-    async fn an_idless_delta_value_terminates_without_crossing_the_page() {
+    async fn an_unusable_delta_id_terminates_without_crossing_the_page() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
             reqwest::StatusCode::OK,
             json!({
                 "value": [
                     { "id": "m1", "changeKey": "ck1" },
-                    { "subject": "no id at all" }
+                    { "id": "shared@example.com\u{1f}m2", "changeKey": "ck2" },
+                    { "id": "folder\u{1e}m3", "@removed": {} }
                 ],
                 "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=next"
             }),
@@ -760,16 +761,28 @@ mod tests {
         );
         let cursor = encode_cursor(email_scope("inbox"), payload).expect("cursor encodes");
 
-        let mut stream = changes_stream(account, cursor);
+        let mut stream = changes_stream(account.clone(), cursor);
         let Some(SyncEvent::Batch(batch)) = stream.next().await else {
             panic!("the decoded sibling still rides a batch");
         };
+        assert_eq!(
+            batch.items.len(),
+            2,
+            "only m1 and its membership are published"
+        );
+        assert!(
+            account
+                .etag_index
+                .lock()
+                .get("shared@example.com\u{1f}m2")
+                .is_none()
+        );
         assert!(
             batch.checkpoint.is_none(),
             "the malformed page's checkpoint must not be emitted"
         );
         let Some(SyncEvent::Terminated(error)) = stream.next().await else {
-            panic!("expected SyncEvent::Terminated on the id-less value");
+            panic!("expected SyncEvent::Terminated on the unrouteable id");
         };
         assert!(matches!(
             error.kind(),

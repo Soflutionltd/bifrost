@@ -1115,8 +1115,11 @@ decoded. Any other failure, or a success that is not a whole image (not 200,
 empty, or a declared non-image type), still opens the card with its photo
 `Unavailable`: an Outlook user expects the card to open during a photo
 outage, and `Absent` would tell an upload verifier the photo is gone when it
-is unknown. List, search and public-folder cards stay photo-less and report
-`NotRead`; the etag reads ahead of an update or a delete skip the photo GET.
+is unknown. Graph logs the photo failure's error kind, message key and
+retryability so support can distinguish a permission refusal from a retryable
+outage. The warning omits contact identifiers, URLs and provider response text.
+List, search and public-folder cards report `NotRead`. Etag reads ahead of an
+update or a delete skip the photo GET.
 
 `contact_create_preflight` runs the create's own pre-I/O preparation
 (`prepare_create`: the public-folder refusal, then `map_graph_fields`) and
@@ -2490,6 +2493,12 @@ index, parses out of range, or repeats an already-answered one - minting an
 a lane while the real one stays unanswered. Both then sweep the ids Graph
 never answered.
 
+A successful REST hydration leg must return the requested native message ID
+in its body for every projection. A missing or mismatched ID fails that leg
+with `Protocol(ContractViolation)` before projection or validator caching.
+An Outlook user expects the displayed state and any edit validator to belong
+to the message they requested.
+
 An unanswered subrequest classifies `Protocol(PartialResponse)` with
 `TransmissionState::Acknowledged` (`graph_error::batch_response_missing`), on
 all four `$batch` paths - hydration, the bulk mutation funnel,
@@ -2551,6 +2560,10 @@ change key, minted as the Metadata fingerprint mints it), the `If-Match` a
 caller-versioned flag write takes; `Metadata`/body-bearing ->
 `metadata_or_flags`, whose lenient `FlagsOnly` fallback carries version
 `Unavailable` because its flags were never validated complete.
+Metadata qualifies the parent folder with the requested message's mailbox.
+A missing, empty or routing-tagged native parent uses the same unversioned
+fallback, so Outlook never displays the message or conversation in an
+unverified mailbox or folder.
 Graph JSON is not assembled RFC822, so body-bearing projections degrade to
 `Metadata` (assembled bytes come from `open_raw_rfc822`).
 
@@ -3851,6 +3864,18 @@ reject an empty native message ID or either reserved routing separator
 with `Protocol(ContractViolation)`. Validation precedes owner qualification
 so an Outlook user opens and edits mail in the mailbox that returned it.
 A malformed member aborts the whole thread mutation before any write.
+
+REST mail inventory, delta and metadata hydration apply the same native ID
+check. A delta page with an unusable message ID publishes valid siblings.
+Inventory and changes stop at the checkpoint barrier, including for malformed
+tombstones. Metadata uses its unversioned flags fallback when it cannot
+project the message ID. A valid message with an unusable conversation ID
+stays visible without a thread.
+
+A REST by-ID message observation must return the exact requested native ID
+before Graph returns the body or caches its validator. A mismatch is
+`Protocol(ContractViolation)` scoped to the requested message. This protects
+the message an Outlook user opens and the version used to guard an edit.
 
 Graph forbids `$search`+`$filter` together and
 rejects `$filter` `contains()` on sender/recipient (400), so a request sends

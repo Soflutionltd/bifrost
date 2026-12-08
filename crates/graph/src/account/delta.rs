@@ -113,8 +113,8 @@ pub(super) fn walk(
                 let item = GraphItem::decode(&value);
                 // Decide identity once for both lanes, live values and tombstones.
                 // An Outlook user expects valid siblings, but no cursor advance
-                // past an object we cannot name. Empty ids are equally unusable.
-                let Some(id) = item.id else {
+                // past an object we cannot name or route back to this mailbox.
+                let Some(id) = item.id.filter(|id| parsed.admits_item_id(id)) else {
                     if obligations.is_empty() {
                         obligations.push(InventoryObligation::Region {
                             key: bifrost_types::ObligationKey(
