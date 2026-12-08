@@ -236,7 +236,7 @@ fn _dyn_safe(_: &dyn Account) {}
 mod etag;
 pub use etag::{EntityTag, StrongTag};
 
-pub use coverage::{PageWindow, TimeWindow, UidWindow};
+pub use coverage::{ImapMessageView, LegacyUidWindow, PageWindow, TimeWindow, UidWindow};
 
 /// Positive payload bytes per second. `None` at a cap setter means unlimited.
 /// Use `BandwidthCap::new` to reject zero instead of silently selecting a trickle.

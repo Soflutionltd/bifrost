@@ -418,6 +418,7 @@ async fn retry_barrier_with_clean_inventory(reminted: bool) {
         }
     } else {
         InventoryPartitioning::UidRange {
+            view: bifrost_types::ImapMessageView::Accept,
             uid_validity: 7,
             max_uid: Some(1),
         }
@@ -504,7 +505,13 @@ async fn retry_barrier_with_clean_inventory(reminted: bool) {
                     InventoryPartition::Full
                 } else {
                     InventoryPartition::Uid(
-                        bifrost_types::UidWindow::new(7, 1, 2).expect("UID window"),
+                        bifrost_types::UidWindow::new(
+                            bifrost_types::ImapMessageView::Accept,
+                            7,
+                            1,
+                            2,
+                        )
+                        .expect("UID window"),
                     )
                 };
                 assert_eq!(checkpoint.partition, partition.durable_key());

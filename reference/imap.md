@@ -1610,8 +1610,9 @@ starts unobserved rather than inheriting a late result for its predecessor.
 An enterprise user expects concurrent reads to preserve the newest observed
 folder state. Cached stickiness never replaces live partition epoch validation.
 
-`FolderEntry::inventory_partitioning` advertises `UidRange` with the observed
-UIDVALIDITY and a ceiling at least SELECT UIDNEXT minus one. A fresh selection
+`FolderEntry::inventory_partitioning` advertises `UidRange` with the pool's
+message view, the observed UIDVALIDITY and a ceiling at least SELECT UIDNEXT
+minus one. A fresh selection
 covers the stored baseline's previously assigned UIDs in that epoch; a cached
 epoch match alone is insufficient. Because subsequent SEARCH/FETCH can discover
 arrivals above SELECT's ceiling, planning also takes the maximum UID in the
@@ -1621,7 +1622,10 @@ from the stored baseline to remain eligible for backfill, rather than disappear
 behind an underestimated ceiling.
 
 `inventory_partition_stream` in `account/inventory.rs` redeems a half-open
-`InventoryPartition::Uid` window by selecting once, then issuing descending
+`InventoryPartition::Uid` window by first refusing a window of another message
+view than the pool's (scoped `CursorInvalid` / `RestartScope`, before any
+command: under one UIDVALIDITY another view may hide mail the planning view
+showed, RFC 6855 Section 7), then selecting once and issuing descending
 `UID FETCH` bands within `from:to-1` (a zero lower endpoint becomes UID 1). Empty windows
 validate the epoch and complete without FETCH; the exclusive endpoint
 `u32::MAX + 1` is supported without wildcard operands. A selected epoch mismatch
@@ -1681,8 +1685,11 @@ deleted in the user's mailbox.
   the inner tag and fields; inventory positions wrap their embedded body the
   same way), `imapsearch4` continuations, and the poller's
   `ImapMessageRef` / `FolderObservation` / `UidScan` (published as
-  `ImapMessageView`). Held (`imap3`) state carries none: its generation is
-  drawn per open and already never survives one.
+  `ImapMessageView`, which `bifrost-types` defines and this crate re-exports
+  as `WireView`), and the UID partition plan, windows, checkpoint keys and
+  ledger coverage (see "Inventory partition planning and redemption" and
+  `reference/sync/backfill.md`). Held (`imap3`) state carries none: its
+  generation is drawn per open and already never survives one.
 - The view is part of the identity generation, so a folder walked in another
   view than its stored lineage begins a new lineage, and the engine retires
   every edge of the old view: the consumer drops and re-downloads the folder,

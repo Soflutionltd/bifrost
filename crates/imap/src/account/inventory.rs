@@ -46,7 +46,7 @@ pub(crate) fn inventory_partitioning(
             .folders
             .get(&folder.into_mailbox())
             .map_or(bifrost_types::InventoryPartitioning::Full, |entry| {
-                entry.inventory_partitioning()
+                entry.inventory_partitioning(account.wire_view())
             }),
         Err(_) => bifrost_types::InventoryPartitioning::Full,
     }
@@ -807,6 +807,23 @@ async fn run_inventory(
     resume: Option<super::envelope::InventoryProgress>,
     repair_epoch: Option<crate::types::UidValidity>,
 ) -> Result<(), InventoryError> {
+    // A UID window names UIDs in the view it was planned in. RFC 6855
+    // Section 7 lets another view hide messages under the same UIDVALIDITY,
+    // so a window of another view could complete here while omitting mail the
+    // planning view showed, and its coverage would claim the range anyway.
+    // Refused before any wire work, as the folder-scoped restart a
+    // UIDVALIDITY change gets: the user sees the folder relisted once.
+    if let Some(window) = window
+        && window.view() != account.wire_view()
+    {
+        return Err(InventoryError::Account(
+            super::error::inventory_restart_error(
+                AccountOperation::SyncInventory,
+                &scope,
+                "the UID window was planned in another IMAP message view; relist the folder",
+            ),
+        ));
+    }
     if repair_epoch.is_none()
         && let Some(reason) = qresync_warning.take()
     {

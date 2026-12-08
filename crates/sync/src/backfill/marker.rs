@@ -20,6 +20,7 @@ pub enum BackfillKey {
         to: Option<i64>,
     },
     Uid {
+        view: bifrost_types::ImapMessageView,
         uid_validity: u32,
         from: u64,
         to: u64,
@@ -49,10 +50,12 @@ impl BackfillKey {
             InventoryKey::Full => Self::Full,
             InventoryKey::Time { from, to } => Self::Time { from, to },
             InventoryKey::Uid {
+                view,
                 uid_validity,
                 from,
                 to,
             } => Self::Uid {
+                view,
                 uid_validity,
                 from,
                 to,
@@ -72,10 +75,12 @@ impl BackfillKey {
                 to: *to,
             },
             Self::Uid {
+                view,
                 uid_validity,
                 from,
                 to,
             } => InventoryKey::Uid {
+                view: *view,
                 uid_validity: *uid_validity,
                 from: *from,
                 to: *to,
@@ -291,6 +296,8 @@ mod tests {
             "time::123",
             "time:-456:",
             "uid:7:9",
+            "uid:5:7:9",
+            "uid:v2:5:7:9",
             "page:500:1000",
             "complete",
             "complete:v2",
@@ -300,6 +307,21 @@ mod tests {
             let partition = Partition(bytes.as_bytes().to_vec());
             assert_eq!(BackfillKey::decode(&partition).encode(), partition);
         }
+        // A UID key written before the message view was recorded keeps its
+        // bytes but never resumes as a window; a viewed key does.
+        assert!(matches!(
+            BackfillKey::decode(&Partition(b"uid:5:7:9".to_vec())),
+            BackfillKey::Opaque(_)
+        ));
+        assert_eq!(
+            BackfillKey::decode(&Partition(b"uid:v2:5:7:9".to_vec())),
+            BackfillKey::Uid {
+                view: bifrost_types::ImapMessageView::Rev2,
+                uid_validity: 5,
+                from: 7,
+                to: 9,
+            }
+        );
         assert!(!BackfillKey::LegacyComplete.proves_completion(1));
         assert!(BackfillKey::LegacyComplete.proves_completion(2));
         assert!(BackfillKey::Complete.proves_completion(0));

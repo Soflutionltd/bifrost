@@ -4,7 +4,9 @@
 //! for the time-windowed default.
 
 use bifrost_sync::backfill::{default_time_boundaries, page_windows, time_windows, uid_windows};
-use bifrost_types::{InventoryPartition, PageWindow, TimeWindow, UidWindow};
+use bifrost_types::{ImapMessageView, InventoryPartition, PageWindow, TimeWindow, UidWindow};
+
+const VIEW: ImapMessageView = ImapMessageView::Accept;
 use jiff::Timestamp;
 use jiff::civil::date;
 
@@ -40,18 +42,20 @@ fn default_time_partitions_chain_back_to_back() {
 
 #[test]
 fn uid_range_plan_is_newest_first_and_complete() {
-    let plan = uid_windows(1000, 4500, 1);
+    let plan = uid_windows(1000, 4500, VIEW, 1);
     // 4500 / 1000 = 4.5 -> 5 partitions, newest first
     assert_eq!(plan.len(), 5);
     assert_eq!(
         plan.first(),
         Some(&InventoryPartition::Uid(
-            UidWindow::new(1, 3501, 4501).unwrap()
+            UidWindow::new(VIEW, 1, 3501, 4501).unwrap()
         ))
     );
     assert_eq!(
         plan.last(),
-        Some(&InventoryPartition::Uid(UidWindow::new(1, 1, 501).unwrap()))
+        Some(&InventoryPartition::Uid(
+            UidWindow::new(VIEW, 1, 1, 501).unwrap()
+        ))
     );
 }
 
@@ -89,12 +93,14 @@ fn a_shifted_now_shifts_every_bounded_edge() {
 #[test]
 fn small_total_uid_yields_one_partition() {
     assert_eq!(
-        uid_windows(5000, 12, 1),
-        vec![InventoryPartition::Uid(UidWindow::new(1, 1, 13).unwrap())]
+        uid_windows(5000, 12, VIEW, 1),
+        vec![InventoryPartition::Uid(
+            UidWindow::new(VIEW, 1, 1, 13).unwrap()
+        )]
     );
 }
 
 #[test]
 fn empty_total_yields_no_partitions() {
-    assert!(uid_windows(100, 0, 1).is_empty());
+    assert!(uid_windows(100, 0, VIEW, 1).is_empty());
 }

@@ -124,14 +124,38 @@ existing `LiveSupersedes` ordering limitation described below.
 `CoverageDomain::covers` tests containment
 (`self_from <= other_from && self_to >= other_to`).
 
-UID partition keys include the epoch as `uid:{uid_validity}:{from}:{to}`.
-Legacy keys without an epoch cannot resume a current UID window and re-walk
-once. This is re-work rather than loss: a missing matching checkpoint starts
-the chunk over. The planner carries the advertised UIDVALIDITY into each UID
-partition, and coverage conversion copies it without a sentinel argument.
-Shared `TimeWindow`, `UidWindow` and `PageWindow` constructors enforce ordered,
-half-open endpoints. The ledger codec preserves its existing endpoint bytes
-and rejects reversed or out-of-range decoded windows instead of panicking.
+A UID window's epoch is the pair (IMAP message view, UIDVALIDITY), not
+UIDVALIDITY alone: RFC 6855 Section 7 lets a session without `UTF8=ACCEPT`
+see a different message set under the same UIDVALIDITY, so a walk in one view
+proves nothing about a range observed in another. `UidWindow` therefore
+carries a mandatory `ImapMessageView` (published by `bifrost-types`;
+`bifrost-imap` re-exports it), `InventoryPartitioning::UidRange` names the
+view its hint was taken in, and `UidWindow::same_epoch` is the one comparison
+`CoverageDomain::covers`, the ledger's proof and retention indexes and
+`needs_whole_scope_retry` share. IMAP refuses a window of another view than
+its pool's with the same folder-scoped `CursorInvalid` restart as an epoch
+mismatch, before any wire command.
+
+UID partition keys include the epoch as `uid:v{view code}:{uid_validity}:{from}:{to}`.
+Older keys, without an epoch or with UIDVALIDITY but no view, decode as
+opaque and cannot resume a current UID window; the chunk re-walks once. This is
+re-work rather than loss: a missing matching checkpoint starts the chunk over.
+The planner carries the advertised view and UIDVALIDITY into each UID
+partition, and coverage conversion copies them without a sentinel argument.
+
+The ledger writes a UID coverage coordinate under tag 5 with the view code
+(ledger and vocabulary version 33). Tag 2, which every older row used, still
+reads, as `CoverageCoordinate::LegacyUidRange`: coverage of unknown view,
+never inferred from the current lineage. It is inert: it proves nothing and is
+proved only by a full walk, so an undecided barrier or an open entry observed
+on it makes `needs_whole_scope_retry` plan one full walk for the scope; without
+that, upgraded object debt would hold a folder's completion marker back
+forever. Its bounds are a validated `LegacyUidWindow`, so whatever the ledger
+writes decodes again. Legacy proofs are retained beside legacy targets of their
+UIDVALIDITY exactly as before, so loading an older ledger changes no
+retention. Shared `TimeWindow`, `UidWindow` and `PageWindow` constructors
+enforce ordered, half-open endpoints. The ledger codec rejects reversed or
+out-of-range decoded windows and unknown view codes instead of panicking.
 
 The deferred-inventory set captured at attach is a structural exclusion:
 the first registry incarnation of each such scope belongs to

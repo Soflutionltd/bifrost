@@ -254,7 +254,13 @@ impl FolderEntry {
             .stickiness
     }
 
-    pub(crate) fn inventory_partitioning(&self) -> bifrost_types::InventoryPartitioning {
+    /// The plan for this folder in `view`, the pinned view of the account's
+    /// sessions: the windows the engine cuts from it carry the view, and a
+    /// walk refuses a window of another view.
+    pub(crate) fn inventory_partitioning(
+        &self,
+        view: bifrost_types::ImapMessageView,
+    ) -> bifrost_types::InventoryPartitioning {
         let hint = self
             .selection
             .read()
@@ -274,6 +280,7 @@ impl FolderEntry {
                 }
                 bifrost_types::InventoryPartitioning::UidRange {
                     max_uid: Some(max_uid),
+                    view,
                     uid_validity: epoch.get(),
                 }
             }
@@ -2349,6 +2356,8 @@ mod role_resolution_tests {
 mod inventory_hint_tests {
     use super::*;
 
+    const VIEW: bifrost_types::ImapMessageView = bifrost_types::ImapMessageView::Rev2;
+
     fn stickiness(entry: &FolderEntry) -> UidStickiness {
         entry.uid_stickiness()
     }
@@ -2364,14 +2373,14 @@ mod inventory_hint_tests {
         entry.observe_selection(entry.begin_selection(), &selected);
         assert_eq!(stickiness(&entry), UidStickiness::NotSticky);
         assert_eq!(
-            entry.inventory_partitioning(),
+            entry.inventory_partitioning(VIEW),
             bifrost_types::InventoryPartitioning::Full
         );
         selected.uid_not_sticky = false;
         entry.observe_selection(entry.begin_selection(), &selected);
         assert_eq!(stickiness(&entry), UidStickiness::Sticky);
         assert_eq!(
-            entry.inventory_partitioning(),
+            entry.inventory_partitioning(VIEW),
             bifrost_types::InventoryPartitioning::Full
         );
         selected.uid_not_sticky = true;
@@ -2395,12 +2404,13 @@ mod inventory_hint_tests {
             entry.observe_selection(newer, &selected(newer_not_sticky));
             entry.observe_selection(older, &selected(!newer_not_sticky));
             assert_eq!(
-                entry.inventory_partitioning(),
+                entry.inventory_partitioning(VIEW),
                 if newer_not_sticky {
                     InventoryPartitioning::Full
                 } else {
                     InventoryPartitioning::UidRange {
                         max_uid: Some(100),
+                        view: VIEW,
                         uid_validity: 5,
                     }
                 }
@@ -2426,7 +2436,10 @@ mod inventory_hint_tests {
             known_uids: UidSet::from_numbers([1, 200]),
         };
         entry.set_cursor(cursor(5));
-        assert_eq!(entry.inventory_partitioning(), InventoryPartitioning::Full);
+        assert_eq!(
+            entry.inventory_partitioning(VIEW),
+            InventoryPartitioning::Full
+        );
         let selected = crate::types::SelectedMailbox {
             uid_validity: crate::types::UidValidity::new(5),
             uid_next: crate::types::Uid::new(101),
@@ -2434,13 +2447,17 @@ mod inventory_hint_tests {
         };
         entry.observe_selection(entry.begin_selection(), &selected);
         assert_eq!(
-            entry.inventory_partitioning(),
+            entry.inventory_partitioning(VIEW),
             InventoryPartitioning::UidRange {
                 max_uid: Some(200),
+                view: VIEW,
                 uid_validity: 5,
             }
         );
         entry.set_cursor(cursor(6));
-        assert_eq!(entry.inventory_partitioning(), InventoryPartitioning::Full);
+        assert_eq!(
+            entry.inventory_partitioning(VIEW),
+            InventoryPartitioning::Full
+        );
     }
 }

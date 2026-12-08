@@ -908,7 +908,8 @@ mod unsupported_default_tests {
         let mut stream = account.inventory_partition_stream(
             CursorScope::Account,
             bifrost_types::InventoryPartition::Uid(
-                bifrost_types::UidWindow::new(1, 1, 2).expect("ordered window"),
+                bifrost_types::UidWindow::new(bifrost_types::ImapMessageView::Legacy, 1, 1, 2)
+                    .expect("ordered window"),
             ),
         );
         let Some(InventoryEvent::Terminated(error)) = stream.next().await else {

@@ -184,19 +184,46 @@ pub(crate) fn needs_whole_scope_retry(
 ) -> bool {
     use bifrost_types::CoverageCoordinate;
 
-    ledger.barriers().any(|barrier| {
+    // Open debt recorded before the IMAP message view was part of a UID
+    // coordinate is of unknown view: no partition proves it, only a full walk
+    // (`CoverageDomain::covers`). Without this a folder whose upgrade carried
+    // such an obligation would partition forever and never complete, though
+    // every message arrived. One full walk discharges it, after which the
+    // ordinary plan resumes. The full walk costs no wider requests than the
+    // windows would: IMAP walks `Full` in the same bounded descending FETCH
+    // bands (`run_inventory`), so a server that serves the windows serves it.
+    // Waived debt does not block completion, so it must not force the walk
+    // either: an operator's accepted loss would otherwise override a durable
+    // completion marker on every attach.
+    let legacy_debt = ledger.entries().any(|entry| {
+        entry.blocks_completion()
+            && entry.observations().iter().any(|observation| {
+                observation.domain.scope == *scope
+                    && matches!(
+                        observation.domain.coordinate,
+                        CoverageCoordinate::LegacyUidRange(_)
+                    )
+            })
+    });
+    legacy_debt || ledger.barriers().any(|barrier| {
         barrier.domain.scope == *scope
             && matches!(barrier.policy, crate::cursor::BarrierPolicy::Undecided)
             && match &barrier.domain.coordinate {
+                // A partition retry clears a UID barrier only inside its own
+                // (view, UIDVALIDITY) epoch, so the plan must name the
+                // barrier's view as well as its UIDVALIDITY.
                 CoverageCoordinate::UidRange(window) => !matches!(
                     partitioning,
-                    InventoryPartitioning::UidRange { uid_validity, max_uid: Some(max_uid) }
-                        if *uid_validity == window.uid_validity()
+                    InventoryPartitioning::UidRange { view, uid_validity, max_uid: Some(max_uid) }
+                        if *view == window.view()
+                            && *uid_validity == window.uid_validity()
                             && u64::from(*max_uid) + 1 >= window.to()
                 ),
-                CoverageCoordinate::PageRange(_) | CoverageCoordinate::ProviderRegion { .. } => {
-                    true
-                }
+                // A barrier of unknown view is covered by nothing but a whole
+                // scope walk.
+                CoverageCoordinate::LegacyUidRange(_)
+                | CoverageCoordinate::PageRange(_)
+                | CoverageCoordinate::ProviderRegion { .. } => true,
                 _ => false,
             }
     })
@@ -215,8 +242,14 @@ pub(crate) fn backfill_plan_for(
         }
         InventoryPartitioning::UidRange {
             max_uid: Some(max_uid),
+            view,
             uid_validity,
-        } => BackfillPlan::Fixed(uid_windows(config.uid_range_chunk, max_uid, uid_validity)),
+        } => BackfillPlan::Fixed(uid_windows(
+            config.uid_range_chunk,
+            max_uid,
+            view,
+            uid_validity,
+        )),
         InventoryPartitioning::UidRange { max_uid: None, .. } => {
             tracing::warn!(
                 target: "bifrost.sync.backfill",
@@ -458,6 +491,133 @@ mod tests {
         );
     }
 
+    /// A partition retry can clear an undecided UID barrier only inside the
+    /// barrier's own (view, UIDVALIDITY) epoch. A barrier of another view, or
+    /// of unknown view, asks for a whole-scope walk even when UIDVALIDITY and
+    /// the ceiling match.
+    #[test]
+    fn a_uid_barrier_of_another_view_needs_a_whole_scope_retry() {
+        use bifrost_types::{
+            AccountErrorBuilder, CoverageCoordinate, CoverageDomain, ImapMessageView, PrimaryCause,
+            RequestCause, SnapshotIdentity,
+        };
+        let scope = CursorScope::Type(ObjectType::Email);
+        let ledger_with = |coordinate| {
+            let mut ledger = crate::cursor::DebtLedger::new();
+            ledger.record_barrier(crate::cursor::BarrierIncident {
+                key: bifrost_types::ObligationKey(b"wall".to_vec()),
+                domain: CoverageDomain {
+                    scope: scope.clone(),
+                    coordinate,
+                    snapshot: SnapshotIdentity::unstable(),
+                },
+                generation: crate::cursor::WalkGeneration::for_test(1),
+                failure_label: "wall".into(),
+                evidence: AccountErrorBuilder::new(PrimaryCause::Request(
+                    RequestCause::Malformed {
+                        detail: bifrost_types::DiagnosticText::support_only("wall"),
+                    },
+                ))
+                .try_build()
+                .expect("valid account error classification")
+                .into(),
+                policy: crate::cursor::BarrierPolicy::Undecided,
+                resume_from: None,
+            });
+            ledger
+        };
+        let viewed = |view| {
+            CoverageCoordinate::UidRange(bifrost_types::UidWindow::new(view, 7, 1, 11).unwrap())
+        };
+        let plan = InventoryPartitioning::UidRange {
+            max_uid: Some(10),
+            view: ImapMessageView::Accept,
+            uid_validity: 7,
+        };
+        assert!(!needs_whole_scope_retry(
+            &ledger_with(viewed(ImapMessageView::Accept)),
+            &scope,
+            &plan
+        ));
+        assert!(needs_whole_scope_retry(
+            &ledger_with(viewed(ImapMessageView::Legacy)),
+            &scope,
+            &plan
+        ));
+        assert!(needs_whole_scope_retry(
+            &ledger_with(CoverageCoordinate::LegacyUidRange(
+                bifrost_types::LegacyUidWindow::new(7, 1, 11).expect("window")
+            )),
+            &scope,
+            &plan
+        ));
+    }
+
+    /// Open object debt of unknown view, as an upgraded ledger carries it, is
+    /// provable only by a full walk, so the scope asks for one; debt of the
+    /// plan's own view does not.
+    #[test]
+    fn open_legacy_uid_debt_needs_a_whole_scope_retry() {
+        use bifrost_types::{
+            AccountErrorBuilder, CoverageCoordinate, CoverageDomain, ImapMessageView,
+            InventoryCoverageReport, InventoryObligation, ObjectId, ObligationKey, PrimaryCause,
+            RequestCause, SnapshotIdentity,
+        };
+        let scope = CursorScope::Type(ObjectType::Email);
+        let ledger_with = |coordinate| {
+            let mut ledger = crate::cursor::DebtLedger::new();
+            ledger.ingest(
+                &InventoryCoverageReport::degraded(
+                    CoverageDomain {
+                        scope: scope.clone(),
+                        coordinate,
+                        snapshot: SnapshotIdentity::unstable(),
+                    },
+                    vec![InventoryObligation::Object {
+                        key: ObligationKey(b"m42".to_vec()),
+                        id: ObjectId("m42".into()),
+                        error: AccountErrorBuilder::new(PrimaryCause::Request(
+                            RequestCause::Malformed {
+                                detail: bifrost_types::DiagnosticText::support_only("flags"),
+                            },
+                        ))
+                        .try_build()
+                        .expect("valid account error classification"),
+                        repair: Vec::new(),
+                    }],
+                ),
+                crate::cursor::WalkGeneration::for_test(1),
+                1_000,
+            );
+            ledger
+        };
+        let plan = InventoryPartitioning::UidRange {
+            max_uid: Some(10),
+            view: ImapMessageView::Accept,
+            uid_validity: 7,
+        };
+        assert!(needs_whole_scope_retry(
+            &ledger_with(CoverageCoordinate::LegacyUidRange(
+                bifrost_types::LegacyUidWindow::new(7, 1, 11).unwrap()
+            )),
+            &scope,
+            &plan
+        ));
+        assert!(!needs_whole_scope_retry(
+            &ledger_with(CoverageCoordinate::UidRange(
+                bifrost_types::UidWindow::new(ImapMessageView::Accept, 7, 1, 11).unwrap()
+            )),
+            &scope,
+            &plan
+        ));
+        // A waived loss does not block completion, so it forces no full walk.
+        let mut waived = ledger_with(CoverageCoordinate::LegacyUidRange(
+            bifrost_types::LegacyUidWindow::new(7, 1, 11).unwrap(),
+        ));
+        assert!(waived.waive(&ObligationKey(b"m42".to_vec()), "operator".into(), 2_000));
+        assert!(!needs_whole_scope_retry(&waived, &scope, &plan));
+    }
+
     /// Every advertised partitioning reaches its planner with the engine's
     /// chunk sizes; no test went through `backfill_plan_for` before the
     /// planner chain was collapsed into it.
@@ -474,8 +634,10 @@ mod tests {
             BackfillPlan::Fixed(partitions) => partitions,
             BackfillPlan::OpenPages { .. } => panic!("expected a fixed plan"),
         };
-        let uid =
-            |from, to| InventoryPartition::Uid(bifrost_types::UidWindow::new(7, from, to).unwrap());
+        const VIEW: bifrost_types::ImapMessageView = bifrost_types::ImapMessageView::Rev2;
+        let uid = |from, to| {
+            InventoryPartition::Uid(bifrost_types::UidWindow::new(VIEW, 7, from, to).unwrap())
+        };
         let page =
             |from, to| InventoryPartition::Page(bifrost_types::PageWindow::new(from, to).unwrap());
 
@@ -486,6 +648,7 @@ mod tests {
         assert_eq!(
             fixed(InventoryPartitioning::UidRange {
                 max_uid: Some(25),
+                view: VIEW,
                 uid_validity: 7
             }),
             vec![uid(16, 26), uid(6, 16), uid(1, 6)]
@@ -493,6 +656,7 @@ mod tests {
         assert_eq!(
             fixed(InventoryPartitioning::UidRange {
                 max_uid: None,
+                view: VIEW,
                 uid_validity: 7
             }),
             vec![InventoryPartition::Full]

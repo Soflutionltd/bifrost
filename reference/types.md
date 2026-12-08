@@ -1344,7 +1344,11 @@ which can predate the vocabulary version that advertises it:
 `AccountOperation::ScheduledSendsList` (tag 83) shipped ungated while sync was
 at ledger version 23 and is advertised by vocabulary version 28, so it decodes
 from 23 (`SCHEDULED_SENDS_LIST_OPERATION_VERSION`). Operation tags below 83
-decode at every version. Engine-owned ledger layout and migrations remain in sync.
+decode at every version. A tag sync reads under its envelope version must be
+gated at the sync version that first wrote it, not an earlier vocabulary
+number: coverage coordinate tag 5 is gated at 33, so a sync row of version 29
+to 32 holding it reads as corrupt. Engine-owned ledger layout and migrations
+remain in sync.
 `wire::Reader` and the length-prefixed primitives compose these codecs without
 a dependency on the engine. `wire::DecodeError` distinguishes incompatible
 schemas from malformed bytes; sync maps those to its existing schema recovery
@@ -1605,8 +1609,19 @@ stream still returns primary and healthy delegate items followed by `Done`.
 `new` constructors enforcing `from <= to`. Every window is half-open; missing
 time bounds are unbounded and equal endpoints form an empty window. UID
 endpoints use u64 to represent u32::MAX + 1, reject larger ends, and carry the
-UIDVALIDITY epoch. `InventoryPartition` and `CoverageCoordinate` carry these
-same windows. `CoverageDomain::for_partition` copies the window and never takes
+epoch as the pair (`ImapMessageView`, UIDVALIDITY): RFC 6855 Section 7 lets two
+IMAP message views show different message sets under one UIDVALIDITY, so
+`UidWindow::same_epoch` compares both and is the only UID comparison coverage
+uses. The view is mandatory on a window; UID coverage persisted before views
+were recorded (ledger coordinate tag 2) decodes as
+`CoverageCoordinate::LegacyUidRange` (a validated `LegacyUidWindow`, so the
+encoder never writes bounds the decoder refuses), which only a `Full` domain
+covers and
+which covers nothing, and the viewed form is tag 5 from ledger version 33
+(`wire::ledger::VIEWED_UID_RANGE_VERSION`). A UID checkpoint key is
+`uid:v{view code}:{uid_validity}:{from}:{to}`; an older spelling decodes as
+`InventoryKey::Opaque`. `InventoryPartition` and `CoverageCoordinate` carry
+these same windows. `CoverageDomain::for_partition` copies the window and never takes
 an unrelated epoch or a non-UID sentinel. `InventoryPartitioning` describes
 planning hints, not requested windows: an inclusive maximum UID remains u32,
 with its epoch, while page totals and page sizes remain counts.

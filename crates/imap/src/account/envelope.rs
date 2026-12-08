@@ -117,44 +117,19 @@ impl std::fmt::Display for HeldGeneration {
 ///
 /// Published as `ImapMessageView` for the polling surface, whose refs, scans
 /// and observations carry it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum WireView {
-    /// Modified UTF-7 mailbox names, `UTF8=ACCEPT` not enabled.
-    Legacy,
-    /// IMAP4rev2 active without `UTF8=ACCEPT`.
-    Rev2,
-    /// `UTF8=ACCEPT` enabled.
-    Accept,
-}
+///
+/// The type lives in `bifrost_types` because a UID partition window carries it
+/// beside its UIDVALIDITY. Its persisted code is one digit in ids and one byte
+/// in cursors, generations, checkpoint keys and ledger rows.
+pub use bifrost_types::ImapMessageView as WireView;
 
-impl WireView {
-    /// The persisted code: one digit in ids, one byte in cursors and
-    /// generations. Never reuse a code.
-    pub(crate) fn code(self) -> u8 {
-        match self {
-            Self::Legacy => 1,
-            Self::Rev2 => 2,
-            Self::Accept => 3,
-        }
-    }
-
-    pub(crate) fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::Legacy),
-            2 => Some(Self::Rev2),
-            3 => Some(Self::Accept),
-            _ => None,
-        }
-    }
-
-    fn from_digit(digit: &str) -> Option<Self> {
-        match digit {
-            "1" => Some(Self::Legacy),
-            "2" => Some(Self::Rev2),
-            "3" => Some(Self::Accept),
-            _ => None,
-        }
+/// The one-digit spelling of a view code in ids.
+fn view_from_digit(digit: &str) -> Option<WireView> {
+    match digit {
+        "1" => Some(WireView::Legacy),
+        "2" => Some(WireView::Rev2),
+        "3" => Some(WireView::Accept),
+        _ => None,
     }
 }
 
@@ -1041,7 +1016,7 @@ fn decode_viewed_object_id(
     let mut parts = after.split(':');
     let view = parts
         .next()
-        .and_then(WireView::from_digit)
+        .and_then(view_from_digit)
         .ok_or_else(|| malformed("invalid IMAP object id view", op))?;
     let uidvalidity = crate::types::UidValidity::new(parse_nonzero_u32(
         parts.next(),
@@ -1257,8 +1232,8 @@ pub(crate) fn decode_thread_id(
         let (view, rest) = after
             .split_once(':')
             .ok_or_else(|| malformed("invalid IMAP thread id view", op))?;
-        let view = WireView::from_digit(view)
-            .ok_or_else(|| malformed("invalid IMAP thread id view", op))?;
+        let view =
+            view_from_digit(view).ok_or_else(|| malformed("invalid IMAP thread id view", op))?;
         (folder, rest.to_owned(), None, Some(view))
     } else if let Some(rest) = id.0.strip_prefix("imapthread3:") {
         let (folder, after) = length_prefixed(rest, "invalid IMAP id folder length", op)?;

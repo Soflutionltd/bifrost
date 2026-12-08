@@ -16,7 +16,14 @@ use crate::{
 
 /// Latest ledger version that introduced a shared vocabulary tag.
 /// Advance beyond the current sync ledger version when adding new tags.
-pub const VOCABULARY_VERSION: u32 = 28;
+pub const VOCABULARY_VERSION: u32 = 33;
+
+/// First ledger version whose UID coverage coordinates carry the IMAP message
+/// view (coordinate tag 5). Tag 2, the viewless form, stays readable as
+/// coverage of unknown view. The floor is the sync ledger version that first
+/// wrote tag 5, not merely this vocabulary's, because sync reads with its
+/// envelope version and versions 29 to 32 never held it.
+pub const VIEWED_UID_RANGE_VERSION: u32 = 33;
 
 /// First ledger version that may carry `AccountOperation::ScheduledSendsList`
 /// (operation tag 83).
@@ -54,8 +61,15 @@ pub fn encode_domain(out: &mut Vec<u8>, domain: &CoverageDomain) {
             write_opt_i64(out, window.from());
             write_opt_i64(out, window.to());
         }
-        CoverageCoordinate::UidRange(window) => {
+        CoverageCoordinate::LegacyUidRange(window) => {
             out.push(2);
+            out.extend_from_slice(&window.uid_validity().to_le_bytes());
+            out.extend_from_slice(&window.from().to_le_bytes());
+            out.extend_from_slice(&window.to().to_le_bytes());
+        }
+        CoverageCoordinate::UidRange(window) => {
+            out.push(5);
+            out.push(window.view().code());
             out.extend_from_slice(&window.uid_validity().to_le_bytes());
             out.extend_from_slice(&window.from().to_le_bytes());
             out.extend_from_slice(&window.to().to_le_bytes());
@@ -90,11 +104,24 @@ pub fn decode_domain(reader: &mut Reader<'_>) -> Result<CoverageDomain, Error> {
                 || Error::Malformed("ledger envelope: reversed or out-of-range window".into()),
             )?,
         ),
-        2 => CoverageCoordinate::UidRange(
-            crate::UidWindow::new(reader.u32()?, reader.u64()?, reader.u64()?).ok_or_else(
+        // Written before the message view was part of a UID coordinate: the
+        // view is unknown, and is never inferred from the current lineage.
+        2 => CoverageCoordinate::LegacyUidRange(
+            crate::LegacyUidWindow::new(reader.u32()?, reader.u64()?, reader.u64()?).ok_or_else(
                 || Error::Malformed("ledger envelope: reversed or out-of-range window".into()),
             )?,
         ),
+        5 if reader.version >= VIEWED_UID_RANGE_VERSION => {
+            let code = reader.u8()?;
+            let view = crate::ImapMessageView::from_code(code)
+                .ok_or_else(|| unknown_tag("IMAP message view", code))?;
+            CoverageCoordinate::UidRange(
+                crate::UidWindow::new(view, reader.u32()?, reader.u64()?, reader.u64()?)
+                    .ok_or_else(|| {
+                        Error::Malformed("ledger envelope: reversed or out-of-range window".into())
+                    })?,
+            )
+        }
         3 => CoverageCoordinate::PageRange(
             crate::PageWindow::new(reader.u32()?, reader.u32()?).ok_or_else(|| {
                 Error::Malformed("ledger envelope: reversed or out-of-range window".into())
@@ -840,6 +867,67 @@ fn read_opt_string(reader: &mut Reader<'_>) -> Result<Option<String>, Error> {
 
 #[cfg(test)]
 mod tests {
+    fn uid_domain(coordinate: crate::CoverageCoordinate) -> crate::CoverageDomain {
+        crate::CoverageDomain {
+            scope: crate::CursorScope::Folder(crate::FolderId("INBOX".into())),
+            coordinate,
+            snapshot: crate::SnapshotIdentity::unstable(),
+        }
+    }
+
+    /// A viewed UID coordinate round-trips its view from the version that
+    /// introduced it and is refused below it.
+    #[test]
+    fn a_viewed_uid_coordinate_is_versioned() {
+        let floor = super::VIEWED_UID_RANGE_VERSION;
+        let domain = uid_domain(crate::CoverageCoordinate::UidRange(
+            crate::UidWindow::new(crate::ImapMessageView::Rev2, 9, 100, 400).unwrap(),
+        ));
+        let mut bytes = Vec::new();
+        super::encode_domain(&mut bytes, &domain);
+        assert_eq!(
+            super::decode_domain(&mut super::Reader::new(&bytes, floor)).unwrap(),
+            domain
+        );
+        assert!(super::decode_domain(&mut super::Reader::new(&bytes, floor - 1)).is_err());
+    }
+
+    /// The viewless tag written before views were recorded reads as coverage
+    /// of unknown view at every version, and writes back byte for byte.
+    #[test]
+    fn a_viewless_uid_coordinate_reads_as_unknown_view() {
+        let legacy = uid_domain(crate::CoverageCoordinate::LegacyUidRange(
+            crate::LegacyUidWindow::new(9, 100, 400).expect("window"),
+        ));
+        let mut bytes = Vec::new();
+        super::encode_domain(&mut bytes, &legacy);
+        for version in [3, super::VIEWED_UID_RANGE_VERSION] {
+            let decoded = super::decode_domain(&mut super::Reader::new(&bytes, version)).unwrap();
+            assert_eq!(decoded, legacy);
+            let mut again = Vec::new();
+            super::encode_domain(&mut again, &decoded);
+            assert_eq!(again, bytes);
+        }
+    }
+
+    /// An unknown view code is corruption, never a guess.
+    #[test]
+    fn an_unknown_view_code_is_refused() {
+        let domain = uid_domain(crate::CoverageCoordinate::UidRange(
+            crate::UidWindow::new(crate::ImapMessageView::Accept, 9, 100, 400).unwrap(),
+        ));
+        let mut bytes = Vec::new();
+        super::encode_domain(&mut bytes, &domain);
+        let code = crate::ImapMessageView::Accept.code();
+        let at = bytes.iter().rposition(|b| *b == 5).unwrap();
+        assert_eq!(bytes[at + 1], code);
+        bytes[at + 1] = 0;
+        assert!(
+            super::decode_domain(&mut super::Reader::new(&bytes, super::VOCABULARY_VERSION))
+                .is_err()
+        );
+    }
+
     #[test]
     fn filter_scope_round_trips_at_its_introduction_version() {
         let scope = crate::ErrorScope::Filter {

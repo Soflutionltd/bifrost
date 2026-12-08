@@ -47,9 +47,61 @@ impl TimeWindow {
     }
 }
 
-/// A half-open UID window. u64 permits the exclusive end u32::MAX + 1.
+/// The RFC 6855 message view an IMAP session was in.
+///
+/// RFC 6855 Section 7 lets a server show a session without `UTF8=ACCEPT` a
+/// different message set than one with it, under the same UIDVALIDITY, and asks
+/// a client that changes view to discard its cache. A UID therefore names a
+/// message only within one (view, UIDVALIDITY) epoch, so the view travels with
+/// every UID coordinate ([`UidWindow`]) beside the UIDVALIDITY. IMAP4rev2
+/// without `UTF8=ACCEPT` is its own view: nothing guarantees it sees what an
+/// `UTF8=ACCEPT` session sees (RFC 9755 Section 8 names a BODYSTRUCTURE
+/// difference).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImapMessageView {
+    /// Modified UTF-7 mailbox names, `UTF8=ACCEPT` not enabled.
+    Legacy,
+    /// IMAP4rev2 active without `UTF8=ACCEPT`.
+    Rev2,
+    /// `UTF8=ACCEPT` enabled.
+    Accept,
+}
+
+impl ImapMessageView {
+    /// The persisted code, in ids, cursors, generations, checkpoint keys and
+    /// ledger rows. Never reuse a code.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Legacy => 1,
+            Self::Rev2 => 2,
+            Self::Accept => 3,
+        }
+    }
+
+    /// Inverse of [`Self::code`]; `None` for a code no view has.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Legacy),
+            2 => Some(Self::Rev2),
+            3 => Some(Self::Accept),
+            _ => None,
+        }
+    }
+}
+
+/// A half-open UID window within one (message view, UIDVALIDITY) epoch.
+/// u64 permits the exclusive end u32::MAX + 1.
+///
+/// The view is mandatory: a window is an executable request, and an IMAP
+/// account refuses one of another view than its own exactly as it refuses
+/// one of another UIDVALIDITY. Coverage written before views were recorded
+/// decodes as [`CoverageCoordinate::LegacyUidRange`], never as a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UidWindow {
+    view: ImapMessageView,
     uid_validity: u32,
     from: u64,
     to: u64,
@@ -57,8 +109,53 @@ pub struct UidWindow {
 
 impl UidWindow {
     #[must_use]
+    pub fn new(view: ImapMessageView, uid_validity: u32, from: u64, to: u64) -> Option<Self> {
+        valid_uid_bounds(from, to).then_some(Self {
+            view,
+            uid_validity,
+            from,
+            to,
+        })
+    }
+    #[must_use]
+    pub const fn view(self) -> ImapMessageView {
+        self.view
+    }
+    #[must_use]
+    pub const fn uid_validity(self) -> u32 {
+        self.uid_validity
+    }
+    /// Whether two windows number UIDs the same way: same view and same
+    /// UIDVALIDITY. Bounds compare only within one epoch.
+    #[must_use]
+    pub fn same_epoch(self, other: Self) -> bool {
+        self.view == other.view && self.uid_validity == other.uid_validity
+    }
+    #[must_use]
+    pub const fn from(self) -> u64 {
+        self.from
+    }
+    #[must_use]
+    pub const fn to(self) -> u64 {
+        self.to
+    }
+}
+
+/// A half-open UID window of unknown message view, as UID coverage persisted
+/// before the view was recorded reads back. Validated like [`UidWindow`], so a
+/// coordinate the ledger writes always decodes again. Not an executable
+/// request: no partition carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyUidWindow {
+    uid_validity: u32,
+    from: u64,
+    to: u64,
+}
+
+impl LegacyUidWindow {
+    #[must_use]
     pub fn new(uid_validity: u32, from: u64, to: u64) -> Option<Self> {
-        (from <= to && to <= u64::from(u32::MAX) + 1).then_some(Self {
+        valid_uid_bounds(from, to).then_some(Self {
             uid_validity,
             from,
             to,
@@ -76,6 +173,12 @@ impl UidWindow {
     pub const fn to(self) -> u64 {
         self.to
     }
+}
+
+/// Whether `[from, to)` is an ordered UID window that fits a u32 UID space.
+#[must_use]
+fn valid_uid_bounds(from: u64, to: u64) -> bool {
+    from <= to && to <= u64::from(u32::MAX) + 1
 }
 
 /// A half-open positional page window. Empty windows are valid.
@@ -164,8 +267,17 @@ pub enum CoverageCoordinate {
     Full,
     /// Half-open Unix epoch-second window.
     TimeRange(crate::TimeWindow),
-    /// Half-open UID window within one UIDVALIDITY epoch.
+    /// Half-open UID window within one (message view, UIDVALIDITY) epoch.
     UidRange(crate::UidWindow),
+    /// A half-open UID window recorded before the message view was part of a
+    /// UID coordinate, so the view it was observed in is unknown.
+    ///
+    /// Read from persisted rows only; nothing produces it. It neither covers
+    /// nor is covered by any UID coordinate, a viewed one or another legacy
+    /// one: two views may show different message sets under one UIDVALIDITY
+    /// (RFC 6855 Section 7), so a proof of unknown view could discharge debt
+    /// raised in a view it never walked. Only a `Full` walk covers it.
+    LegacyUidRange(crate::coverage::LegacyUidWindow),
     /// Half-open positional window, comparable only within one stable snapshot.
     PageRange(crate::PageWindow),
     /// A provider-defined region that is not positional. `namespace` scopes the
@@ -237,7 +349,7 @@ impl CoverageDomain {
                 lower_bound_covers(a.from(), b.from()) && upper_bound_covers(a.to(), b.to())
             }
             (CoverageCoordinate::UidRange(a), CoverageCoordinate::UidRange(b)) => {
-                a.uid_validity() == b.uid_validity() && a.from() <= b.from() && a.to() >= b.to()
+                a.same_epoch(*b) && a.from() <= b.from() && a.to() >= b.to()
             }
             (CoverageCoordinate::PageRange(a), CoverageCoordinate::PageRange(b)) => {
                 self.snapshot.same_snapshot_as(&other.snapshot)
@@ -593,23 +705,53 @@ mod tests {
         assert!(!second.covers(&first));
     }
 
+    fn uid_domain(coordinate: CoverageCoordinate) -> CoverageDomain {
+        CoverageDomain {
+            scope: scope(),
+            coordinate,
+            snapshot: SnapshotIdentity::unstable(),
+        }
+    }
+
+    fn uid(view: crate::ImapMessageView, validity: u32, from: u64, to: u64) -> CoverageDomain {
+        uid_domain(CoverageCoordinate::UidRange(
+            crate::UidWindow::new(view, validity, from, to).expect("ordered window"),
+        ))
+    }
+
     #[test]
     fn a_uid_range_does_not_cross_a_uidvalidity_change() {
-        let old = CoverageDomain {
-            scope: scope(),
-            coordinate: CoverageCoordinate::UidRange(
-                crate::UidWindow::new(1, 1, 100).expect("ordered window"),
-            ),
-            snapshot: SnapshotIdentity::unstable(),
-        };
-        let renumbered = CoverageDomain {
-            scope: scope(),
-            coordinate: CoverageCoordinate::UidRange(
-                crate::UidWindow::new(2, 1, 1000).expect("ordered window"),
-            ),
-            snapshot: SnapshotIdentity::unstable(),
-        };
+        let old = uid(crate::ImapMessageView::Legacy, 1, 1, 100);
+        let renumbered = uid(crate::ImapMessageView::Legacy, 2, 1, 1000);
         assert!(!renumbered.covers(&old));
+        assert!(uid(crate::ImapMessageView::Legacy, 1, 1, 1000).covers(&old));
+    }
+
+    /// RFC 6855 Section 7: a view may hide messages another view shows under
+    /// the same UIDVALIDITY, so a walk in one view proves nothing about a UID
+    /// range observed in another.
+    #[test]
+    fn a_uid_range_does_not_cross_a_message_view_change() {
+        use crate::ImapMessageView::{Accept, Legacy, Rev2};
+        let accept = uid(Accept, 1, 1, 101);
+        assert!(!uid(Legacy, 1, 1, 101).covers(&accept));
+        assert!(!uid(Rev2, 1, 1, 101).covers(&accept));
+        assert!(uid(Accept, 1, 1, 101).covers(&accept));
+    }
+
+    /// Coverage of unknown view joins nothing but a full walk.
+    #[test]
+    fn a_legacy_uid_range_is_covered_only_by_a_full_walk() {
+        let legacy = || {
+            uid_domain(CoverageCoordinate::LegacyUidRange(
+                crate::LegacyUidWindow::new(1, 1, 101).unwrap(),
+            ))
+        };
+        assert!(crate::LegacyUidWindow::new(1, 400, 100).is_none());
+        assert!(!uid(crate::ImapMessageView::Legacy, 1, 1, 101).covers(&legacy()));
+        assert!(!legacy().covers(&legacy()));
+        assert!(!legacy().covers(&uid(crate::ImapMessageView::Legacy, 1, 1, 101)));
+        assert!(CoverageDomain::full(scope()).covers(&legacy()));
     }
 
     #[test]

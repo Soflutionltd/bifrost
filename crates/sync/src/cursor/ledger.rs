@@ -2218,7 +2218,13 @@ impl DebtLedger {
         struct ScopeTargets<'a> {
             oldest_any: Option<WalkGeneration>,
             oldest_time: Option<WalkGeneration>,
-            oldest_uid: HashMap<u32, WalkGeneration>,
+            // Keyed by the UID epoch; `None` is the unknown view of a row
+            // written before views were recorded. A legacy proof never
+            // discharges anything (`ProofIndex`), but it is retained exactly
+            // as long as it was before the view joined the key, so loading an
+            // older ledger changes no retention and loses no generation it
+            // held.
+            oldest_uid: HashMap<(Option<bifrost_types::ImapMessageView>, u32), WalkGeneration>,
             oldest_page: HashMap<&'a [u8], WalkGeneration>,
             oldest_region: HashMap<RegionKey<'a>, WalkGeneration>,
         }
@@ -2245,7 +2251,18 @@ impl DebtLedger {
             match &domain.coordinate {
                 CoverageCoordinate::TimeRange(_) => lower(&mut slot.oldest_time, generation),
                 CoverageCoordinate::UidRange(window) => {
-                    keep_oldest(&mut slot.oldest_uid, window.uid_validity(), generation);
+                    keep_oldest(
+                        &mut slot.oldest_uid,
+                        (Some(window.view()), window.uid_validity()),
+                        generation,
+                    );
+                }
+                CoverageCoordinate::LegacyUidRange(window) => {
+                    keep_oldest(
+                        &mut slot.oldest_uid,
+                        (None, window.uid_validity()),
+                        generation,
+                    );
                 }
                 CoverageCoordinate::PageRange(_) => {
                     if let Some(snapshot) = domain.snapshot.0.as_deref() {
@@ -2279,8 +2296,13 @@ impl DebtLedger {
             match &proof.coordinate {
                 CoverageCoordinate::Full => old_enough(slot.oldest_any),
                 CoverageCoordinate::TimeRange(_) => old_enough(slot.oldest_time),
-                CoverageCoordinate::UidRange(window) => {
-                    old_enough(slot.oldest_uid.get(&window.uid_validity()).copied())
+                CoverageCoordinate::UidRange(window) => old_enough(
+                    slot.oldest_uid
+                        .get(&(Some(window.view()), window.uid_validity()))
+                        .copied(),
+                ),
+                CoverageCoordinate::LegacyUidRange(window) => {
+                    old_enough(slot.oldest_uid.get(&(None, window.uid_validity())).copied())
                 }
                 CoverageCoordinate::PageRange(_) => old_enough(
                     proof
@@ -2873,7 +2895,10 @@ fn domains_may_join(proof: &CoverageDomain, target: &CoverageDomain) -> bool {
     match (&proof.coordinate, &target.coordinate) {
         (CoverageCoordinate::Full, _) => true,
         (CoverageCoordinate::TimeRange(_), CoverageCoordinate::TimeRange(_)) => true,
-        (CoverageCoordinate::UidRange(a), CoverageCoordinate::UidRange(b)) => {
+        (CoverageCoordinate::UidRange(a), CoverageCoordinate::UidRange(b)) => a.same_epoch(*b),
+        // Retention only: a legacy proof is kept beside a legacy target of its
+        // UIDVALIDITY as before, though it discharges nothing.
+        (CoverageCoordinate::LegacyUidRange(a), CoverageCoordinate::LegacyUidRange(b)) => {
             a.uid_validity() == b.uid_validity()
         }
         (CoverageCoordinate::PageRange(_), CoverageCoordinate::PageRange(_)) => {
@@ -2899,7 +2924,10 @@ struct ProofIndex<'a> {
 struct ScopeProofs<'a> {
     newest_full: Option<WalkGeneration>,
     time: IntervalBucket<i128>,
-    uid: HashMap<u32, IntervalBucket<u64>>,
+    // Keyed by the (message view, UIDVALIDITY) epoch. A legacy UID coordinate
+    // of unknown view has no bucket: it neither proves nor is proved by a
+    // UID interval, only by a full walk.
+    uid: HashMap<(bifrost_types::ImapMessageView, u32), IntervalBucket<u64>>,
     page: HashMap<&'a [u8], IntervalBucket<u32>>,
     regions: HashMap<RegionKey<'a>, WalkGeneration>,
 }
@@ -3012,7 +3040,7 @@ impl<'a> ProofIndex<'a> {
                 }
                 CoverageCoordinate::UidRange(window) => {
                     slot.uid
-                        .entry(window.uid_validity())
+                        .entry((window.view(), window.uid_validity()))
                         .or_default()
                         .intervals
                         .push((window.from(), window.to(), generation));
@@ -3060,7 +3088,7 @@ impl<'a> ProofIndex<'a> {
                 .covers(generation, time_key(window.from(), window.to())),
             CoverageCoordinate::UidRange(window) => slot
                 .uid
-                .get(&window.uid_validity())
+                .get(&(window.view(), window.uid_validity()))
                 .is_some_and(|bucket| bucket.covers(generation, (window.from(), window.to()))),
             CoverageCoordinate::PageRange(window) => target
                 .snapshot
@@ -5670,10 +5698,18 @@ mod tests {
 
         let generation = crate::cursor::WalkGeneration::for_test;
         let calendar = CursorScope::Type(ObjectType::CalendarEvent);
-        let uid = |scope: CursorScope, validity: u32| CoverageDomain {
+        use bifrost_types::ImapMessageView::{Accept, Rev2};
+        let uid = |scope: CursorScope, view, validity: u32| CoverageDomain {
             scope,
             coordinate: CoverageCoordinate::UidRange(
-                UidWindow::new(validity, 10, 20).expect("window"),
+                UidWindow::new(view, validity, 10, 20).expect("window"),
+            ),
+            snapshot: SnapshotIdentity::unstable(),
+        };
+        let legacy = |scope: CursorScope, uid_validity: u32| CoverageDomain {
+            scope,
+            coordinate: CoverageCoordinate::LegacyUidRange(
+                bifrost_types::LegacyUidWindow::new(uid_validity, 10, 20).expect("window"),
             ),
             snapshot: SnapshotIdentity::unstable(),
         };
@@ -5694,9 +5730,12 @@ mod tests {
             CoverageDomain::full(calendar.clone()),
             time(scope()),
             time(calendar.clone()),
-            uid(scope(), 1),
-            uid(scope(), 2),
-            uid(calendar.clone(), 1),
+            uid(scope(), Accept, 1),
+            uid(scope(), Accept, 2),
+            uid(scope(), Rev2, 1),
+            uid(calendar.clone(), Accept, 1),
+            legacy(scope(), 1),
+            legacy(scope(), 2),
             page(scope(), Some(b"snap-a")),
             page(scope(), Some(b"snap-b")),
             page(scope(), None),
@@ -5867,10 +5906,24 @@ mod tests {
                 unstable(),
             )
         };
-        let uid = |scope: CursorScope, validity, from, to| {
+        use bifrost_types::ImapMessageView::{Accept, Legacy};
+        let viewed = |scope: CursorScope, view, validity, from, to| {
             domain(
                 scope,
-                CoverageCoordinate::UidRange(UidWindow::new(validity, from, to).expect("window")),
+                CoverageCoordinate::UidRange(
+                    UidWindow::new(view, validity, from, to).expect("window"),
+                ),
+                unstable(),
+            )
+        };
+        let uid =
+            |scope: CursorScope, validity, from, to| viewed(scope, Accept, validity, from, to);
+        let legacy = |scope: CursorScope, uid_validity, from, to| {
+            domain(
+                scope,
+                CoverageCoordinate::LegacyUidRange(
+                    bifrost_types::LegacyUidWindow::new(uid_validity, from, to).expect("window"),
+                ),
                 unstable(),
             )
         };
@@ -5906,6 +5959,10 @@ mod tests {
             (generation(6), uid(scope(), 1, 20, 30)),
             (generation(6), uid(scope(), 2, 20, 30)),
             (generation(8), uid(scope(), 1, 15, 15)),
+            // Another view, and unknown view, over the same UIDVALIDITY and
+            // bounds: neither may prove an Accept target.
+            (generation(7), viewed(scope(), Legacy, 1, 0, 40)),
+            (generation(7), legacy(scope(), 1, 0, 40)),
             (generation(4), page(scope(), Some(b"a"), 0, 5)),
             (generation(6), page(scope(), Some(b"a"), 5, 9)),
             (generation(6), page(scope(), Some(b"b"), 0, 9)),
@@ -5931,6 +5988,8 @@ mod tests {
             uid(scope(), 1, 15, 15),
             uid(scope(), 2, 10, 30),
             uid(scope(), 3, 20, 30),
+            viewed(scope(), Legacy, 1, 5, 35),
+            legacy(scope(), 1, 5, 35),
             page(scope(), Some(b"a"), 0, 9),
             page(scope(), Some(b"a"), 3, 3),
             page(scope(), Some(b"b"), 1, 8),
@@ -5957,6 +6016,15 @@ mod tests {
             outcomes.iter().all(|count| *count > 0),
             "the workload must exercise both outcomes: {outcomes:?}"
         );
+        // Pinned directly, not only against the scan, which shares the
+        // epoch rule: past the full proof's generation, the Legacy-view and
+        // unknown-view proofs over [0, 40) leave an Accept debt open, a
+        // Legacy-view proof clears a Legacy-view debt, and an unknown-view
+        // debt stays open.
+        assert!(!index.covers(generation(5), &uid(scope(), 1, 10, 30)));
+        assert!(index.covers(generation(5), &viewed(scope(), Legacy, 1, 5, 35)));
+        assert!(!index.covers(generation(5), &legacy(scope(), 1, 5, 35)));
+        assert!(index.covers(generation(3), &legacy(scope(), 1, 5, 35)));
     }
 
     #[test]

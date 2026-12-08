@@ -56,7 +56,7 @@ pub enum InventoryPartition {
     Full,
     /// Half-open Unix epoch-second window.
     Time(crate::TimeWindow),
-    /// Half-open UID window carrying its UIDVALIDITY epoch.
+    /// Half-open UID window carrying its (message view, UIDVALIDITY) epoch.
     Uid(crate::UidWindow),
     /// Half-open positional page window.
     Page(crate::PageWindow),
@@ -78,6 +78,7 @@ impl InventoryPartition {
                 to: window.to(),
             },
             Self::Uid(window) => InventoryKey::Uid {
+                view: window.view(),
                 uid_validity: window.uid_validity(),
                 from: window.from(),
                 to: window.to(),
@@ -105,8 +106,12 @@ pub enum InventoryPartitioning {
     /// folder open; the engine falls back to `Full` when it is absent.
     // This is an inclusive maximum hint, not a requested window: retaining u32
     // reflects actual UID values, while UidWindow needs u64 for the exclusive end.
+    // The view is the one the account's sessions are in: a window planned from
+    // it is refused by an account of another view, and its coverage never
+    // proves a range observed in another view.
     UidRange {
         max_uid: Option<u32>,
+        view: crate::ImapMessageView,
         uid_validity: u32,
     },
     /// Account can honor `InventoryPartition::Page` ranges. `total`

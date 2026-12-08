@@ -456,7 +456,7 @@ async fn imap_mechanical_stale_wire_partition_skips_selection() {
     let events = account
         .inventory_partition_stream(
             scope.clone(),
-            InventoryPartition::Uid(UidWindow::new(10, 1, 3).unwrap()),
+            InventoryPartition::Uid(UidWindow::new(account.wire_view(), 10, 1, 3).unwrap()),
         )
         .collect::<Vec<_>>()
         .await;

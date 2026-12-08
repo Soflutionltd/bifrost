@@ -276,11 +276,33 @@ fn exhaustive_ledger() -> DebtLedger {
         &InventoryCoverageReport::degraded(
             domain(
                 CoverageCoordinate::UidRange(
-                    bifrost_types::UidWindow::new(9, 100, 400).expect("ordered window"),
+                    bifrost_types::UidWindow::new(
+                        bifrost_types::ImapMessageView::Rev2,
+                        9,
+                        100,
+                        400,
+                    )
+                    .expect("ordered window"),
                 ),
                 SnapshotIdentity(Some(b"snap-uid".to_vec())),
             ),
             vec![object("retrying-object")],
+        ),
+        walk_generation(7),
+        1_000,
+    );
+
+    // A UID domain of unknown view, as a row written before views were
+    // recorded decodes.
+    ledger.ingest(
+        &InventoryCoverageReport::degraded(
+            domain(
+                CoverageCoordinate::LegacyUidRange(
+                    bifrost_types::LegacyUidWindow::new(9, 100, 400).expect("window"),
+                ),
+                SnapshotIdentity::unstable(),
+            ),
+            vec![object("legacy-uid-object")],
         ),
         walk_generation(7),
         1_000,

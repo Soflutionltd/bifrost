@@ -17,7 +17,9 @@
 
 use std::time::Duration;
 
-use bifrost_types::{InventoryPartition, PageWindow, Partition, TimeWindow, UidWindow};
+use bifrost_types::{
+    ImapMessageView, InventoryPartition, PageWindow, Partition, TimeWindow, UidWindow,
+};
 use jiff::{SignedDuration, Timestamp};
 
 /// Default time-window boundaries, measured back from the planning
@@ -77,12 +79,17 @@ fn time_window(from: Timestamp, to: Timestamp) -> InventoryPartition {
 }
 
 /// Plan newest-first half-open UID windows `[from, to)` of `chunk` UIDs
-/// covering `1..=max_uid` in epoch `uid_validity`. Ends are `u64` so the
-/// exclusive end of `u32::MAX` is representable. Empty when `max_uid` or
-/// `chunk` is zero; the scope walk turns an empty fixed plan into one
+/// covering `1..=max_uid` in the epoch (`view`, `uid_validity`). Ends are `u64`
+/// so the exclusive end of `u32::MAX` is representable. Empty when `max_uid`
+/// or `chunk` is zero; the scope walk turns an empty fixed plan into one
 /// `Full` request rather than trusting a zero hint.
 #[must_use]
-pub fn uid_windows(chunk: u32, max_uid: u32, uid_validity: u32) -> Vec<InventoryPartition> {
+pub fn uid_windows(
+    chunk: u32,
+    max_uid: u32,
+    view: ImapMessageView,
+    uid_validity: u32,
+) -> Vec<InventoryPartition> {
     if max_uid == 0 || chunk == 0 {
         return Vec::new();
     }
@@ -92,7 +99,7 @@ pub fn uid_windows(chunk: u32, max_uid: u32, uid_validity: u32) -> Vec<Inventory
     while to > 1 {
         let from = to.saturating_sub(chunk).max(1);
         partitions.push(InventoryPartition::Uid(
-            UidWindow::new(uid_validity, from, to).expect("ordered window"),
+            UidWindow::new(view, uid_validity, from, to).expect("ordered window"),
         ));
         if from == 1 {
             break;
@@ -225,8 +232,10 @@ mod tests {
     }
 
     fn uid(from: u64, to: u64) -> InventoryPartition {
-        InventoryPartition::Uid(UidWindow::new(1, from, to).unwrap())
+        InventoryPartition::Uid(UidWindow::new(VIEW, 1, from, to).unwrap())
     }
+
+    const VIEW: ImapMessageView = ImapMessageView::Accept;
 
     fn page(from: u32, to: u32) -> InventoryPartition {
         InventoryPartition::Page(PageWindow::new(from, to).unwrap())
@@ -279,14 +288,14 @@ mod tests {
     #[test]
     fn uid_range_chunks_newest_first() {
         assert_eq!(
-            uid_windows(1000, 2500, 1),
+            uid_windows(1000, 2500, VIEW, 1),
             vec![uid(1501, 2501), uid(501, 1501), uid(1, 501)]
         );
     }
 
     #[test]
     fn uid_windows_reach_the_top_of_the_uid_space() {
-        let plan = uid_windows(u32::MAX, u32::MAX, 1);
+        let plan = uid_windows(u32::MAX, u32::MAX, VIEW, 1);
         assert_eq!(plan, vec![uid(1, u64::from(u32::MAX) + 1)]);
     }
 
@@ -308,7 +317,10 @@ mod tests {
             partition_key(&page(25, 50)),
             Partition(b"page:25:50".to_vec())
         );
-        assert_eq!(partition_key(&uid(7, 9)), Partition(b"uid:1:7:9".to_vec()));
+        assert_eq!(
+            partition_key(&uid(7, 9)),
+            Partition(b"uid:v3:1:7:9".to_vec())
+        );
         assert_eq!(
             partition_key(&InventoryPartition::Time(
                 TimeWindow::new(None, Some(123)).expect("ordered window")
@@ -320,7 +332,7 @@ mod tests {
             InventoryPartition::Time(TimeWindow::new(None, None).unwrap()),
             InventoryPartition::Time(TimeWindow::new(Some(-456), None).unwrap()),
             InventoryPartition::Time(TimeWindow::new(Some(-456), Some(123)).unwrap()),
-            InventoryPartition::Uid(UidWindow::new(99, 1, u64::from(u32::MAX) + 1).unwrap()),
+            InventoryPartition::Uid(UidWindow::new(VIEW, 99, 1, u64::from(u32::MAX) + 1).unwrap()),
             InventoryPartition::Page(PageWindow::new(0, u32::MAX).unwrap()),
         ] {
             let key = partition_key(&partition);
@@ -356,8 +368,8 @@ mod tests {
 
     #[test]
     fn empty_inputs_yield_empty_plan() {
-        assert!(uid_windows(100, 0, 1).is_empty());
-        assert!(uid_windows(0, 100, 1).is_empty());
+        assert!(uid_windows(100, 0, VIEW, 1).is_empty());
+        assert!(uid_windows(0, 100, VIEW, 1).is_empty());
         assert!(page_windows(50, 0).is_empty());
         assert!(page_windows(0, 50).is_empty());
     }

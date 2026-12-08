@@ -163,7 +163,13 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 30 adds a counted table of scopes armed for live exposure.
 // Version 31 adds the InventorySighting rebaseline reason tag (7).
 // Version 32 adds the counted directive restart intent table before optional reasons.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 32;
+// Version 33 adopts shared vocabulary version 33: UID coverage coordinates are
+// written under tag 5 with the IMAP message view. Tag 2, the viewless form of
+// every older row, still reads, as coverage of unknown view that only a full
+// walk discharges and that never discharges anything.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 33;
+const _: () =
+    assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VIEWED_UID_RANGE_VERSION);
 const RESTART_INTENT_VERSION: u32 = 32;
 const INVENTORY_SIGHTING_VERSION: u32 = 31;
 const LIVE_EXPOSURE_VERSION: u32 = 30;

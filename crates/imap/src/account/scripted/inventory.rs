@@ -747,7 +747,8 @@ async fn partition_inventory(epoch: u32, sticky: bool, uidnext: bool, fail: bool
         known_uids: crate::account::UidSet::from_numbers([1, 99]),
     };
     account.folders.set_cursor(&folder, prior.clone());
-    let partition = InventoryPartition::Uid(UidWindow::new(epoch, 90, 100).unwrap());
+    let partition =
+        InventoryPartition::Uid(UidWindow::new(account.wire_view(), epoch, 90, 100).unwrap());
     let domain = CoverageDomain::for_partition(scope.clone(), &partition);
     let script = tokio::spawn(async move {
         let select = read_line(&mut server).await;
@@ -810,6 +811,7 @@ async fn partition_inventory(epoch: u32, sticky: bool, uidnext: bool, fail: bool
         if sticky && uidnext {
             InventoryPartitioning::UidRange {
                 max_uid: Some(100),
+                view: account.wire_view(),
                 uid_validity: 5,
             }
         } else {
@@ -858,7 +860,7 @@ async fn inventory_partition_empty_windows_validate_epoch_without_fetch() {
         let events = account
             .inventory_partition_stream(
                 scope.clone(),
-                InventoryPartition::Uid(UidWindow::new(5, from, to).unwrap()),
+                InventoryPartition::Uid(UidWindow::new(account.wire_view(), 5, from, to).unwrap()),
             )
             .collect::<Vec<_>>()
             .await;
@@ -873,10 +875,55 @@ async fn inventory_partition_empty_windows_validate_epoch_without_fetch() {
             account.inventory_partitioning(&scope),
             bifrost_types::InventoryPartitioning::UidRange {
                 max_uid: Some(0),
+                view: account.wire_view(),
                 uid_validity: 5
             }
         );
     }
+}
+
+/// A UID window planned in another message view is refused before any wire
+/// command, as a folder-scoped restart: under one UIDVALIDITY a view may hide
+/// mail another view shows (RFC 6855 Section 7), so running it here could
+/// complete its range while omitting messages the planning view saw.
+#[tokio::test]
+async fn inventory_partition_of_another_view_is_refused_before_select() {
+    use bifrost_types::{ImapMessageView, InventoryPartition, UidWindow};
+    let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    // No server: a walk that reached the wire would fail with a transport
+    // error, not the restart asserted below.
+    drop(server);
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let own = account.wire_view();
+    let other = [
+        ImapMessageView::Legacy,
+        ImapMessageView::Rev2,
+        ImapMessageView::Accept,
+    ]
+    .into_iter()
+    .find(|view| *view != own)
+    .unwrap();
+    let scope = crate::account::folder_scope(&crate::types::MailboxName::new("INBOX").unwrap());
+    let events = account
+        .inventory_partition_stream(
+            scope.clone(),
+            InventoryPartition::Uid(UidWindow::new(other, 5, 1, 100).unwrap()),
+        )
+        .collect::<Vec<_>>()
+        .await;
+    let [InventoryEvent::Terminated(error)] = events.as_slice() else {
+        panic!("expected one refusal, got {events:?}");
+    };
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::SyncState(
+            bifrost_types::SyncStateErrorKind::CursorInvalid
+        )
+    );
+    assert_eq!(
+        error.scope(),
+        Some(&bifrost_types::ErrorScope::Cursor(scope))
+    );
 }
 
 /// A non-sticky walk's baseline comes from `UID SEARCH ALL`; an ESEARCH
