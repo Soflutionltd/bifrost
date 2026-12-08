@@ -113,13 +113,12 @@ angle brackets inside quoted strings and nested comments. The free function
 scanner and retains a trimmed bare-value fallback when there is no structural
 opening angle bracket. Empty or unfinished structural brackets do not become
 bare identifiers. For outbound correlation, `HeaderMap::submission_message_id`
-selects the first structural ID and returns an error if any Message-ID field
-contains invalid UTF-8. This keeps the tolerant display decoding out of
-submission receipts. `HeaderMap::bare_message_id` is the repair door for a
-sender finalizing a draft: the identifier of a lone Message-ID field written
-without angle brackets, only when it is `dot-atom-text@dot-atom-text` and
-the only Message-ID field; two fields or an obsolete or literal form give
-`None`, so a repair never picks a winner.
+returns the structural ID when all recognized IDs agree. It checks every
+structural token and any field containing a bare `dot-atom-text@dot-atom-text`
+value for conflicts, and refuses invalid UTF-8 in any Message-ID field.
+`HeaderMap::bare_message_id` returns a bare dot-atom ID when it is the only
+Message-ID field. Draft finalization can wrap it in brackets, and raw sends
+can correlate to it while preserving its spelling on the wire.
 
 ## Submission envelope
 
@@ -253,9 +252,14 @@ Otherwise, and whenever the declared type does not parse, lacks that framing,
 or cannot be written beside its `name` within 998 octets, the part goes as
 `application/octet-stream`, base64, filename kept: a user forwarding a
 saved message expects the recipient to get the same file, which neither a
-refused send nor base64 `message/rfc822` delivers. Payloads stay 7bit-clean;
-header sections need not: the header writer keeps an internationalized
-Content-ID raw (RFC 6532), and a child's header section is octets of its
+refused send nor base64 `message/rfc822` delivers. An attachment Content-ID
+must be one unbracketed RFC 5322 identifier with the RFC 6532 UTF-8
+extensions. A single dot-atom such as `logo` is also accepted and kept
+verbatim so a forwarded image still matches its existing `cid:` URL.
+The renderer adds angle brackets. Missing IDs emit no field, and supplied
+values outside the accepted grammar fail as `Request(Malformed)`.
+Payloads stay 7bit-clean. The header writer keeps an internationalized
+Content-ID raw, and a child's header section is octets of its
 parent's body, so a multipart wrapper with such a descendant declares
 `Content-Transfer-Encoding: 8bit` while the child keeps its own label. Refusing
 the identifier would fail a forward of an inline image the sender gave an
@@ -409,9 +413,14 @@ means what a receiver walks on the wire: multipart parts and identity-encoded
 `message/rfc822`, `message/global` and `message/global-headers` bodies; an
 encoded `message/*` part is opaque. It is bounded in depth and entity count
 and returns `Unclassifiable` past the bound rather than a partial answer, since
-an unread part could hide an all-ASCII binary declaration. bifrost-smtp runs it
-on every send path; reference/smtp.md "Requirements read off the message
-bytes" states the transport rule.
+an unread part could hide an all-ASCII binary declaration.
+
+On every send path bifrost-smtp uses `validate_wire_message`, which shares
+that scan and also checks exposed header sections for UTF-8 and valid text
+framing. It checks the entire serialized message for NUL, bare CR or LF
+and lines over 998 octets when neither its MIME requirements nor the
+explicit transport option select BINARYMIME. See "Requirements read off the
+message bytes" in reference/smtp.md.
 
 The scan classifies the union of every structure a receiver could read an
 entity as, since a reading it skipped could hide a `binary` declaration and

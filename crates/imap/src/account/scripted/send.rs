@@ -406,6 +406,27 @@ async fn send_raw_message_transmits_as_given_and_files_the_verbatim_original() {
     ));
 }
 
+#[tokio::test]
+async fn send_raw_message_with_a_bare_message_id_correlates_without_rewriting() {
+    const RAW: &str =
+        "From: user@example.com\r\nTo: a@example.com\r\nMessage-ID: r1@example.com\r\n\r\nbody\r\n";
+    let sent = send_through_peers(
+        SendCall::Raw {
+            raw: RAW,
+            wire: RAW,
+            mail_from: "user@example.com",
+            save_to_sent: Some(true),
+        },
+        &[("a@example.com", "250 recipient\r\n")],
+        false,
+        SentPeer::Reply("OK filed"),
+    )
+    .await;
+    let receipt = sent.outcome.expect("sent");
+    assert_eq!(sent.appended.unwrap(), RAW.as_bytes());
+    assert_eq!(receipt.id, correlation("imapmsgid1:r1@example.com"));
+}
+
 /// Raw bytes carrying no Message-ID are sent and filed as given, never
 /// given one, so the receipt's token is a local one promising no Message-ID
 /// rather than `imapmsgid1:` naming an id no copy holds. Each send's token

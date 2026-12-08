@@ -166,18 +166,19 @@ for the same scope, including a later per-folder refusal, appear once. Any gap
 suppresses `estimated_total`: an enterprise user must see incomplete search
 coverage rather than an apparently complete answer.
 
-Both search surfaces quarantine per-folder permission denial, scope revocation
-and mailbox disappearance in `Page::skipped_scopes`, retaining the classified
-error and folder cursor scope. Runtime folder skips travel forward in the bound cursor, deduplicated by
-scope with discovery skips on every later page, including the final page.
-The cursor retains folder identity and the error classification; provider
-support diagnostics remain on the page that observed the failure. An enterprise
-user reading only the final page must still see incomplete coverage.
-Healthy folders continue; a skipped folder is
-not evidence of zero matches, and an incomplete walk has no estimated total.
-Connection checkout (including authentication), transport, query,
-unsupported-command, protocol and cursor epoch failures still fail the call. An enterprise user expects a revoked share not to
-hide healthy mail, while a disconnected or invalid search must visibly fail.
+Both search surfaces record per-folder permission denial, scope revocation,
+mailbox disappearance and incomplete search replies in `Page::skipped_scopes`.
+A `Protocol(MissingField)` during search execution includes a FETCH that
+answered a UID without its requested BODYSTRUCTURE or a negated attachment
+criterion whose ESEARCH reply cannot establish membership. Healthy folders
+continue. An enterprise user expects to find healthy mail and see which
+folders could not be searched. Runtime skips retain the folder cursor scope
+and error classification on every later page, including the final page,
+deduplicated by scope with discovery gaps. Provider support diagnostics stay
+on the page that observed the failure. An incomplete walk has no estimated
+total. Checkout and authentication, missing selection data, transport, query,
+unsupported commands, framing and cursor epoch failures still fail the call
+so the user can see why the search stopped.
 Canonical validated names retain their existing string ids; literal names
 beginning with the reserved prefix and control-bearing names are escaped too. Scope routing, grouping, command-response correlation, push admission
 and error/throttle keys use this same identity. LIST-STATUS pairs duplicate
@@ -246,7 +247,7 @@ Literal-free pipeline batches coalesce their chunk handles into one unsegmented 
 
 ESEARCH `ALL` sets are normalized before expansion into the flat compatibility `SearchResult`. Parsed sequence bounds retain `*` as `SeqBound::Star`, distinct from the legal numeric UID `4294967295`; `*` is refused wherever it appears because its concrete value is unknowable from the response. Legal numeric maximum values can therefore be expanded normally. Legal overlap or repetition is sorted and merged, so both the 1e6 safety cap and the expanded ids count each UID once. An expansion that cannot be completed is `ResultLimit::SearchTruncated`, never a partial list presented as complete, and the solicited ESEARCH stays consumed by the command rather than being republished as an asynchronous event.
 
-**SEARCH membership.** The ESEARCH decoder skips result options it does not model (`PARTIAL`, which names matches, and any unknown key) and the search consumer records the skip on the `SearchResult`. Its matches are private; a reader picks one of two doors. `into_membership` is for every reader whose omission is an action: the Basic, CONDSTORE and QRESYNC `UID SEARCH ALL` diffs (an omitted UID is published `Removed`), the inventory and Held-poll membership search (a baseline missing a live message), `list_uids` windows (a skipped listing range), native thread member resolution (a conversation member left untouched by an action reported done), the `UID SEARCH DELETED` check before plain `EXPUNGE` (an omitted foreign `\Deleted` UID would authorize expunging foreign mail) and the hydration absence probe. It refuses a flagged answer with `ProviderFailure::Missing`, even beside an `ALL`: every membership search is a plain `UID SEARCH` with no `RETURN` options, so an unrequested one is the server answering a different question and may carry the very matches whose omission would read as absence. The reply completed with sound framing, so the connection stays usable; a cursor does not advance and the failure is visible. An enterprise user would rather see a folder fail against a server that does this than see mail silently vanish. `into_best_effort_ids` is for user and criteria searches, whose results drive no removal, baseline or expunge, and ignores such options as RFC 4466 extension data is meant to be; an omission there costs only a missing result. The one exception is the attachment search, which evaluates `NOT` as a complement relative to its universe: there an omitted match under an odd number of local `NOT`s would surface as a hit the filter excludes, so a criteria leaf at negative parity (combined across every occurrence of the same leaf before the command is issued) is read through `into_membership` and a flagged answer fails the search. The universe and every positive leaf stay best-effort, since `AND`, `OR` and the universe restriction are monotone and an omission there can only hide a hit. An enterprise user would rather see the search fail than be shown mail the filter rules out.
+**SEARCH membership.** The ESEARCH decoder skips result options it does not model (`PARTIAL`, which names matches, and any unknown key) and the search consumer records the skip on the `SearchResult`. Its matches are private; a reader picks one of two doors. `into_membership` is for every reader whose omission is an action: the Basic, CONDSTORE and QRESYNC `UID SEARCH ALL` diffs (an omitted UID is published `Removed`), the inventory and Held-poll membership search (a baseline missing a live message), `list_uids` windows (a skipped listing range), native thread member resolution (a conversation member left untouched by an action reported done), the `UID SEARCH DELETED` check before plain `EXPUNGE` (an omitted foreign `\Deleted` UID would authorize expunging foreign mail) and the hydration absence probe. It refuses a flagged answer with `ProviderFailure::Missing`, even beside an `ALL`: every membership search is a plain `UID SEARCH` with no `RETURN` options, so an unrequested one is the server answering a different question and may carry the very matches whose omission would read as absence. The reply completed with sound framing, so the connection stays usable; a cursor does not advance and the failure is visible. An enterprise user would rather see a folder fail against a server that does this than see mail silently vanish. `into_best_effort_ids` is for user and criteria searches, whose results drive no removal, baseline or expunge, and ignores such options as RFC 4466 extension data is meant to be; an omission there costs only a missing result. The one exception is the attachment search, which evaluates `NOT` as a complement relative to its universe: there an omitted match under an odd number of local `NOT`s would surface as a hit the filter excludes, so a criteria leaf at negative parity (combined across every occurrence of the same leaf before the command is issued) is read through `into_membership` and a flagged answer leaves that folder visibly skipped. The universe and every positive leaf stay best-effort, since `AND`, `OR` and the universe restriction are monotone and an omission there can only hide a hit. An enterprise user expects incomplete coverage to be visible and results to respect the filter.
 
 APPEND and MULTIAPPEND are `Command::Append { mailbox, messages, multi }`, encoded, validated and sent by the driver from live protocol state when the command reaches the head of the queue, exactly like every other command (see "One command path"). The handle (`ImapConnection::append` / `append_message` / `multi_append`) does only the client-side APPENDLIMIT check, then submits `AppendOne` / `AppendMany` requests with their paired `AppendConsumer` / `MultiAppendConsumer`; it makes no wire decision. That is the invariant: an earlier design built the bytes handle-side and queued them, which froze the mailbox encoding (modified UTF-7 versus UTF-8), the RFC 6855 `UTF8 (` wrapper, the RFC 7888 `+` markers and literal8 eligibility while the command sat behind another one. APPEND uses the driver's tag generator like every command. APPEND is not pipelinable (`CommandKind::pipelinable`): a batch does not run its APPENDLIMIT preflight, and the batch router does not hand an untagged `* OK [APPENDUID ...]` to an APPEND consumer that a head consumer claims first.
 
@@ -1905,12 +1906,14 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   shared address-list parsing (quoted-pairs and RFC 2047 display names) and
   `HeaderMap::submission_message_id`. `HeaderMap::submission_envelope` validates From,
   Sender, To, Cc, and Bcc; any rejected item returns `Request(Malformed)` before
-  SMTP submission. A Message-ID field containing invalid UTF-8 also returns
-  `Request(Malformed)` before SMTP submission, so a sender can correct the
-  field and the receipt never reports a display-decoded ID. Repeated recipient
-  headers retain wire order. Only a structural (angle-bracketed) Message-ID
-  is reported for correlation; parsing never mints one, since an id the
-  submitted bytes do not carry correlates with nothing. A single From wins over
+  SMTP submission. Raw and draft sends also return `Request(Malformed)` for
+  invalid UTF-8 in a Message-ID field or for distinct IDs found in or across
+  fields, including bare dot-atom values. Repeated structural IDs that agree
+  keep their identity. An Outlook user expects the receipt, Sent copy and
+  replies to refer to the same message, so a sender must correct competing
+  IDs before SMTP. Repeated recipient headers retain wire order. Correlation
+  uses the structural ID or a lone bare dot-atom ID, whose spelling is
+  kept in raw sends. A single From wins over
   Sender so a shared mailbox receives its own bounces; without From, Sender
   wins, then the configured default. Multiple authors require a single Sender
   and use it as the reverse path. Header decoding does not rewrite the transmitted draft bytes; only
@@ -1955,7 +1958,8 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   and `draft_send` is `SubmissionRef::Message` of the APPENDUID-derived id from
   the Sent APPEND when UIDPLUS yields one, else `SubmissionRef::Correlation` of
   `imapmsgid1:<id>` when the submitted bytes carry that structural
-  `Message-ID`, else `imaplocal1:<fresh>`, a local token unique to the send
+  `Message-ID` or a lone bare dot-atom ID, else `imaplocal1:<fresh>`, a local
+  token unique to the send
   that matches no message (a raw send without an id, which is never given
   one, or a DKIM-signed draft without one). Neither names an addressable IMAP
   object or is an `ObjectId`, and a relay may still add or replace the id. `Ok` means SMTP accepted
@@ -2133,6 +2137,14 @@ Output ordering is therefore input-window order, then folder display-name order 
 - `message::message_hydrate` picks its answer by the canonical id rather than by position, and a UID the tagged OK never answered for (its UIDVALIDITY already matched, so the UID is a live name in this epoch) is `NotFound(Message)` with `Acknowledged` evidence - the message was expunged between the caller learning the id and the FETCH - not the caller's malformed request. Beside a UID-less row the same membership probe decides first; a probed member that still exists fails the whole `hydrate_decoded` call (single-message and thread hydration alike) with `Protocol(MissingField)`, since neither result has a lane for one unhydratable member and omitting it would report a live message as expunged.
 - `Projection::Preview` and `Projection::TextOnly` both ask for `BODY.PEEK[]` (whole message, not the TEXT section) - preview bounded to a prefix, text-only unbounded. `BODY[TEXT]` is never requested by either: the hydrated value is raw MIME the consumer parses, and the TEXT section of a multipart message is boundaries and base64 with no headers to decode them by. `get.rs` and `message.rs` use the same 64 KiB preview floor (`hydration::PREVIEW_FETCH_BYTES`), raised to the caller's limit when that is larger.
 - A projection that asks for a body section runs through `uid_fetch_limited` under `HYDRATION_FETCH_BUDGET` (256 MiB per batch); metadata and flag projections keep the unbudgeted `uid_fetch`, being bounded by their own response shape. The budget is a guard against a corrupt or adversarial server, not a per-message limit: crossing the retained-object estimate surfaces as `ResultLimit::Fetch` after the tagged completion. A literal declaration above the remaining budget instead fails before payload accumulation with `ResultLimit::FetchLiteral` and retires the connection.
+- PIM `Preview`, `Full` and `FullWithBlobs` require the requested body
+  bytes after FETCH rows are merged. Omitted or NIL payloads fail the message
+  or thread call with folder-scoped `Protocol(MissingField)`. A thread fails
+  if any returned member lacks its requested body. An enterprise user opening
+  mail expects an error when content could not be fetched, since an empty
+  body and attachment list would look like the original message. Explicit
+  empty payloads are accepted. PIM `Headers` requests no body, and missing
+  FLAGS remain tolerated for PIM reads.
 - Full and preview hydration parse the fetched RFC 5322 source through
   `bifrost-mime`. Full exposes text and HTML plus attachment metadata;
   `FullWithBlobs` carries decoded attachment bytes inline because IMAP has no

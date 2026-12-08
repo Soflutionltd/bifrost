@@ -7,7 +7,7 @@ use bifrost_types::{AccountError, AccountOperation};
 pub(super) struct ParsedDraft {
     pub(super) envelope: bifrost_mime::SubmissionEnvelope,
     pub(super) body: Vec<u8>,
-    /// The structural `Message-ID` the submitted bytes carry, if any. Never
+    /// The unambiguous `Message-ID` the submitted bytes carry, if any. Never
     /// minted here: an id the bytes do not carry correlates with nothing.
     pub(super) message_id: Option<String>,
 }
@@ -15,7 +15,7 @@ pub(super) struct ParsedDraft {
 /// Parse a saved draft's RFC 5322 headers into a submission envelope and
 /// strip the `Bcc:` header from the transmitted body. To/Cc/Bcc become
 /// the recipient set; shared header resolution chooses the reverse path. The
-/// message's own structural `Message-ID` is reported for correlation.
+/// message's own unambiguous `Message-ID` is reported for correlation.
 pub(super) fn parse_draft_for_submission(
     raw: &[u8],
     default_from: &bifrost_types::Address,
@@ -28,6 +28,12 @@ pub(super) fn parse_draft_for_submission(
     let header_block = split.header;
 
     let headers = bifrost_mime::HeaderMap::parse(header_block);
+    // A reader may already use a lone bare ID for threading. Correlate to
+    // that identity while preserving the original spelling in raw bytes.
+    let message_id = headers
+        .submission_message_id()
+        .map_err(|detail| pim_malformed(op, detail))?
+        .or_else(|| headers.bare_message_id());
 
     // Raw send is resend-aware: recognized `Resent-*` fields in caller-
     // prepared bytes are a request to submit a resend, routed from the
@@ -52,14 +58,13 @@ pub(super) fn parse_draft_for_submission(
             {
                 return Err(pim_malformed(op, "a read receipt carries resent fields"));
             }
-            return finish(
-                headers.submission_message_id(),
-                op,
+            return Ok(finish(
+                message_id,
                 header_block,
                 split.body,
                 Some(from),
                 recipients,
-            );
+            ));
         }
     }
 
@@ -84,32 +89,27 @@ pub(super) fn parse_draft_for_submission(
         }
     };
 
-    finish(
-        headers.submission_message_id(),
-        op,
+    Ok(finish(
+        message_id,
         header_block,
         split.body,
         from,
         recipients,
-    )
+    ))
 }
 
 fn finish(
-    message_id: Result<Option<&str>, &'static str>,
-    op: AccountOperation,
+    message_id: Option<&str>,
     header_block: &[u8],
     body: &[u8],
     from: Option<bifrost_types::Address>,
     recipients: Vec<bifrost_types::Address>,
-) -> Result<ParsedDraft, AccountError> {
-    let message_id = message_id
-        .map_err(|detail| pim_malformed(op, detail))?
-        .map(str::to_owned);
-    Ok(ParsedDraft {
+) -> ParsedDraft {
+    ParsedDraft {
         envelope: bifrost_mime::SubmissionEnvelope { from, recipients },
         body: strip_bcc_header(header_block, body),
-        message_id,
-    })
+        message_id: message_id.map(str::to_owned),
+    }
 }
 
 /// Reassemble the message bytes with every field that names a blind
@@ -387,7 +387,7 @@ fn header_name_is(line: &[u8], name: &[u8]) -> bool {
 ///
 /// `Request(Malformed)` when the header block opens with a continuation
 /// line (inserting a field in front would absorb it into the new `Date`),
-/// a malformed header line, or a `Message-ID` field holding invalid UTF-8.
+/// a malformed header line, competing IDs, or invalid UTF-8 in a `Message-ID` field.
 pub(super) fn finalize_draft(
     raw: &[u8],
     now: jiff::Timestamp,

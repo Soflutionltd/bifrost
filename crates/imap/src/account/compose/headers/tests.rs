@@ -240,12 +240,12 @@ fn submission_rejects_message_id_with_invalid_utf8() {
 }
 
 /// Parsing reports only an id the bytes carry: one it minted would name a
-/// Message-ID no copy of the message holds. A bare value is not structural.
+/// Message-ID no copy of the message holds.
 #[test]
 fn parsing_never_mints_a_message_id() {
     for raw in [
         &b"From: shared@example.test\r\nSender: delegate@example.test\r\nTo: target@example.test\r\n\r\nbody"[..],
-        b"To: target@example.test\r\nMessage-ID: bare@example.test\r\n\r\nbody",
+        b"To: target@example.test\r\nMessage-ID: malformed\r\n\r\nbody",
     ] {
         let parsed =
             parse_draft_for_submission(raw, &Address::bare("default@example.test"), AccountOperation::Send)
@@ -418,7 +418,7 @@ fn finalize_mints_from_the_single_author_else_the_account_default() {
 }
 
 /// A lone bare id is wrapped and kept, since a reader may have recorded
-/// it; an unusable one, or two bare ones, is replaced whole, folds included.
+/// it. An unusable one is replaced whole, folds included.
 #[test]
 fn finalize_repairs_a_bare_message_id_and_replaces_an_unusable_one() {
     let out =
@@ -427,16 +427,12 @@ fn finalize_repairs_a_bare_message_id_and_replaces_an_unusable_one() {
         out,
         b"Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nMessage-ID: <bare.1@host.test>\r\nTo: x@y.test\r\n\r\nbody"
     );
-    for raw in [
-        &b"To: x@y.test\r\nMessage-ID: <>\r\n (empty)\r\n\r\nbody"[..],
-        b"To: x@y.test\r\nMessage-ID: a@host.test\r\nMessage-ID: b@host.test\r\n\r\nbody",
-    ] {
-        let out = finalize(raw).expect("finalized");
-        assert_eq!(
-            out,
-            b"Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nMessage-ID: <minted.default@sender.test>\r\nTo: x@y.test\r\n\r\nbody"
-        );
-    }
+    let raw = b"To: x@y.test\r\nMessage-ID: <>\r\n (empty)\r\n\r\nbody";
+    let out = finalize(raw).expect("finalized");
+    assert_eq!(
+        out,
+        b"Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nMessage-ID: <minted.default@sender.test>\r\nTo: x@y.test\r\n\r\nbody"
+    );
 }
 
 /// A lossy id, or a malformed line the rewrite would read as a field it
@@ -587,4 +583,41 @@ fn parse_address_list_respects_quoted_commas() {
     let addrs: Vec<&str> = parsed.iter().map(|a| a.address.as_str()).collect();
     assert_eq!(addrs, ["jane@to.test", "bob@to.test"]);
     assert_eq!(parsed[0].name.as_deref(), Some("Doe, Jane"));
+}
+
+#[test]
+fn submission_refuses_competing_message_ids() {
+    let default_from = Address::bare("fallback@sender.test");
+    for fields in [
+        "Message-ID: <a@host.test>\r\nmessage-id: <b@host.test>",
+        "Message-ID: <a@host.test>\r\n <b@host.test>",
+        "Message-ID: a@host.test\r\nMessage-ID: <b@host.test>",
+        "Message-ID: a@host.test\r\nMessage-ID: b@host.test",
+    ] {
+        let raw = format!("To: x@y.test\r\n{fields}\r\n\r\nbody");
+        let draft_error = finalize(raw.as_bytes()).expect_err(fields);
+        assert_eq!(
+            *draft_error.kind(),
+            AccountErrorKind::Request(RequestErrorKind::Malformed)
+        );
+        for op in [AccountOperation::Send, AccountOperation::DraftSend] {
+            let error =
+                parse_draft_for_submission(raw.as_bytes(), &default_from, op).expect_err(fields);
+            assert_eq!(error.operation(), Some(op));
+            assert_eq!(
+                *error.kind(),
+                AccountErrorKind::Request(RequestErrorKind::Malformed)
+            );
+        }
+    }
+}
+
+#[test]
+fn submission_repeated_message_ids_that_agree_keep_the_identity() {
+    let raw = b"To: x@y.test\r\nMessage-ID: (ignore <decoy@host.test>) <id@host.test>\r\nMessage-ID: <id@host.test>\r\n\r\nbody";
+    let default_from = Address::bare("fallback@sender.test");
+    let parsed = parse_draft_for_submission(raw, &default_from, AccountOperation::Send)
+        .expect("the fields agree");
+    assert_eq!(parsed.message_id.as_deref(), Some("id@host.test"));
+    assert_eq!(parsed.body, raw);
 }

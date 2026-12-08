@@ -375,14 +375,17 @@ impl HeaderMap {
         first_message_id(raw)
     }
 
-    /// First structural Message-ID for a submission receipt.
+    /// The unambiguous structural Message-ID for a submission receipt.
     ///
     /// # Errors
     ///
     /// Any Message-ID field with invalid UTF-8 is refused because display
     /// decoding can produce an identifier absent from the submitted bytes.
+    /// Distinct structural IDs or bare dot-atom IDs compete, even within a
+    /// single field that carries multiple structural IDs.
     pub fn submission_message_id(&self) -> Result<Option<&str>, &'static str> {
-        let mut id = None;
+        let mut structural = None;
+        let mut candidate = None;
         for entry in self
             .entries
             .iter()
@@ -391,9 +394,18 @@ impl HeaderMap {
             if entry.non_utf8 {
                 return Err("invalid UTF-8 in Message-ID");
             }
-            id = id.or_else(|| first_structural_angle_token(&entry.value));
+            let mut ids = structural_angle_tokens(&entry.value).peekable();
+            structural = structural.or_else(|| ids.peek().copied());
+            let bare = bare_dot_atom_message_id(&entry.value);
+            for id in ids.chain(bare) {
+                // Senders expect the receipt, Sent copy and replies to share
+                // one identity. Choosing by field order can split the thread.
+                if *candidate.get_or_insert(id) != id {
+                    return Err("competing Message-ID values");
+                }
+            }
         }
-        Ok(id)
+        Ok(structural)
     }
 
     /// The identifier of a lone Message-ID field written without its angle
@@ -413,44 +425,35 @@ impl HeaderMap {
         if fields.next().is_some() || field.non_utf8 {
             return None;
         }
-        let id = field.value.trim();
-        let (local, domain) = id.split_once('@')?;
-        let dot_atom = |text: &str| {
-            !text.is_empty()
-                && text
-                    .split('.')
-                    .all(|label| !label.is_empty() && label.bytes().all(super::writer::is_atext))
-        };
-        (dot_atom(local) && dot_atom(domain)).then_some(id)
+        bare_dot_atom_message_id(&field.value)
     }
 
     /// Extract structural angle-delimited IDs from every occurrence of a field.
     /// Unlike the single-ID convenience parser, lists require angle delimiters.
     pub fn message_ids(&self, name: &str) -> Vec<String> {
         self.get_all(name)
-            .flat_map(|value| {
-                let mut values = Vec::new();
-                let mut offset = 0;
-                while let Some(start) = find_structural_angle(value, offset, b'<') {
-                    let Some(end) = find_structural_angle(value, start + 1, b'>') else {
-                        break;
-                    };
-                    let id = value[start + 1..end].trim();
-                    if !id.is_empty() {
-                        values.push(id.to_owned());
-                    }
-                    offset = end + 1;
-                }
-                values
-            })
+            .flat_map(structural_angle_tokens)
+            .map(str::to_owned)
             .collect()
     }
+}
+
+fn bare_dot_atom_message_id(value: &str) -> Option<&str> {
+    let id = value.trim();
+    let (local, domain) = id.split_once('@')?;
+    let dot_atom = |text: &str| {
+        !text.is_empty()
+            && text
+                .split('.')
+                .all(|label| !label.is_empty() && label.bytes().all(super::writer::is_atext))
+    };
+    (dot_atom(local) && dot_atom(domain)).then_some(id)
 }
 
 /// First structural Message-ID, with a trimmed bare-value fallback for
 /// legacy senders. Quoted strings and comments do not delimit IDs.
 pub fn first_message_id(raw: &str) -> Option<&str> {
-    first_structural_angle_token(raw).or_else(|| {
+    structural_angle_tokens(raw).next().or_else(|| {
         if find_structural_angle(raw, 0, b'<').is_some() {
             return None;
         }
@@ -459,26 +462,19 @@ pub fn first_message_id(raw: &str) -> Option<&str> {
     })
 }
 
-/// Finds the first non-empty `<...>` token outside quoted strings and comments.
+/// Finds non-empty `<...>` tokens outside quoted strings and comments.
 ///
 /// RFC 5322 Section 3.6.4 uses angle brackets as the structural `msg-id`
-/// delimiters. Quoted strings (Section 3.2.4) and comments (Section 3.2.2)
-/// may contain literal `<` / `>` characters, so this helper ignores those
-/// contexts when extracting a consumer-facing identifier.
-fn first_structural_angle_token(raw: &str) -> Option<&str> {
-    let mut offset = 0usize;
-    while let Some(start) = find_structural_angle(raw, offset, b'<') {
-        let Some(end) = find_structural_angle(raw, start + 1, b'>') else {
-            break;
-        };
-
-        let inner = raw[start + 1..end].trim();
-        if !inner.is_empty() {
-            return Some(inner);
-        }
+/// delimiters. Quoted strings and comments may contain literal brackets.
+fn structural_angle_tokens(raw: &str) -> impl Iterator<Item = &str> {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let start = find_structural_angle(raw, offset, b'<')?;
+        let end = find_structural_angle(raw, start + 1, b'>')?;
         offset = end + 1;
-    }
-    None
+        Some(raw[start + 1..end].trim())
+    })
+    .filter(|id| !id.is_empty())
 }
 
 /// Finds the next angle bracket outside quoted strings and comments.
