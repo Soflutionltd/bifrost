@@ -701,7 +701,11 @@ impl DavDispatch {
         // destinations. The source can still exist after a copy, or another
         // client can delete it independently of the MOVE.
         let mut scopes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for candidate in candidates {
+            if !seen.insert(crate::dav_href_key(&candidate)) {
+                continue;
+            }
             let scope = match self.protocol {
                 DavProtocol::CalDav => ErrorScope::Event {
                     id: EventId(candidate),
@@ -710,9 +714,7 @@ impl DavDispatch {
                     id: ContactId(candidate),
                 },
             };
-            if !scopes.contains(&scope) {
-                scopes.push(scope);
-            }
+            scopes.push(scope);
         }
         let mut builder = error.into_builder().scope(scopes[0].clone());
         if scopes.len() > 1 {
@@ -731,6 +733,49 @@ impl DavDispatch {
         builder
             .try_build()
             .expect("valid DAV write reconciliation targets")
+    }
+
+    fn confirm_relocation_destination(
+        &self,
+        operation: AccountOperation,
+        effect: StepEffect,
+        candidates: &[String],
+    ) -> Result<(), AccountError> {
+        // For a completed hop, dispatch_once puts its target first.
+        if let Some((final_target, earlier_targets)) = candidates.split_first()
+            && earlier_targets
+                .iter()
+                .any(|target| !crate::same_dav_url(target, final_target))
+        {
+            // A successful final hop confirms only its own destination. The
+            // user needs to check for a second copy before we report a move
+            // or clean up the source of a fallback copy.
+            return Err(self.uncertain_write_response(
+                operation,
+                effect,
+                "DAV relocation succeeded at the final hop with an earlier destination unresolved"
+                    .to_owned(),
+                candidates.to_vec(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn uncertain_write_response(
+        &self,
+        operation: AccountOperation,
+        effect: StepEffect,
+        message: String,
+        candidates: Vec<String>,
+    ) -> AccountError {
+        // The operation table calls EventUpdate and ContactUpdate idempotent.
+        // Replaying an uncertain relocation can revisit a source already moved.
+        let error = response_read_error(operation, message, self.protocol)
+            .into_builder()
+            .idempotency_override(false)
+            .try_build()
+            .expect("valid uncertain DAV write classification");
+        self.scope_uncertain_write(error, effect, candidates)
     }
 
     /// Turn one `bifrost-net` outcome into a `DavResponse` or a classified
@@ -942,12 +987,26 @@ impl DavDispatch {
     ) -> Result<Evidenced, AccountError> {
         let mut evidence = self.send_evidenced_request(request, operation).await?;
         let response = &evidence.response;
-        if response.status != StatusCode::MULTI_STATUS {
+        if !response.status.is_success() {
             return Ok(evidence);
         }
-
-        let why = match read_mutation_multistatus(&response.body, true) {
-            MutationVerdict::Completed => return Ok(evidence),
+        let verdict = if response.status == StatusCode::MULTI_STATUS {
+            read_mutation_multistatus(&response.body, true)
+        } else {
+            MutationVerdict::Completed
+        };
+        let effect = create_put_effect(operation);
+        let why = match verdict {
+            MutationVerdict::Completed => {
+                if effect == StepEffect::Copied {
+                    self.confirm_relocation_destination(
+                        operation,
+                        effect,
+                        &evidence.reconciliation_targets,
+                    )?;
+                }
+                return Ok(evidence);
+            }
             MutationVerdict::Failed(status) if !evidence.earlier_may_have_committed => {
                 return Err(item_status_error(
                     response.retry_after,
@@ -968,18 +1027,10 @@ impl DavDispatch {
         // The user expects confirmation that the item was saved. Read back
         // an uncertain write before retrying a create or sending another
         // scheduling update.
-        let error = response_read_error(
+        Err(self.uncertain_write_response(
             operation,
+            effect,
             format!("DAV PUT answered 207 with an uncertain outcome: {why}"),
-            self.protocol,
-        )
-        .into_builder()
-        .idempotency_override(false)
-        .try_build()
-        .expect("valid uncertain PUT outcome classification");
-        Err(self.scope_uncertain_write(
-            error,
-            create_put_effect(operation),
             evidence.reconciliation_targets,
         ))
     }
@@ -1170,21 +1221,10 @@ impl DavDispatch {
                     ));
                 }
                 MutationVerdict::Unreadable(why) => {
-                    let error = response_read_error(
+                    return Err(self.uncertain_write_response(
                         operation,
-                        format!("DAV MOVE answered 207 with an unreadable outcome: {why}"),
-                        self.protocol,
-                    )
-                    .into_builder()
-                    // Relocate runs under `EventUpdate`/`ContactUpdate`, which
-                    // the operation table calls idempotent; the MOVE is not,
-                    // and a replay would GET a source the move may have emptied.
-                    .idempotency_override(false)
-                    .try_build()
-                    .expect("valid unreadable MOVE outcome classification");
-                    return Err(self.scope_uncertain_write(
-                        error,
                         StepEffect::Moved,
+                        format!("DAV MOVE answered 207 with an unreadable outcome: {why}"),
                         reconciliation_targets,
                     ));
                 }
@@ -1192,6 +1232,11 @@ impl DavDispatch {
             }
         }
         if response.status.is_success() {
+            self.confirm_relocation_destination(
+                operation,
+                StepEffect::Moved,
+                &reconciliation_targets,
+            )?;
             // The Destination the answered hop carried is where the resource
             // went. Reconstructing it from the first and final URLs is wrong
             // across several redirects, since each hop rebases the previous
@@ -2365,7 +2410,7 @@ mod tests {
         ]);
         let dispatch = scripted_dispatch(scripted_dav_net(&script));
 
-        let moved = dispatch
+        let error = dispatch
             .move_resource(
                 &format!("{BASE}/cal/a/one.ics"),
                 &format!("{BASE}/cal/b/one.ics"),
@@ -2373,11 +2418,12 @@ mod tests {
                 AccountOperation::EventUpdate,
             )
             .await
-            .expect("the followed MOVE succeeds");
+            .expect_err("the earlier destination is still unresolved");
+        assert!(reconciles(&error));
         assert_eq!(
-            moved.as_deref(),
+            error.scope().and_then(ErrorScope::object_id),
             Some(format!("{BASE}/dav/cal/b/one.ics").as_str()),
-            "the caller learns where the resource now lives, not where it asked"
+            "the final destination is the first read-back target"
         );
 
         let sent = transcripts(&script);
@@ -3042,14 +3088,11 @@ mod tests {
         }
     }
 
-    /// After several redirects, `move_resource` reports the Destination the
-    /// answered hop carried. Each hop rebases the previous hop's Destination,
-    /// so the first and last URLs alone reconstruct a different path.
     #[tokio::test]
-    async fn a_move_through_two_redirects_reports_the_destination_it_sent() {
+    async fn a_move_through_two_redirects_to_one_destination_completes() {
         let script = dav_script([
-            dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/x/card.vcf"),
-            dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/p/q/r/card.vcf"),
+            dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/a/b/c/first.vcf"),
+            dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/a/b/c/second.vcf"),
             answer(StatusCode::CREATED),
         ]);
         let dispatch = scripted_dispatch(scripted_dav_net(&script));
@@ -3065,7 +3108,9 @@ mod tests {
             .expect("MOVE is supported");
         let sent = transcripts(&script);
         assert_eq!(sent.len(), 3);
-        assert_eq!(moved, sent[2].headers[DESTINATION]);
+        for hop in sent {
+            assert_eq!(moved, hop.headers[DESTINATION]);
+        }
     }
 
     #[tokio::test]
@@ -3075,6 +3120,8 @@ mod tests {
             (DavProtocol::CardDav, AccountOperation::ContactUpdate),
         ] {
             for (outcome, final_is_candidate) in [
+                (answer(StatusCode::CREATED), true),
+                (completed_mutation_multistatus(), true),
                 (dav_dropped_after_send(), true),
                 (answer(StatusCode::MULTI_STATUS), true),
                 (answer(StatusCode::PRECONDITION_FAILED), false),
@@ -3111,6 +3158,7 @@ mod tests {
                     .map(|hop| hop.headers[DESTINATION].to_str().unwrap())
                     .collect();
                 let record = error.partial_commit().expect("multiple MOVE targets");
+                assert_eq!(record.primary().effect, Some(StepEffect::Moved));
                 let targets = &record.primary().targets.refs;
                 let ids: Vec<_> = targets
                     .iter()
@@ -3149,7 +3197,12 @@ mod tests {
             (DavProtocol::CalDav, AccountOperation::EventUpdate),
             (DavProtocol::CardDav, AccountOperation::ContactUpdate),
         ] {
-            for outcome in [dav_dropped_after_send(), answer(StatusCode::MULTI_STATUS)] {
+            for outcome in [
+                answer(StatusCode::CREATED),
+                completed_mutation_multistatus(),
+                dav_dropped_after_send(),
+                answer(StatusCode::MULTI_STATUS),
+            ] {
                 let script = dav_script([
                     answer(StatusCode::METHOD_NOT_ALLOWED),
                     dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/effective-copy"),
@@ -3185,6 +3238,7 @@ mod tests {
                 let record = error
                     .partial_commit()
                     .expect("both copy locations are possible");
+                assert_eq!(record.primary().effect, Some(StepEffect::Copied));
                 let targets: Vec<_> = record
                     .primary()
                     .targets
@@ -3195,6 +3249,13 @@ mod tests {
                 assert_eq!(targets, [format!("{BASE}/effective-copy"), destination]);
             }
         }
+    }
+
+    fn completed_mutation_multistatus() -> Canned {
+        replay_dav_response(
+            StatusCode::MULTI_STATUS,
+            r#"<multistatus xmlns="DAV:"><response><href>/card.vcf</href><status>HTTP/1.1 201 Created</status></response></multistatus>"#,
+        )
     }
 
     #[tokio::test]

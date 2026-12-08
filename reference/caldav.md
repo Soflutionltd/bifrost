@@ -1276,10 +1276,11 @@ Supported calendar primitives:
   `ErrorScope::Event` (CalDAV) or `ErrorScope::Contact` (CardDAV) names the
   recorded `Destination` of a hop that may have committed. When several
   distinct destinations are possible, the uncertain MOVE's partial-commit
-  record lists them as typed destination targets. A final refusal excludes
-  that hop's destination unless another hop also used it. Read back the
-  candidates because an empty source can also mean another client deleted
-  the item.
+  record lists them as typed destination targets. A final success still
+  requires reconciliation when an earlier hop may have written to a
+  different destination. A final refusal excludes that hop's destination
+  unless another hop also used it. Read back the candidates because an empty
+  source can also mean another client deleted the item.
 
   **A move with edits never overwrites a concurrent edit.** The edits were
   built from the fetched body, so they may only replace that exact body. The
@@ -1306,9 +1307,10 @@ Supported calendar primitives:
   was, while a failed delete leaves it readable in two places. A move-only
   patch copies the body as fetched, not a re-serialisation. An uncertain copy
   puts the effective PUT destination in the error scope and records any other
-  candidates from the redirect chain. The source stays in place while the
-  user checks whether a second copy exists. After a confirmed copy, the source
-  is read again: already gone is the cleanup's end state; a body
+  candidates from the redirect chain. This includes a successful final PUT
+  when an earlier hop may have written to a different destination. Cleanup
+  waits so the user can check whether a second copy exists. After a confirmed
+  copy, the source is read again: already gone is the cleanup's end state; a body
   other than the one copied (edited or replaced since the fetch) is kept and
   reported as `ConcurrencyConflict` with the committed Copied step, since
   deleting it would destroy the other client's change while the copy made the

@@ -944,7 +944,7 @@ async fn directory_review_redirected_writes_check_every_source_and_rebased_desti
 }
 
 #[tokio::test]
-async fn directory_review_redirected_writes_to_siblings_still_work() {
+async fn directory_review_admits_redirected_writes_to_siblings() {
     for door in ["put", "delete", "move"] {
         let mut steps = discovery(&["/protected/"], "");
         steps.extend([
@@ -959,7 +959,7 @@ async fn directory_review_redirected_writes_to_siblings_still_work() {
         .await
         .expect("open");
         let source = format!("{BASE}/books/a/one.vcf");
-        match door {
+        let result = match door {
             "put" => account
                 .client
                 .put_vcard(
@@ -984,16 +984,21 @@ async fn directory_review_redirected_writes_to_siblings_still_work() {
                 )
                 .await
                 .map(|_| ()),
-        }
-        .expect("safe redirected write");
+        };
         let requests = transcripts(&script);
         assert_eq!(requests.len(), 5);
         assert_eq!(requests[4].url, format!("{BASE}/protected-other/a/one.vcf"));
         if door == "move" {
+            let error = result.expect_err("the original MOVE destination is unresolved");
+            assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+            let rebased = format!("{BASE}/protected-other/b/one.vcf");
             assert_eq!(
-                requests[4].headers["destination"],
-                format!("{BASE}/protected-other/b/one.vcf")
+                error.scope().and_then(ErrorScope::object_id),
+                Some(rebased.as_str())
             );
+            assert_eq!(requests[4].headers["destination"], rebased);
+        } else {
+            result.expect("safe redirected write");
         }
     }
 }

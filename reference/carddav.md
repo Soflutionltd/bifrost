@@ -935,8 +935,10 @@ write; the proven refusals of `bifrost_net::is_proven_refusal` (401, 429, 405,
 501) are not ambiguous. DAV selects client refusals and 501 as data, and checks
 earlier outcomes with net's ledger before consuming an unreplayable failure.
 A terminal 412 after a proven 401/429 refusal is a conflict. An earlier possible
-commit requires reconciliation for MOVE or create-PUT, including when the
-final hop returns 405/501. An uncertain relocation names a candidate contact in
+commit requires reconciliation for MOVE or create-PUT when the final hop
+returns 405/501. For MOVE and its fallback create-PUT, a successful final hop
+also requires reconciliation if an earlier hop may have written to a
+different destination. An uncertain relocation names a candidate contact in
 its error scope and lists multiple candidates as typed destination targets
 when needed. See `reference/caldav.md` for the shared relocation rules.
 Relocation returns

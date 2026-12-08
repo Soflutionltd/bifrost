@@ -72,18 +72,6 @@ create and filter round trip. Recovered before `contact_create` returns, the
 id rides the existing `Created`; recovered later, it needs a bifrost-types
 door.
 
-## BUG-950 - An unavailable Graph contact photo leaves no trace of why
-
-**Reported by:** the Graph photo-state work (lateral).
-
-`contact_get` now opens the card with `ContactPhotoState::Unavailable` when the
-photo leg fails, and discards that leg's `AccountError` (`Err(_)` in
-`crates/graph/src/account/contacts.rs` `get`). A persistent 403 or throttle on
-`photo/$value` is therefore invisible to diagnostics and to a consumer deciding
-whether a retry could help. Candidates: a tracing event at the discard, or a
-reason carried on `Unavailable` (which would need `ContactCard` to stop
-deriving `Eq` or a coarse reason enum).
-
 ## BUG-215 - Graph refuses a primary email it may be able to store
 
 **Reported by:** the contact field-violation work (cold review, lateral).
@@ -97,19 +85,16 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-920 - JMAP draft update validates uploaded handles after staging cleanup
+## BUG-1030 - JMAP header-only draft retries re-upload the spliced message
 
-**Reported by:** the inline-resource removal work (lateral, codex spar).
+**Reported by:** the JMAP draft attachment preflight work (lateral).
 
-`draft_update` (`crates/jmap/src/sync/pim/draft_update.rs`) now plans the
-rebuilt body before `settle_stagings` and any upload, but the caller's
-`attachments_uploaded` handles are decoded and route-checked only inside
-`body::attachment_parts`, after the staging cleanup and after the inline
-uploads. A malformed handle, or one whose source account left the session,
-refuses the edit with the cleanup and uploads already done. Decoding and the
-session route check are local and could join the preflight; the `Blob/copy`
-itself must stay a write. Separately, a cleanup that advances the Email state
-forces a re-read and the inline bytes are uploaded again on the next attempt.
+`draft_update` calls `write_spliced` on each guarded attempt for a header-only
+edit. That writer downloads the same immutable draft blob, splices its
+headers, and uploads a fresh RFC822 blob before `Email/import`. A staging
+destroy or unrelated Email change moves the guard, so a retry downloads and
+uploads the entire message again. Keep the spliced blob for the save while
+re-running draft eligibility and using the latest guarded state.
 
 ## BUG-875 - DedupeByClientId is projected where no client id is carried
 
@@ -236,31 +221,6 @@ If a repair discharged the entry in between, it can reopen with its
 can refresh its revision and invalidate an in-flight repair result. The
 `carried` slot merges claims, so one publication's share cannot be subtracted
 without dropping others'. The same observation identity closes it.
-
-## BUG-975 - Graph sync can mint mail ids with routing separators
-
-**Reported by:** Graph PIM identity follow-up (source-traced).
-
-`inventory_entry_from_parsed` passes the native message and conversation
-ids through to the REST mail scope's ID constructors. A separator can
-make an inventory thread or message open under another mailbox or
-transport. Metadata hydration shares this projection through
-`metadata_or_flags`. The delta walker also mints message IDs from the raw
-item ID before producing changes, removals and validator observations.
-Apply the native mail ID check at these boundaries. Keep malformed
-message rows behind the delta lane's checkpoint barrier and retain valid
-messages whose conversation ID is unusable.
-
-## BUG-976 - Graph by-id message reads accept an unrelated response identity
-
-**Reported by:** Graph PIM identity follow-up (source-traced).
-
-`fetch_message_observation` reads a specific native message ID but accepts a
-successful body naming a different valid ID. It can cache the other
-message's validator under the requested ID. Typed `message_hydrate` can
-then expose the response body as a different message, while conditioned
-writes keep the requested routing ID and use the unrelated observation.
-Correlate by-id message observations before caching or returning them.
 
 ## BUG-861 - A UID partition window carries no message view
 
@@ -400,82 +360,50 @@ treatment. Until it is settled a patch carrying one all-day bound is refused
 established, such a patch could be written in the untouched bound's zone and
 ordered against it.
 
-## BUG-820 - Account clear pass 2 takes discard requests recorded after its own fence raise
-
-**Reported by:** BUG-666 spar (codex), lateral. Read from source, not run.
-
-`reset_account_for_schema_recovery` (`crates/sync/src/engine/writer/reset.rs`)
-raises the pass-2 fence with `invalidate_account`, then awaits
-`reconcile_checkpoint_write`, and only then calls `take_backfill_discards`, so
-it can take a request recorded after the pass-2 raise - current, and about a
-walk the clear did not outdate. After a committed clear it is dropped without a
-purge; after a failed one it becomes a purge mark (conservative). The comment
-"A request recorded after pass 2 is current and stays outstanding" is not what
-the code guarantees. Shape: take the requests in the same coverage cut as each
-fence raise (as a scope deletion now does with `invalidate_scope_deleting`).
-
-## BUG-821 - A refused-publication loss recorded after detach's copy is never sent
-
-**Reported by:** BUG-666 spar (codex), lateral. Read from source, not run.
-
-Teardown makes the receiver-departure sweep inert, but
-`PendingCoverage::note_undelivered_publication`
-(`crates/sync/src/cursor/coverage.rs`) has no teardown check, and timed-out
-workers are aborted without joining. A worker can record a scope's first loss
-after `detach` took its one-shot `outstanding_backfill_discards` snapshot, so
-that scope is absent from the worklist, the request dies with the attachment,
-and the rows past the hole survive into the next one. Pre-existing (the old
-drain had the same one-shot cut). Covering it needs a cutoff that synchronizes
-with every loss producer, or a re-snapshot after the workers are gone.
-
 ## BUG-736 - An outstanding backfill discard request can outlive every owner in its attachment
 
-**Reported by:** T-sync5 spar (codex), lateral; narrowed by T-sync6.
+**Reported by:** T-sync5 spar (codex), lateral; narrowed by T-sync6 and by
+the BUG-736 landing (spar codex 01a254d4).
 
-A current discard request is settled only by a successful unbounded discard.
-The orchestrator's pre-retry discard now distinguishes a delete that happened
-from a stale request (`DiscardReply` / `DiscardOutcome` in
-`crates/sync/src/engine/backfill.rs`) and does not walk on a stale one. A
-FAILED delete still lets the retry walk from scratch, deliberately: holding
-the walk was built and refused, since a store that keeps refusing deletes
-would withhold the scope's inventory for the whole attachment. So that retry
-can publish its marker on an unchanged watermark and settle with the request
-still outstanding, and nothing schedules another discard. The orchestrator
-also waits for a real subscriber and checks for a coverage barrier before its
-discard, so a consumer driving backfill only through the checkpoint helper, or
-an operator-blocked barrier, defers it indefinitely; receiver departure and
-lag record requests after the publishing walk ended. Until detach drains the
-request, consumer backfill permits on the scope answer `Error::Superseded`
-and `begin_walk` restarts from scratch; if detach's delete also fails, the row
-past the hole survives into the next attachment, which no longer has the
-in-memory restart note.
+Landed: a replay's freshly committed completion marker now settles the
+scope's current request (`PendingCoverage::settle_backfill_discard_by_proof`,
+called from `persist_ack_with_gap`), so the main path - failed pre-retry
+delete, from-scratch retry, marker acknowledged - no longer leaves the request
+standing. Residue, with no owner inside the attachment:
 
-Proposed shape, from the T-sync6 spar: an owner keyed to the outstanding
-request rather than to whether the scan plans another walk, behind a shared
-per-scope backfill admission gate that covers pages AND completion markers
-(`emit_backfill_complete` carries only the fence and watermark), so an
-independent delete cannot retire a parked walk's registered pages and then let
-its marker certify completion. Two milestones: a replay OFFERED settles the
-scan; a replay durably PROVED (a from-scratch walk bound to the exact request,
-its page prefix applied, its `complete:v2` committed, which already compacts
-the scope's rows) retires only that request, keeping a newer loss. Such an
-owner could also let permit issue repair the loss in its own turn. Neither
-`backfill_discard_is_current` nor the stale reply catches a delayed duplicate
-request under the same reset fence after an earlier discard settled it.
+- A retry whose marker never commits (withheld for `OpenDebt`, never
+  acknowledged, store write refused) leaves the request until detach; permits
+  answer `Superseded` and `begin_walk` restarts from scratch meanwhile.
+  Reopening the incarnation from `BackfillScan::select` was sparred and not
+  built: the reopen decided at select can be overtaken by the marker's
+  acknowledgement (which settles the request), and the ordinary pre-retry
+  discard uses an unrecorded `backfill_discard_for_walk`, which the writer
+  accepts on the fence alone, so it deletes the completion the proof just
+  committed. A fix needs the retry bound to the recorded request (cancelled
+  if the proof settled it, re-judged if a newer loss replaced it), backoff
+  charged when a retry starts, and still has an ack-starvation loop on a
+  delete-refusing store with a slow consumer. A bare orchestrator delete
+  sweep was refused for the same reason: it fences the pending marker.
+- Subscriber-gated and parked walks: both `wait_for_real_subscriber` gates
+  precede scope selection, so a parked walk whose watermark moved is never
+  re-judged while only a checkpoint-helper consumer remains, and that
+  consumer's permits answer `Superseded` indefinitely.
+- Cross-attachment: if detach's delete fails, the row past the hole survives
+  into the next attachment. A bare durable purge mark was refused (every
+  backfill read settles it first, and `run_backfill_orchestrator` records a
+  failed attempt on a read error without walking, which is the refused
+  hold-the-walk across detach). The shape is durable scratch-replay intent:
+  reads expose the lane generation for a scratch walk and ignore position and
+  marker, cleared in the same store write as a qualifying completion. If it
+  is taken from the copy's failure path, recheck and claim the request under
+  the coverage guard after the failed await, so a stale request a scope
+  deletion or reset owns is left to it.
+
+Verified not a defect: a delayed duplicate request under the same reset fence.
+Recorded copies are refused unless an equal map entry stands (070d1b67), and
+every orchestrator walk discard is awaited inline before the next selection.
 Separately, a loss recorded while a consumer persist's store write is in
 flight is not seen by that persist's watermark check.
-
-## BUG-905 - DAV collection markers can use the suffix after child markup
-
-**Reported by:** DAV status and href fix, lateral. Verified from source.
-
-The shared XML readers still reset the text accumulator at child elements
-inside ordinary property values. For example,
-`<D:sync-token>stale<D:x/>fresh</D:sync-token>` under a successful propstat
-feeds `fresh` to CalDAV through `parse_collection_property_in_namespace`.
-The collection-property test pins the same suffix behavior for `getctag`.
-An invented marker can suppress changes or establish the wrong sync frontier.
-Audit other text-only properties before changing their decoding.
 
 ## BUG-657 - JMAP cannot change the attendee list of a single edited occurrence
 
@@ -500,41 +428,6 @@ the stored participant map, but omits them from the shared attendee list.
 `EventAttendee.email` cannot represent a native scheduling URI. Add a
 shared identity representation so an Outlook user can see and edit these
 attendees without treating their scheduling URI as an email address.
-
-## BUG-965 - JMAP organizer lookup accepts a disabled owner role
-
-**Reported by:** JMAP attendee-role reconciliation review (lateral).
-
-`organizer` in `crates/jmap/src/sync/calendar_mapping.rs` tests whether
-the roles map contains `owner`, so it can report a participant with
-`"owner": false` as the organizer, even ahead of the actual owner.
-Attendee projection and reconciliation already require the role to be
-enabled. Apply the same ownership check so an Outlook user sees the
-meeting's organizer.
-
-## BUG-866 - JMAP update allows organizer-only edits on a received invitation
-
-**Reported by:** codex spar of BUG-657, latent defect.
-
-JMAP Calendars draft-26 s5.9 says a client must not edit non-per-user
-properties (title, time, attendees, ...) of an event whose `isOrigin` is
-false; only per-user ones (`freeBusyStatus`, alerts, keywords, ...) and the
-user's own participation. `update` in `crates/jmap/src/sync/calendar_ops.rs`
-sends any edit, series or occurrence, without looking at `isOrigin`. An
-Outlook attendee cannot retitle the organizer's meeting either; the edit
-should be refused before the write, per field.
-
-## BUG-867 - JMAP override reader applies pointers JSCalendarbis tells servers to ignore
-
-**Reported by:** codex spar of BUG-657, latent defect.
-
-`IGNORED_OVERRIDE_PROPERTIES` in `crates/jmap/src/sync/calendar_mapping.rs`
-is RFC 8984's list, matched on the first token only. Draft-26 builds on
-JSCalendarbis-10, whose s4.3.4 ignored paths include deeper ones such as
-`participants/*/calendarAddress`. The reader applies such a pointer, so a
-projected occurrence can show a value the server does not. The occurrence
-RSVP refuses that case; the reader itself still needs one dialect, applied on
-both the read and the write side.
 
 ## BUG-869 - Deleting a JMAP event or occurrence sends no scheduling message
 
@@ -623,50 +516,54 @@ those into a transparent retry. It needs a ruling on flight keying (waiters
 with different claims) and does not cover 403 or `$batch` challenges, which
 have no refresh path.
 
-## BUG-890 - A stalled 412 diagnostic body hides a state conflict
+## BUG-995 - JMAP cannot select the legacy recurrence dialect without a stored spelling
 
-**Reported by:** the stalled auth refusal fix (lateral).
+A create or an edit whose stored row omits both rule properties uses the
+draft-26 `recurrenceRule` object. Legacy servers that only implement the
+`recurrenceRules` array share the same Calendars capability URI. Supply a
+reliable dialect signal for these writes so a legacy server cannot reject
+or ignore the intended recurrence. A write must not probe by submitting
+both properties or by retrying an ambiguously acknowledged create.
 
-In `crates/net/src/request.rs`, `read_capped_response_body` still returns an
-acknowledged timeout when the total deadline expires while draining an
-unselected 412. The 412 remains in attempt history, but the terminal timeout
-drives classification. Consumers of the shared HTTP classification lose the
-concurrency conflict that would tell them to refresh stale state before
-retrying the write.
+## BUG-1025 - JMAP hydration ignores malformed legacy excluded rule containers
 
-## BUG-960 - An active IMAP session can change view after admission
+A non-null, non-array `excludedRecurrenceRules` is rejected by partial
+recurrence edits, but hydration and the series clock guard see the same
+container as absent. Report an unprojectable schedule on reads and account
+for the malformed retained exclusion data before clock changes.
 
-**Reported by:** IMAP session view review (source-traced).
+## BUG-1020 - A successful redirected DAV create can leave an unreported duplicate
 
-The pool checks a session's view at dial and again at ordinary data
-checkout. The driver still applies live CAPABILITY responses during an
-exchange and chooses the next frame's decoding mode from that state.
-A response can therefore change the message view during a checkout.
-Dedicated push sessions and leases of a retained selection also do not
-pass through ordinary checkout before subsequent work. Guard the view
-for the lifetime of an admitted driver so none of these paths can use
-a different view under the account's pinned identity.
+**Reported by:** DAV relocation success review (lateral, source-traced).
 
+CalDAV `event_create` and CardDAV `contact_create` issue create-only PUTs.
+`DavDispatch::send_put_request` can confirm the final PUT even if
+an earlier hop may also have created the resource at a different URL.
+The dispatcher already tracks both destinations for create-only PUTs.
+Account create wrappers also stamp the locally minted URL on errors,
+which can replace the effective destination chosen by the dispatcher.
+Settle how create reports both candidates without losing the effective URL.
 
-## BUG-970 - An uncertain DAV fallback copy does not name its destination
+## BUG-1021 - A successful redirected DAV update can hide a write to another resource
 
-**Reported by:** DAV MOVE reconciliation review (source-traced).
+**Reported by:** DAV relocation success review (lateral, source-traced).
 
-When DAV MOVE returns 405 or 501, `DavCollectionAccount::relocate` copies
-with an unreplayable `If-None-Match: *` PUT. If that PUT drops after sending
-or answers with an unreadable 207, `DavCollectionClient::put_at` forwards
-the reconciliation error through `RelocateFailure::Before` without naming
-the effective PUT URL. The source remains because cleanup has not run, so
-checking the source cannot tell whether there is now a second copy.
+`DavCollectionClient::put_at` returns the last URL after a successful
+redirected `If-Match` PUT. An earlier hop could already have applied the
+update to a different resource. This includes the content PUT after a
+confirmed MOVE in `DavCollectionAccount::relocate`. The dispatcher tracks
+redirected targets for MOVE and create-only PUT, but omits them for
+`If-Match` PUT. Trace the edited targets and preserve the committed MOVE
+when its follow-up edit requires reconciliation.
 
-## BUG-971 - Earlier DAV MOVE hops can have another reconciliation target
+## BUG-1015 - Graph typed hydration and sync accept malformed parent folder IDs
 
-**Reported by:** DAV MOVE reconciliation review (source-traced).
+**Reported by:** Graph batch hydration parent validation (lateral, source-traced).
 
-DAV considers an earlier redirect response a possible commit when the
-final MOVE hop refuses. Each redirect can rebase the Destination to a
-different resource URL. DAV records only one Destination in `DavHopPolicy`,
-so the error cannot identify earlier candidate URLs. For example, after
-a redirect and a 412, the caller can check the final URL and still miss
-the possible commit at the first URL. Correlate candidate destinations
-with the attempt history when earlier hops may have committed.
+`pim/hydrate.rs::message_from_value` and `scope.rs::GraphScope::membership`
+qualify the server's `parentFolderId` without checking the reserved mailbox
+and public-folder separators. A primary message can claim a shared or public
+folder membership, and a shared message can publish an unroutable folder.
+Inventory and delta use the same scope membership helper. Check the native
+parent before publishing those memberships and settle how sync reports
+malformed membership evidence before advancing a checkpoint.
