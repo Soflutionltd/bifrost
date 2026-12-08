@@ -756,8 +756,8 @@ page size for that query. Range reads are not search surfaces: Google
 Calendar range reads refuse a zero limit as `Request(Malformed)`, since an
 empty final range page is coverage evidence.
 
-`Page<T>` (`page.rs`) is the envelope `search`, `search_messages`, and the
-other paged list surfaces return: `items`, an opaque protocol-owned
+`Page<T>` (`page.rs`) is the envelope `search_messages` and the other paged
+list surfaces return, and the core of `search`'s `ThreadSearchPage` (below): `items`, an opaque protocol-owned
 `next_cursor`, an optional `estimated_total`, and two degradation lanes
 with distinct namespaces. `failed_ids` names RESOURCES (item-namespace
 native ids) the provider fetched but could not materialize.
@@ -778,6 +778,24 @@ earlier one capped. It is independent of both degradation lanes
 NOT `#[non_exhaustive]`: protocol impls construct them directly, and a new
 lane must break every constructor so each one answers the new question
 instead of silently defaulting it.
+
+`ThreadSearchPage` (`page.rs`) is what `Account::search` returns: `page`, a
+`Page<ThreadId>`, plus `unplaced`, a list of `UnplacedHit { id: ObjectId,
+error: AccountError }` for confirmed matches the provider could not place in
+a thread (a JMAP email without `threadId`, a Graph message without a usable
+`conversationId`). `id` is owner-qualified exactly as `search_messages`
+returns it, `error` is a `Protocol(ContractViolation)` scoped to that
+message, and entries are deduplicated by message id in walk order. A hit
+there is a known match a UI can show as a lone message; it is not a
+`skipped_scopes` entry (a skip means results there are unknown) and not
+`failed_ids` (that lane is in the thread namespace). Failing the page
+instead would withhold its good threads and continuation, letting a server
+that keeps returning the hit block the rest of the walk. A page whose every
+hit is unplaced is a success with empty `items` and whatever continuation the
+walk earned. It is a separate envelope rather than a `Page` lane because the
+question never arises on any other paged surface; IMAP and Google always
+place every hit (`ThreadSearchPage::placed`). Neither type is
+`#[non_exhaustive]`, for the same reason as `Page`.
 
 `SkippedScope` is the shared degradation vocabulary, not a search-only
 one. Two sibling envelopes reuse it under the same
@@ -859,6 +877,18 @@ suggests kinship:
   It knows nothing about blobs.
 
 `AttachmentInline` and `AttachmentSource::Inline` are not related.
+
+`Message::draft_parts` lists removable stored occurrences separately from
+`Message::attachments`. Each `DraftPart` describes an attachment or a named
+inline resource and includes its opaque `AttachmentPart` reference. An empty
+list means hydration established no removable occurrence. Only JMAP fills
+the list, when full hydration identifies removable parts of an editable draft.
+
+Pass the reference back to the account that issued it. On JMAP it binds the
+qualified Email id and `partId` to a witness of the blob id and ordered
+header fields. The editor compares the witness exactly. Hydrate the
+replacement draft to obtain fresh references after a save replaces it.
+See [JMAP's part selection and edit rules](jmap.md#pim-primitives-and-conveniences).
 
 Blob methods return byte streams. `open_blob_range` is only usable when
 advertised by `blob_range`; `open_raw_rfc822` returns verbatim
@@ -999,14 +1029,21 @@ passes the id and warnings through unchanged.
 
 `error/partial.rs` exports PartialCommit, PartialCommitBuilder, PrimaryLeg,
 Step, StepOutcome, Compensation, CompensationOutcome, StepId, StepEffect,
-StepReplay, Application, StepTargets, TargetRef, TargetRole, OperationPlan,
-Prerequisites, PlannedDirective and ReplaySafety, plus the export shapes
+StepReplay, Application, StepTargets, TargetCorrelation, TargetRef, TargetRole,
+OperationPlan, Prerequisites, PlannedDirective and ReplaySafety, plus the export shapes
 PartialCommitTelemetry, PartialCommitExport, StepExport and CompensationExport,
 from the error module and crate root.
 AccountError exposes the record, failed-leg recovery and per-leg throttle
 observations. The builder validates application and compensation evidence before
 freezing the derived operation plan. Telemetry and support tiers export the
 record at their respective consent levels; see `reference/error-model.md`.
+
+`StepTargets::correlation` can record a client-chosen lookup value for a
+target whose server identity is unknown. `TargetCorrelation::MessageId`
+stores the bare Message-ID used for the write. A match locates a candidate,
+and a miss leaves the outcome unresolved. Correlation leaves replay safety
+unchanged and appears only in the consented target export.
+See [Partial commitment](error-model.md#partial-commitment).
 
 `push.rs` defines normalized `BackoffPolicy` values for engine-owned pacing.
 Its const constructor preserves the one-millisecond floor and raises a smaller
@@ -1215,6 +1252,26 @@ can see that a send stopped while the return to Drafts is still unconfirmed.
 did not prove withdrawal. The optional `abandon_scheduled_send_claim` method
 lets the user release a provider's unresolved message claim after accepting
 that a pending or in-flight send could still take effect.
+
+## Draft edits
+
+`Account::draft_update(draft: DraftHandle, edit: DraftEdit)` applies an edit
+and returns an `AccountFuture<Result<DraftUpdated, AccountError>>`.
+`DraftEdit` combines a partial `DraftPatch` with `remove_parts`, a list of
+stored references from [hydration](#hydration-and-blobs). `From<DraftPatch>`
+creates an edit with an empty removal list. `Account::draft_create` takes
+`DraftPatch`, so a create cannot request removal of stored parts.
+
+Gmail and Graph refuse a non-empty removal list with
+`Unsupported(RequestShape)` before writing. An Outlook user who removes an
+inline image expects the saved draft to omit it. See
+[JMAP's draft edit rules](jmap.md#pim-primitives-and-conveniences).
+
+`DraftUpdated::written_message_id` records the bare Message-ID used to write
+a replacement draft. In-place edits leave it unset. When a provider
+acknowledges the replacement without identifying it, use the Message-ID to
+look for a candidate. A search hit alone gives no authority to remove the
+original draft. See [JMAP's replacement rules](jmap.md#pim-primitives-and-conveniences).
 
 ## Read-minted mutation versions
 

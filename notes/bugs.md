@@ -58,18 +58,6 @@ constraints are listed at `run_subscribe`. No test scripts a create 409 yet;
 the useful one (an unresolved duplicate fails the whole request, rolls back
 this request's created rows, keeps earlier leases) belongs with the build.
 
-## BUG-855 - IMAP attachment-name matching misses across a final sigma
-
-**Reported by:** the JMAP client-verified attachment-name search (spar lateral).
-
-IMAP's local `Attachment(Name)` evaluator (`crates/imap/src/account/search/`)
-compares lowercased strings. `str::to_lowercase` applies the final-sigma rule,
-so a filename "ΟΣ.pdf" folds to "ος.pdf" while the term "Σ.pdf" folds to
-"σ.pdf": the literal substring misses, and `Not(Name)` shows that message as
-a false hit. The JMAP verifier folds per character (`char::to_lowercase`) for
-this reason; IMAP should use the same context-free fold on both operands.
-Not verified by running code on the IMAP side.
-
 ## BUG-209 - A Graph card cannot open while its photo is unreadable
 
 **Reported by:** the Graph contact photo upload work (spar lateral).
@@ -262,22 +250,31 @@ can refresh its revision and invalidate an in-flight repair result. The
 `carried` slot merges claims, so one publication's share cannot be subtracted
 without dropping others'. The same observation identity closes it.
 
-## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
+## BUG-925 - Graph search passes a message id carrying routing separators
 
-**Reported by:** the Graph thread-search fix (latent; traced from source, not
-reproduced; a proposal for `bifrost-types`, needs a ruling).
+**Reported by:** codex cold review of the thread-search unplaced lane
+(source-traced; pre-existing on `search_messages`).
 
-JMAP (an email without `threadId`) and Graph (a hit without a usable
-`conversationId`, which Graph's CSDL leaves nullable) both fail a thread
-search page as `Protocol(ContractViolation)` for a hit they cannot place in a
-thread, because no `Page` lane can name it. That withholds the page's good
-threads AND its continuation; the error is terminal, so a server that keeps
-returning the hit blocks every later page and shared mailbox of the walk.
-The fix would be an explicit unplaceable-hit lane on the thread-search result
-in `crates/types` (the owner-qualified message id plus reason, with valid
-threads and the continuation kept), consumed by both crates, so a UI can show
-the hit as a lone message. Neither provider has been observed sending such a
-hit.
+`search_message_rows` (`crates/graph/src/account/pim/search.rs`) refuses an
+empty native message id but qualifies any other string as-is. A native id
+holding the reserved separators `foreign.rs` parses for shared-mailbox or
+public-folder routing would come back from `search_messages`, and now from
+the thread-search `unplaced` lane, as an id that hydration routes to another
+mailbox or transport. A fix validates the native id against the routing
+grammar before qualification, on both search doors.
+
+## BUG-926 - Hydration qualifies an empty native thread id
+
+**Reported by:** codex cold review of the thread-search unplaced lane
+(source-traced).
+
+Thread search treats JMAP `threadId: ""` and Graph `conversationId: ""` as no
+thread (the hit rides `ThreadSearchPage::unplaced`), but message hydration
+(`crates/jmap/src/sync/pim/message.rs`, `crates/graph/src/account/pim/hydrate.rs`)
+still returns `Message.thread_id = Some(..)` for the same empty value, and
+owner qualification can make it look non-empty. A consumer opening the lone
+match is then handed a thread that does not exist. A fix normalizes an empty
+native thread id to `None` before qualification in both hydration paths.
 
 
 ## BUG-860 - A pooled IMAP session's view is checked once, at dial
@@ -545,23 +542,17 @@ the stored participant map, but omits them from the shared attendee list.
 shared identity representation so an Outlook user can see and edit these
 attendees without treating their scheduling URI as an email address.
 
-## BUG-930 - JMAP event create can write two participants for one organizer
+## BUG-945 - JMAP attendee edits refuse an unchanged missing role
 
-`participants_from_event_create` writes an explicit organizer and every
-attendee as separate participants. A caller creating a meeting with the
-organizer also listed as a chair can send two participants with the same
-`calendarAddress`. RSVP selection then refuses that identity as ambiguous.
-Reconcile matching organizer and attendee entries at create while keeping
-the organizer role and the attendee's participation information.
+**Reported by:** review of JMAP participation-status reconciliation (lateral).
 
-## BUG-931 - JMAP attendee edits refuse an unchanged missing status
-
-The read path projects an absent `participationStatus` as `Unknown`.
-`validate_shared_attendees` refuses that value on every series attendee
-patch, even when the stored participant matched and its status would stay
-untouched. Editing one invitee can therefore fail because a different
-invitee has no stored status. Allow matched unknown values to survive
-unchanged while refusing unsupported values on new participants.
+`attendee_role` in `crates/jmap/src/sync/calendar_mapping.rs` projects an
+absent roles map or a map with no enabled projected roles as
+`AttendeeRole::Unknown`. The series attendee encoder rejects that shared
+value even when the same participant retains the same stored roles. A
+caller editing another invitee can therefore fail to write the list.
+Preserve the stored roles for an unchanged projection and still refuse
+an unknown role on a new attendee.
 
 ## BUG-866 - JMAP update allows organizer-only edits on a received invitation
 
@@ -642,20 +633,6 @@ explicitly declared 7bit. Per-entity encoding validation needs to account
 for a multipart container's declared encoding and its children's
 encodings. Source-traced while adding SMTP wire preflight.
 
-## BUG-830 - IMAP draft submission attributes an omitted FETCH body to the caller
-
-**Reported by:** review of the shared IMAP hydration body selector (read from
-source).
-
-In `crates/imap/src/account/compose/mod.rs`, draft submission folds the FETCH
-rows for the requested UID and decodes the whole body. If the tagged OK
-includes a UID-bearing row without the requested body bytes, the code stops
-before SMTP but uses `pim_malformed`, reporting `Request(Malformed)` with
-`ClientBug` recovery. A live draft with an omitted payload should report the
-provider omission as `Protocol(MissingField)` under `DraftSend` and retain
-evidence that submission was unsent. The no-row case needs its own absence
-classification.
-
 ## BUG-825 - A claims challenge on an anonymous Graph request is offered as the account's sign-in
 
 **Reported by:** the claims-challenge delivery fix (spar review, lateral).
@@ -698,3 +675,16 @@ unselected 412. The 412 remains in attempt history, but the terminal timeout
 drives classification. Consumers of the shared HTTP classification lose the
 concurrency conflict that would tell them to refresh stale state before
 retrying the write.
+
+## BUG-940 - An interrupted draft read can make IMAP report an uncertain send
+
+**Reported by:** review of successful draft FETCH replies (lateral).
+
+In `crates/imap/src/account/compose/mod.rs`, `fetch_full_message` maps
+selection and FETCH errors with `folder_err` under `DraftSend`. A transport
+drop after the FETCH goes on the wire preserves the read's `InFlight`
+evidence. The recovery classifier can then ask the caller to reconcile a
+non-idempotent send, even though SMTP was never reached. Classify failures
+of draft selection and retrieval as unsent submission preflight, while
+retaining the read failure classification. A duplex transcript interrupted
+after FETCH should pin same-request transport recovery and no SMTP attempt.
