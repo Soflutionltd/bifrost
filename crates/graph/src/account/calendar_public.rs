@@ -763,15 +763,33 @@ fn response(value: Option<String>) -> RsvpStatus {
         _ => RsvpStatus::Unknown,
     }
 }
-fn mailbox(node: &Node) -> Option<(String, Option<String>)> {
-    let m = node.child("Mailbox")?;
-    if m.value("RoutingType")
-        .is_some_and(|s| !s.eq_ignore_ascii_case("SMTP"))
-    {
-        return None;
+
+fn calendar_mailbox_address(mailbox: &Node) -> Option<CalendarAddress> {
+    let address = mailbox.value("EmailAddress")?;
+    let routing = mailbox.value("RoutingType");
+    let routing = routing.as_deref().unwrap_or("SMTP");
+    if routing.eq_ignore_ascii_case("SMTP") {
+        return Some(CalendarAddress::Email(address));
     }
-    Some((m.value("EmailAddress")?, m.value("Name")))
+    if bifrost_types::calendar::is_scheduling_uri(&address) {
+        return Some(CalendarAddress::Uri(address));
+    }
+
+    // Outlook users expect to see Exchange-only organizers and attendees.
+    // Keep a typed identity even when EWS supplies only
+    // a routing type and an opaque address such as a legacy DN.
+    let scheme = if routing.eq_ignore_ascii_case("EX") {
+        "x500".to_string()
+    } else {
+        routing.to_ascii_lowercase()
+    };
+    let uri = format!(
+        "{scheme}:{}",
+        bifrost_net::url::encode_query_value(&address)
+    );
+    bifrost_types::calendar::is_scheduling_uri(&uri).then_some(CalendarAddress::Uri(uri))
 }
+
 /// The series an EWS `Recurrence` describes, read the way the REST lane reads
 /// Graph's `patternedRecurrence`: a part that cannot be read is left out and
 /// the recurrence marked `incomplete`, never a failed row. An Outlook user
@@ -920,10 +938,12 @@ fn project(
     ] {
         if let Some(group) = node.child(field) {
             for row in &group.children {
-                if let Some((email, name)) = mailbox(row) {
+                if let Some(mailbox) = row.child("Mailbox")
+                    && let Some(address) = calendar_mailbox_address(mailbox)
+                {
                     attendees.push(EventAttendee {
-                        address: CalendarAddress::Email(email),
-                        name,
+                        address,
+                        name: mailbox.value("Name"),
                         role,
                         status: response(row.value("ResponseType")),
                     });
@@ -1016,10 +1036,12 @@ fn project(
         self_response: response(node.value("MyResponseType")),
         organizer: node
             .child("Organizer")
-            .and_then(mailbox)
-            .map(|(email, name)| EventOrganizer {
-                address: CalendarAddress::Email(email),
-                name,
+            .and_then(|organizer| organizer.child("Mailbox"))
+            .and_then(|mailbox| {
+                Some(EventOrganizer {
+                    address: calendar_mailbox_address(mailbox)?,
+                    name: mailbox.value("Name"),
+                })
             }),
         attendees,
         reminders: Vec::new(),
@@ -1183,6 +1205,72 @@ mod tests {
         );
         assert_eq!(script.requests().len(), 1);
     }
+    #[tokio::test]
+    async fn public_event_get_preserves_non_smtp_attendees() {
+        let item = item("meeting", "Single").replace(
+            "</t:CalendarItem>",
+            concat!(
+                "<t:OptionalAttendees><t:Attendee><t:Mailbox><t:Name>Lin</t:Name>",
+                "<t:EmailAddress>sip:lin@example.test</t:EmailAddress><t:RoutingType>SIP</t:RoutingType>",
+                "</t:Mailbox><t:ResponseType>Accept</t:ResponseType></t:Attendee></t:OptionalAttendees>",
+                "<t:Resources><t:Attendee><t:Mailbox><t:Name>Room</t:Name>",
+                "<t:EmailAddress>/o=Org/cn=Meeting Room</t:EmailAddress><t:RoutingType>EX</t:RoutingType>",
+                "</t:Mailbox><t:ResponseType>Decline</t:ResponseType></t:Attendee></t:Resources>",
+                "</t:CalendarItem>",
+            ),
+        );
+        let (_, account) = account(vec![get_soap(&item)]);
+        seed(&account, "cal", "IPF.Appointment", true).await;
+        let event =
+            bifrost_types::Account::event_get(&account, foreign::public_event("cal", "meeting"))
+                .await
+                .unwrap();
+        assert_eq!(
+            event.attendees,
+            [
+                EventAttendee {
+                    address: CalendarAddress::Email("grace@example.test".into()),
+                    name: Some("Grace".into()),
+                    role: AttendeeRole::Required,
+                    status: RsvpStatus::Tentative,
+                },
+                EventAttendee {
+                    address: CalendarAddress::Uri("sip:lin@example.test".into()),
+                    name: Some("Lin".into()),
+                    role: AttendeeRole::Optional,
+                    status: RsvpStatus::Accepted,
+                },
+                EventAttendee {
+                    address: CalendarAddress::Uri("x500:%2Fo%3DOrg%2Fcn%3DMeeting%20Room".into()),
+                    name: Some("Room".into()),
+                    role: AttendeeRole::Resource,
+                    status: RsvpStatus::Declined,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn public_event_get_preserves_non_smtp_organizer() {
+        let item = item("meeting", "Single").replace(
+            "<t:EmailAddress>ada@example.test</t:EmailAddress><t:RoutingType>SMTP</t:RoutingType>",
+            "<t:EmailAddress>/o=Org/cn=Ada</t:EmailAddress><t:RoutingType>EX</t:RoutingType>",
+        );
+        let (_, account) = account(vec![get_soap(&item)]);
+        seed(&account, "cal", "IPF.Appointment", true).await;
+        let event =
+            bifrost_types::Account::event_get(&account, foreign::public_event("cal", "meeting"))
+                .await
+                .unwrap();
+        assert_eq!(
+            event.organizer,
+            Some(EventOrganizer {
+                address: CalendarAddress::Uri("x500:%2Fo%3DOrg%2Fcn%3DAda".into()),
+                name: Some("Ada".into()),
+            })
+        );
+    }
+
     #[tokio::test]
     async fn nc2c_expands_instances_and_resolves_each_occurrence_independently() {
         let a = item("occurrence-1", "Occurrence");

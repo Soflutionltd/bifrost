@@ -491,6 +491,14 @@ master's zone, or its date when the master is all-day. A timed master's
 bounds are projected as wall clocks in their own zones with the instant
 attached.
 
+Organizer and attendee mailboxes with SMTP or omitted routing types
+project as email addresses. For other routing types, the projection keeps
+existing scheduling URIs verbatim. When EWS supplies an opaque address,
+the projection percent-encodes it and uses the lowercase routing type
+as the URI scheme, with `x500` for `EX`. Rows need a usable address.
+Outlook users expect to see who organized the meeting and who was invited,
+including people with Exchange-only addresses.
+
 A master lookup that fails as a request, or answers with an error other than
 `ErrorItemNotFound` or `ErrorAccessDenied`, fails the read and leaves the
 cursor replayable. A master gone or denied, or naming no resolvable zone or
