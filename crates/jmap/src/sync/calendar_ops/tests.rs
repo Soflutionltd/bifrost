@@ -7,11 +7,11 @@ use crate::calendar_event::{
 use crate::sync::page_cursor::PageKind;
 use bifrost_types::calendar::{OccurrenceKey, ViewerZone};
 use bifrost_types::{
-    AccountError, AccountErrorKind, AccountOperation, AttendeeRole, CalendarEvent, CalendarId,
-    CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer,
-    EventPatch, EventRange, EventRecurrence, EventSearchRequest, EventStatus, EventTime,
-    EventVisibility, Page, ProtocolKind, RecurrenceEdit, ReminderRelativeTo, ReminderTrigger,
-    RsvpStatus,
+    AccountError, AccountErrorKind, AccountOperation, AttendeeRole, CalendarAddress, CalendarEvent,
+    CalendarId, CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId,
+    EventOrganizer, EventPatch, EventRange, EventRecurrence, EventSearchRequest, EventStatus,
+    EventTime, EventVisibility, Page, ProtocolKind, RecurrenceEdit, ReminderRelativeTo,
+    ReminderTrigger, RsvpStatus,
 };
 use serde_json::{Map, Value, json};
 
@@ -2206,7 +2206,7 @@ fn create_payload_stamps_jscalendar_types() {
         visibility: EventVisibility::Default,
         organizer: None,
         attendees: vec![EventAttendee {
-            email: "a@example.test".to_string(),
+            address: CalendarAddress::Email("a@example.test".to_string()),
             name: None,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
@@ -3897,7 +3897,7 @@ fn an_attendee_patch_preserves_the_owner_participant() {
     };
     let patch = EventPatch {
         attendees: Some(vec![EventAttendee {
-            email: "a@example.test".to_string(),
+            address: CalendarAddress::Email("a@example.test".to_string()),
             name: None,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
@@ -3948,7 +3948,7 @@ fn an_attendee_matching_the_owner_updates_it_in_place() {
     let merged = reconcile_participants(
         Some(&owners),
         &[EventAttendee {
-            email: "Owner@Example.Test".to_string(),
+            address: CalendarAddress::Email("Owner@Example.Test".to_string()),
             name: Some("The Owner".to_string()),
             role: AttendeeRole::Chair,
             status: RsvpStatus::Accepted,
@@ -3982,7 +3982,7 @@ fn fresh_attendee_keys_skip_a_colliding_owner_key() {
     let merged = reconcile_participants(
         Some(&owners),
         &[EventAttendee {
-            email: "a@example.test".to_string(),
+            address: CalendarAddress::Email("a@example.test".to_string()),
             name: None,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
@@ -4019,16 +4019,25 @@ fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_field
     let patch = EventPatch {
         attendees: Some(vec![
             EventAttendee {
-                email: "new@example.test".into(),
+                address: CalendarAddress::Email("new@example.test".into()),
                 name: None,
                 role: AttendeeRole::Required,
                 status: RsvpStatus::NeedsAction,
             },
+            // p1 is scheduled at its calendarAddress, which is the identity
+            // it projects as; its contact email is not.
             EventAttendee {
-                email: "A@example.test".into(),
+                address: CalendarAddress::Email("scheduler@example.test".into()),
                 name: Some("A".into()),
                 role: AttendeeRole::Optional,
                 status: RsvpStatus::Tentative,
+            },
+            // p9 projects as a URI attendee; listing it unchanged keeps it.
+            EventAttendee {
+                address: CalendarAddress::Uri("urn:example:delegate".into()),
+                name: None,
+                role: AttendeeRole::Unknown,
+                status: RsvpStatus::Unknown,
             },
         ]),
         ..Default::default()
@@ -4056,6 +4065,7 @@ fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_field
     assert_eq!(participants["p1"]["expectReply"], false);
     assert_eq!(participants["p1"]["delegatedFrom"], json!({"p9": true}));
     assert_eq!(participants["p9"], event.participants().unwrap()["p9"]);
+    assert_eq!(participants.len(), 3);
     let rsvp = jmap_rsvp_patch_from_participants(
         Some(participants),
         &["mailto:scheduler@example.test".into()],
@@ -4108,7 +4118,7 @@ async fn series_attendee_edit_preserves_missing_status() {
     assert_eq!(participants["p2"]["participationStatus"], "accepted");
 
     let mut new_attendee = projected[0].clone();
-    new_attendee.email = "new@example.test".into();
+    new_attendee.address = CalendarAddress::Email("new@example.test".into());
     let mut changed_status = projected[1].clone();
     changed_status.status = RsvpStatus::Unknown;
     for attendee in [new_attendee, changed_status] {
@@ -4155,7 +4165,7 @@ fn series_attendee_edit_preserves_missing_role() {
         assert_eq!(edited["p1"], stored["p1"]);
         assert_eq!(edited["p2"]["name"], "Guest");
 
-        projected[0].email = "new@example.test".into();
+        projected[0].address = CalendarAddress::Email("new@example.test".into());
         projected[0].status = RsvpStatus::NeedsAction;
         assert_eq!(
             reconcile_participants(Some(&stored), &projected),
@@ -4189,10 +4199,21 @@ fn mailto_only_attendees_project_and_can_be_edited_or_removed() {
     }))
     .unwrap();
     let mut projected = attendees(Some(&stored)).unwrap();
-    assert_eq!(projected.len(), 2);
-    assert_eq!(projected[0].email, "guest+tag@example.test");
+    assert_eq!(projected.len(), 3);
+    assert_eq!(
+        projected[0].address,
+        CalendarAddress::Email("guest+tag@example.test".into())
+    );
     assert_eq!(projected[0].status, RsvpStatus::Accepted);
-    assert_eq!(projected[1].email, "chair@example.test");
+    // The stored map iterates in key order: attendee, delegate, owner.
+    assert_eq!(
+        projected[2].address,
+        CalendarAddress::Email("chair@example.test".into())
+    );
+    assert_eq!(
+        projected[1].address,
+        CalendarAddress::Uri("urn:example:delegate".into())
+    );
 
     projected[0].name = Some("Guest".into());
     let edited = reconcile_participants(Some(&stored), &projected).unwrap();
@@ -4202,6 +4223,7 @@ fn mailto_only_attendees_project_and_can_be_edited_or_removed() {
         edited["attendee"]["calendarAddress"],
         stored["attendee"]["calendarAddress"]
     );
+    assert_eq!(edited["delegate"], stored["delegate"]);
 
     projected.remove(0);
     let edited = reconcile_participants(Some(&stored), &projected).unwrap();
@@ -4209,6 +4231,91 @@ fn mailto_only_attendees_project_and_can_be_edited_or_removed() {
     assert_eq!(edited["owner"], stored["owner"]);
     assert_eq!(edited["delegate"], stored["delegate"]);
     assert_eq!(edited["invalid"], stored["invalid"]);
+}
+
+/// A participant scheduled at a non-mailto URI is an attendee an Outlook
+/// user sees and can remove, matched by that URI even when it also carries a
+/// contact email; two such participants sharing one contact email stay
+/// distinct, and a new URI attendee is written without inventing an email.
+#[test]
+fn uri_attendees_project_by_scheduling_address_and_are_editable() {
+    let stored: Map<String, Value> = serde_json::from_value(json!({
+        "r1": {
+            "calendarAddress": "urn:uuid:room-1",
+            "email": "office@example.test",
+            "name": "Room 1",
+            "roles": {"attendee": true},
+            "participationStatus": "accepted",
+            "x-kept": true
+        },
+        "r2": {
+            "calendarAddress": "urn:uuid:room-2",
+            "email": "office@example.test",
+            "roles": {"attendee": true},
+            "participationStatus": "tentative"
+        }
+    }))
+    .unwrap();
+    let mut projected = attendees(Some(&stored)).unwrap();
+    assert_eq!(
+        projected
+            .iter()
+            .map(|a| a.address.clone())
+            .collect::<Vec<_>>(),
+        [
+            CalendarAddress::Uri("urn:uuid:room-1".into()),
+            CalendarAddress::Uri("urn:uuid:room-2".into()),
+        ]
+    );
+    assert_eq!(projected[0].name.as_deref(), Some("Room 1"));
+
+    projected[0].name = Some("Big room".into());
+    projected.remove(1);
+    let edited = reconcile_participants(Some(&stored), &projected).unwrap();
+    assert_eq!(edited.len(), 1);
+    assert_eq!(edited["r1"]["name"], "Big room");
+    assert_eq!(edited["r1"]["email"], "office@example.test");
+    assert_eq!(edited["r1"]["x-kept"], true);
+
+    projected.push(EventAttendee {
+        address: CalendarAddress::Uri("sip:desk@example.test".into()),
+        name: None,
+        role: AttendeeRole::Required,
+        status: RsvpStatus::NeedsAction,
+    });
+    let edited = reconcile_participants(Some(&stored), &projected).unwrap();
+    let added = edited["p0"].as_object().unwrap();
+    assert_eq!(added["calendarAddress"], "sip:desk@example.test");
+    assert!(!added.contains_key("email"));
+
+    projected[1].address = CalendarAddress::Uri("sip:bad address".into());
+    assert!(reconcile_participants(Some(&stored), &projected).is_err());
+}
+
+/// A URI participant whose role the shared model cannot carry stays out of
+/// the projection and survives an attendee edit, instead of failing the read;
+/// a participant with a malformed calendarAddress is never matched by its
+/// contact email.
+#[test]
+fn unprojectable_uri_and_malformed_address_participants_are_kept_aside() {
+    let stored: Map<String, Value> = serde_json::from_value(json!({
+        "odd": {"calendarAddress": "urn:uuid:odd", "roles": {"required": true}},
+        "bad": {"calendarAddress": 7, "email": "bad@example.test",
+                "roles": {"attendee": true}}
+    }))
+    .unwrap();
+    assert!(attendees(Some(&stored)).unwrap().is_empty());
+    let added = EventAttendee {
+        address: CalendarAddress::Email("bad@example.test".into()),
+        name: None,
+        role: AttendeeRole::Required,
+        status: RsvpStatus::NeedsAction,
+    };
+    let edited = reconcile_participants(Some(&stored), &[added]).unwrap();
+    assert_eq!(edited["odd"], stored["odd"]);
+    assert_eq!(edited["bad"], stored["bad"]);
+    assert_eq!(edited["p0"]["calendarAddress"], "mailto:bad@example.test");
+    assert_eq!(edited.len(), 3);
 }
 
 #[test]
@@ -4420,18 +4527,19 @@ fn attendees_read_roles_from_jscalendar_roles() {
 fn participants_write_roles_to_jscalendar_roles() {
     let participants = participants_from_attendees(&[
         EventAttendee {
-            email: "required?tag+info@example.test".to_string(),
+            address: CalendarAddress::Email("required?tag+info@example.test".to_string()),
             name: None,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         },
         EventAttendee {
-            email: "room@example.test".to_string(),
+            address: CalendarAddress::Email("room@example.test".to_string()),
             name: None,
             role: AttendeeRole::Resource,
             status: RsvpStatus::Accepted,
         },
-    ]);
+    ])
+    .expect("participants");
 
     assert_eq!(
         participants["p0"]["calendarAddress"],
@@ -4475,7 +4583,7 @@ fn create_payload_writes_organizer_as_owner_participant() {
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
         organizer: Some(EventOrganizer {
-            email: "owner@example.test".to_string(),
+            address: CalendarAddress::Email("owner@example.test".to_string()),
             name: Some("Owner".to_string()),
         }),
         attendees: Vec::new(),
@@ -4514,18 +4622,18 @@ fn create_payload_merges_organizer_with_matching_attendee() {
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
         organizer: Some(EventOrganizer {
-            email: "owner@example.test".into(),
+            address: CalendarAddress::Email("owner@example.test".into()),
             name: Some("Organizer".into()),
         }),
         attendees: vec![
             EventAttendee {
-                email: "owner@EXAMPLE.test".into(),
+                address: CalendarAddress::Email("owner@EXAMPLE.test".into()),
                 name: Some("Chair".into()),
                 role: AttendeeRole::Chair,
                 status: RsvpStatus::Accepted,
             },
             EventAttendee {
-                email: "guest@example.test".into(),
+                address: CalendarAddress::Email("guest@example.test".into()),
                 name: None,
                 role: AttendeeRole::Required,
                 status: RsvpStatus::NeedsAction,
@@ -5336,9 +5444,13 @@ fn organizer_requires_an_enabled_owner_role() {
     assert_eq!(
         organizer(participants.as_object())
             .expect("organizer")
-            .email,
-        "organizer@example.test"
+            .address,
+        CalendarAddress::Email("organizer@example.test".into())
     );
+    // An owner with no scheduling address is not offered as an organizer
+    // with an empty address.
+    let participants = json!({"a": {"roles": {"owner": true}, "name": "Nobody"}});
+    assert_eq!(organizer(participants.as_object()), None);
 }
 
 #[tokio::test]
@@ -5412,7 +5524,10 @@ async fn ignored_override_address_cannot_change_projection_or_rsvp() {
         .await
         .expect("occurrence");
     assert_eq!(projected.title.as_deref(), Some("Moved"));
-    assert_eq!(projected.attendees[0].email, "attendee@example.test");
+    assert_eq!(
+        projected.attendees[0].address.email(),
+        Some("attendee@example.test")
+    );
     rsvp(transport.account(), id, RsvpStatus::Declined)
         .await
         .expect("the inherited participant can answer");

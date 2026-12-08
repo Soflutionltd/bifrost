@@ -351,6 +351,14 @@ properties (organizer included) and non-VEVENT components such as VTIMEZONE
 stay. A `visibility` resolving to `Default` strips CLASS, as create writes
 none. Override VEVENTs survive scalar patches.
 
+ORGANIZER and ATTENDEE values project as the shared `CalendarAddress`: a
+`mailto:` value is `Email`, any other value passing `is_scheduling_uri`
+(`urn:uuid:`, `sip:`, ...) is `Uri` and is written back verbatim, so an
+Outlook user sees, keeps and can remove such an attendee. An ATTENDEE whose
+value is neither never reaches the projected list, so an attendee patch (an
+RSVP included) keeps its line untouched rather than deleting it. Rewritten
+ATTENDEE lines carry only the address, `CN`, `ROLE` and `PARTSTAT`.
+
 `PatchError` classifies what stopped a patch:
 
 | Error | Kind | Cause |
@@ -546,3 +554,8 @@ the same splice. The iTIP `METHOD:REPLY` it posts carries `PRODID`, `UID`, any
 nonzero `SEQUENCE`, `DTSTAMP`, `ORGANIZER` and the answering `ATTENDEE`, and
 no `DTSTART`, `DTEND` or `DURATION`: RFC 5546 section 3.2.3 makes them optional
 and any included must match the request, so the reply needs no VTIMEZONE.
+The answering attendee is found by mailbox only, and an organizer whose
+address is a non-mailbox URI is refused `Unsupported` before anything is
+posted: this client's discovery keeps only a `mailto:` user address and its
+outbox POST names `mailto:` originator and recipient. RFC 6638 allows other
+calendar-user addresses, so this is a client limit, not a protocol one.

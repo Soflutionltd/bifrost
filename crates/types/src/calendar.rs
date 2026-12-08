@@ -577,10 +577,127 @@ pub struct EventReminder {
     pub action: Option<String>,
 }
 
+/// The scheduling identity of an attendee or organizer: where invitations
+/// and replies for that calendar user are routed.
+///
+/// Most calendar users are mailboxes. CalDAV `CAL-ADDRESS` values and JMAP
+/// `calendarAddress` may also name a user by another URI (`urn:uuid:`,
+/// `sip:`, `tel:`, a server-specific scheme). An Outlook user expects such an
+/// attendee listed with their name and response and removable like any
+/// other, and never expects the URI to be treated as a mail address, nor a
+/// separate contact mailbox to become the invitation destination. So the
+/// identity is the scheduling address itself: a provider whose scheduling
+/// address is a single-mailbox `mailto:` projects [`Self::Email`], any other
+/// valid URI projects [`Self::Uri`] even when the provider also stores a
+/// contact email. A provider that can only route to mailboxes (Graph, Google)
+/// refuses a write carrying [`Self::Uri`] as `Unsupported` before any I/O
+/// rather than dropping the row or inventing a mailbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CalendarAddress {
+    /// A mailbox (RFC 5322 addr-spec), without the `mailto:` scheme.
+    Email(String),
+    /// A scheduling URI that is not a mailbox, in the spelling the provider
+    /// gave it. Writers check it with [`is_scheduling_uri`] before sending.
+    Uri(String),
+}
+
+impl CalendarAddress {
+    /// The scheduling mailbox, when the identity is one. `None` for a URI
+    /// identity, even when the provider also stores a contact mailbox.
+    #[must_use]
+    pub fn email(&self) -> Option<&str> {
+        match self {
+            Self::Email(email) => Some(email),
+            Self::Uri(_) => None,
+        }
+    }
+
+    /// The identity as text for display and search: the mailbox, or the URI.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Email(value) | Self::Uri(value) => value,
+        }
+    }
+}
+
+/// Whether `value` is an absolute URI (RFC 3986 section 3) a calendar writer
+/// may send as a non-mailbox scheduling address: a scheme of a letter then
+/// letters, digits, `+`, `-` or `.`, a colon, and a non-empty remainder made
+/// only of unreserved, reserved and well-formed percent-encoded octets.
+/// Square brackets appear only as one `[...]` IP-literal host after `//` and
+/// optional userinfo, and at most one `#` begins a fragment. This is a
+/// syntax screen, not a full RFC 3986 parser. `mailto:` is refused: a
+/// mailbox is [`CalendarAddress::Email`].
+#[must_use]
+pub fn is_scheduling_uri(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return false;
+    };
+    let mut scheme_bytes = scheme.bytes();
+    if !scheme_bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        || scheme.eq_ignore_ascii_case("mailto")
+        || rest.is_empty()
+    {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match byte {
+            b'%' => {
+                if !bytes
+                    .get(index + 1..index + 3)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                {
+                    return false;
+                }
+                index += 3;
+                continue;
+            }
+            b'[' | b']' => {}
+            _ if byte.is_ascii_alphanumeric() || b"-._~:/?#@!$&'()*+,;=".contains(&byte) => {}
+            _ => return false,
+        }
+        index += 1;
+    }
+    if rest.matches('#').count() > 1 {
+        return false;
+    }
+    match (rest.find('['), rest.find(']')) {
+        (None, None) => true,
+        (Some(open), Some(close)) => {
+            // `//` then optional `userinfo@`, then the IP-literal host, which
+            // must end the authority (a port, path, query or fragment after).
+            let before = &rest[..open];
+            let authority_start = before == "//"
+                || (before.starts_with("//")
+                    && before.ends_with('@')
+                    && !before[2..before.len() - 1].contains(['/', '?', '#', '@']));
+            let literal = &rest[open + 1..close];
+            let after = &rest[close + 1..];
+            authority_start
+                && close > open + 1
+                && rest.matches('[').count() == 1
+                && rest.matches(']').count() == 1
+                && (literal
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+                    && literal.contains(':')
+                    || literal.starts_with(['v', 'V']))
+                && (after.is_empty() || after.starts_with([':', '/', '?', '#']))
+        }
+        _ => false,
+    }
+}
+
 /// Event attendee.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventAttendee {
-    pub email: String,
+    pub address: CalendarAddress,
     pub name: Option<String>,
     pub role: AttendeeRole,
     pub status: RsvpStatus,
@@ -589,7 +706,7 @@ pub struct EventAttendee {
 /// Event organizer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventOrganizer {
-    pub email: String,
+    pub address: CalendarAddress,
     pub name: Option<String>,
 }
 
@@ -950,6 +1067,41 @@ impl EventSearchRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduling_uris_are_absolute_well_formed_non_mailto_uris() {
+        for good in [
+            "urn:uuid:7f1c2e8a-0000-4000-8000-000000000001",
+            "sip:desk@example.test",
+            "tel:+47-1234",
+            "https://cal.example.test/u/ada?x=1#y",
+            "http://[2001:db8::1]/principal",
+            "https://user@[2001:db8::1]:8443/u",
+            "x-cal:ab%2Fcd",
+        ] {
+            assert!(is_scheduling_uri(good), "{good}");
+        }
+        for bad in [
+            "",
+            "urn",
+            "urn:",
+            "1urn:x",
+            "mailto:a@example.test",
+            "MAILTO:a@example.test",
+            "sip:bad address",
+            "urn:x%ZZ",
+            "urn:x%4",
+            "https://[broken",
+            "https://[broken]/u",
+            "https://[::1]x/u",
+            "urn:x#one#two",
+            "https://a/[b]",
+            "urn:a\r\nX-EVIL:1",
+            "urn:\u{e9}",
+        ] {
+            assert!(!is_scheduling_uri(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn unknown_event_time_retains_all_day_mode_without_inventing_a_date() {

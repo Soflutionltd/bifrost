@@ -389,8 +389,10 @@ Event ids embed the calendar (`{calendar}::{event}`); Search API hits use the
 `$mailbox` sentinel routed through `/me/events/{id}`. An `EventId` without
 the separator was never minted here, so `split_event_id` refuses it as
 `Request(Malformed)` on `event`. A server-derived organizer, a
-non-`Confirmed` status and an RSVP value Graph has no action for are
-`Unsupported`; RSVP uses `accept`, `decline` and `tentativelyAccept`.
+non-`Confirmed` status, an attendee whose `CalendarAddress` is a non-mailbox
+`Uri` (Graph invites SMTP mailboxes only; dropping the row or inventing a
+mailbox would change the guest list, so it is refused before any request) and
+an RSVP value Graph has no action for are `Unsupported`; RSVP uses `accept`, `decline` and `tentativelyAccept`.
 Updates send sparse PATCH, scalar clears as null; an empty attendee list is
 sent as `[]` and clears attendees.
 

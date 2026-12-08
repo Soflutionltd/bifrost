@@ -20,8 +20,8 @@ use bifrost_types::{
     AccountErrorKind, Cause, Protocol, ProtocolErrorKind, TransmissionState, WireCause,
 };
 use bifrost_types::{
-    AttendeeRole, Calendar, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee,
-    EventAvailability, EventCreate, EventId, EventOrganizer, EventPatch, EventRange,
+    AttendeeRole, Calendar, CalendarAddress, CalendarEvent, CalendarId, CalendarProvenance,
+    EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer, EventPatch, EventRange,
     EventRecurrence, EventSearchRequest, EventStatus, EventTime, EventTimeKind, EventVisibility,
     Page, ProtocolKind, RsvpStatus,
 };
@@ -1669,7 +1669,7 @@ fn event_from_google(
         self_response: RsvpStatus::Unknown,
         organizer: event.organizer.and_then(|organizer| {
             Some(EventOrganizer {
-                email: organizer.email?,
+                address: CalendarAddress::Email(organizer.email?),
                 name: organizer.display_name,
             })
         }),
@@ -1806,7 +1806,7 @@ fn google_event_from_patch(
 
 fn attendee_from_google(attendee: GoogleAttendee) -> Option<EventAttendee> {
     Some(EventAttendee {
-        email: attendee.email?,
+        address: CalendarAddress::Email(attendee.email?),
         name: attendee.display_name,
         role: attendee.resource.map_or_else(
             || {
@@ -1856,8 +1856,22 @@ fn google_attendee(
     attendee: &EventAttendee,
     operation: AccountOperation,
 ) -> Result<GoogleAttendee, AccountError> {
+    // Google invites mailboxes only. An attendee whose scheduling identity
+    // is another URI cannot be expressed: dropping the row would report
+    // success for a different guest list and inventing a mailbox would invite
+    // someone else, so an Outlook user is told it cannot be saved. This runs
+    // while the patch is encoded, before any snapshot read or calendar move.
+    let Some(email) = attendee.address.email() else {
+        return Err(error::into_account_error(
+            crate::error::Error::unsupported_with(
+                operation,
+                "Google Calendar attendees must be mailboxes; a non-mailbox scheduling address cannot be written",
+            ),
+            GmailErrorContext::calendar_collection(operation),
+        ));
+    };
     Ok(GoogleAttendee {
-        email: Some(attendee.email.clone()),
+        email: Some(email.to_string()),
         display_name: attendee.name.clone(),
         response_status: Some(attendee_status_value(attendee.status, operation)?.to_string()),
         optional: Some(matches!(attendee.role, AttendeeRole::Optional)),
@@ -5067,7 +5081,7 @@ mod tests {
 
         let google = google_attendee(
             &EventAttendee {
-                email: "room@example.test".to_string(),
+                address: CalendarAddress::Email("room@example.test".to_string()),
                 name: None,
                 role: AttendeeRole::Resource,
                 status: RsvpStatus::Accepted,
@@ -5143,7 +5157,7 @@ mod tests {
             let (client, script) = scripted_client(Vec::new());
             let mut event = create_with("2026-06-02T12:00:00Z", "2026-06-02T13:00:00Z");
             event.attendees.push(EventAttendee {
-                email: "person@example.test".to_string(),
+                address: CalendarAddress::Email("person@example.test".to_string()),
                 name: None,
                 role: AttendeeRole::Required,
                 status,
@@ -5161,7 +5175,7 @@ mod tests {
             let patch = EventPatch {
                 calendar_id: Some(CalendarId("destination".to_string())),
                 attendees: Some(vec![EventAttendee {
-                    email: "person@example.test".to_string(),
+                    address: CalendarAddress::Email("person@example.test".to_string()),
                     name: None,
                     role: AttendeeRole::Required,
                     status,
@@ -5180,6 +5194,42 @@ mod tests {
                 "unsupported attendee state must be refused before moving the event"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn uri_attendees_are_refused_before_create_or_move() {
+        let attendee = EventAttendee {
+            address: CalendarAddress::Uri("urn:uuid:room-1".to_string()),
+            name: Some("Room 1".to_string()),
+            role: AttendeeRole::Required,
+            status: RsvpStatus::NeedsAction,
+        };
+        let (client, script) = scripted_client(Vec::new());
+        let mut event = create_with("2026-06-02T12:00:00Z", "2026-06-02T13:00:00Z");
+        event.attendees.push(attendee.clone());
+        let error = create(client, event)
+            .await
+            .expect_err("Google cannot invite a URI");
+        assert!(matches!(
+            error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::EventCreate)
+        ));
+        assert!(script.requests().is_empty());
+
+        let (client, script) = scripted_client(Vec::new());
+        let patch = EventPatch {
+            calendar_id: Some(CalendarId("destination".to_string())),
+            attendees: Some(vec![attendee]),
+            ..EventPatch::default()
+        };
+        let error = update(client, EventId("source::event-1".to_string()), patch)
+            .await
+            .expect_err("Google cannot invite a URI");
+        assert!(matches!(
+            error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        ));
+        assert!(script.requests().is_empty());
     }
 
     #[test]
@@ -5295,7 +5345,7 @@ mod tests {
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,
             organizer: Some(EventOrganizer {
-                email: "owner@example.test".to_string(),
+                address: CalendarAddress::Email("owner@example.test".to_string()),
                 name: None,
             }),
             attendees: Vec::new(),

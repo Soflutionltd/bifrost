@@ -24,10 +24,10 @@ use bifrost_types::calendar::{
     OccurrenceKey, RecurrenceDate, RecurrenceEndKind, RecurrenceUntil, SeriesClock,
 };
 use bifrost_types::{
-    AccountError, AccountOperation, AttendeeRole, Calendar, CalendarEvent, CalendarId,
-    CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer,
-    EventPatch, EventRecurrence, EventReminder, EventStatus, EventTime, EventTimeKind,
-    EventVisibility, ProtocolKind, ReminderRelativeTo, ReminderTrigger, RsvpStatus,
+    AccountError, AccountOperation, AttendeeRole, Calendar, CalendarAddress, CalendarEvent,
+    CalendarId, CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId,
+    EventOrganizer, EventPatch, EventRecurrence, EventReminder, EventStatus, EventTime,
+    EventTimeKind, EventVisibility, ProtocolKind, ReminderRelativeTo, ReminderTrigger, RsvpStatus,
 };
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, Timestamp, civil};
@@ -1314,8 +1314,10 @@ fn validate_partial_recurrence<'a>(
 }
 
 /// Keep scheduling identities and provider fields when an Outlook user
-/// edits the attendee list. The list controls attendees with a projected email, while
-/// the organizer and participants outside that projection stay on the event.
+/// edits the attendee list. The list controls every participant with a
+/// projected scheduling address (mailbox or other URI), matched by that
+/// address, while the organizer and participants outside that projection stay
+/// on the event.
 pub(super) fn reconcile_participants(
     stored: Option<&Map<String, Value>>,
     attendees: &[EventAttendee],
@@ -1325,21 +1327,10 @@ pub(super) fn reconcile_participants(
     let mut participants = Map::new();
     let mut next_key = 0_usize;
     for attendee in attendees {
-        let calendar_address = mailto_calendar_address(&attendee.email);
+        let calendar_address = attendee_calendar_address(&attendee.address)?;
         let mut matches = stored.iter().filter_map(|(key, value)| {
             let entry = value.as_object()?;
-            let email_matches = entry
-                .get("email")
-                .and_then(Value::as_str)
-                .is_some_and(|email| email.eq_ignore_ascii_case(&attendee.email));
-            let address_matches = entry
-                .get("calendarAddress")
-                .and_then(Value::as_str)
-                .is_some_and(|address| {
-                    same_calendar_address(&calendar_address, address)
-                        || mailto_email(address).is_some_and(|email| email == attendee.email)
-                });
-            (email_matches || address_matches).then_some((key, entry))
+            participant_is(entry, &attendee.address, &calendar_address).then_some((key, entry))
         });
         if let Some((key, stored_entry)) = matches.next() {
             if matches.next().is_some() || participants.contains_key(key) {
@@ -1401,13 +1392,13 @@ pub(super) fn reconcile_participants(
                     break key;
                 }
             };
-            participants.insert(key, new_participant(attendee));
+            participants.insert(key, new_participant(attendee)?);
         }
     }
     for (key, value) in stored {
         if value
             .as_object()
-            .is_some_and(|entry| is_owner(entry) || matches!(participant_email(entry), Ok(None)))
+            .is_some_and(|entry| is_owner(entry) || matches!(projected_attendee(entry), Ok(None)))
         {
             participants
                 .entry(key.clone())
@@ -2253,18 +2244,20 @@ pub(super) fn rrule_integer_list(value: &Value) -> Option<String> {
         .map(|items| items.join(","))
 }
 
-pub(super) fn participants_from_attendees(attendees: &[EventAttendee]) -> Map<String, Value> {
+pub(super) fn participants_from_attendees(
+    attendees: &[EventAttendee],
+) -> Result<Map<String, Value>, &'static str> {
     attendees
         .iter()
         .enumerate()
-        .map(|(index, attendee)| (format!("p{index}"), new_participant(attendee)))
+        .map(|(index, attendee)| Ok((format!("p{index}"), new_participant(attendee)?)))
         .collect()
 }
 
-fn new_participant(attendee: &EventAttendee) -> Value {
+fn new_participant(attendee: &EventAttendee) -> Result<Value, &'static str> {
     let mut value = Map::new();
     value.insert("@type".into(), json!("Participant"));
-    write_participant_email(&mut value, &attendee.email);
+    write_participant_address(&mut value, &attendee.address)?;
     if let Some(name) = &attendee.name {
         value.insert("name".into(), json!(name));
     }
@@ -2276,15 +2269,16 @@ fn new_participant(attendee: &EventAttendee) -> Value {
     if let Some(roles) = roles_from_attendee(attendee.role) {
         value.insert("roles".into(), Value::Object(roles));
     }
-    Value::Object(value)
+    Ok(Value::Object(value))
 }
 
 fn participants_from_event_create(event: &EventCreate) -> Result<Map<String, Value>, &'static str> {
-    let mut participants = participants_from_attendees(&event.attendees);
+    let mut participants = participants_from_attendees(&event.attendees)?;
     if let Some(organizer) = &event.organizer {
-        let address = mailto_calendar_address(&organizer.email);
+        let address = attendee_calendar_address(&organizer.address)?;
         let mut matches = event.attendees.iter().enumerate().filter(|(_, attendee)| {
-            same_calendar_address(&address, &mailto_calendar_address(&attendee.email))
+            attendee_calendar_address(&attendee.address)
+                .is_ok_and(|attendee| same_calendar_address(&address, &attendee))
         });
         let mut value = Map::new();
         if let Some((index, _)) = matches.next() {
@@ -2298,7 +2292,7 @@ fn participants_from_event_create(event: &EventCreate) -> Result<Map<String, Val
             }
         }
         value.insert("@type".into(), json!("Participant"));
-        write_participant_email(&mut value, &organizer.email);
+        write_participant_address(&mut value, &organizer.address)?;
         if let Some(name) = &organizer.name {
             value.insert("name".into(), json!(name));
         }
@@ -2349,14 +2343,21 @@ fn mailto_calendar_address(email: &str) -> String {
     )
 }
 
-fn write_participant_email(value: &mut Map<String, Value>, email: &str) {
-    value.insert("email".into(), json!(email));
+fn write_participant_address(
+    value: &mut Map<String, Value>,
+    address: &CalendarAddress,
+) -> Result<(), &'static str> {
     // The shared address is the only scheduling destination the caller gives
-    // us. An Outlook user expects invitations to reach that mailbox.
+    // us. An Outlook user expects invitations to reach that mailbox, or the
+    // calendar user a non-mailbox URI names; a URI is never written as email.
+    if let CalendarAddress::Email(email) = address {
+        value.insert("email".into(), json!(email));
+    }
     value.insert(
         "calendarAddress".into(),
-        json!(mailto_calendar_address(email)),
+        json!(attendee_calendar_address(address)?),
     );
+    Ok(())
 }
 
 fn mailto_email(address: &str) -> Option<std::borrow::Cow<'_, str>> {
@@ -2383,24 +2384,98 @@ fn mailto_email(address: &str) -> Option<std::borrow::Cow<'_, str>> {
     Some(email)
 }
 
-fn participant_email(
+/// The scheduling identity of a stored participant. JSCalendar makes
+/// `calendarAddress` the identity and `email` contact information, and the
+/// two may differ: an Outlook user expects invitations to keep reaching the
+/// address the server schedules, never a contact mailbox beside it. So a
+/// present `calendarAddress` decides: a single-mailbox `mailto:` is
+/// [`CalendarAddress::Email`], another valid URI is [`CalendarAddress::Uri`],
+/// and an unusable one projects nothing (the participant stays in the stored
+/// map, untouched by attendee edits) rather than falling back to `email`.
+/// Only a participant with no scheduling address projects its `email`, as
+/// every email-only participant always has.
+fn participant_address(
     entry: &Map<String, Value>,
-) -> Result<Option<std::borrow::Cow<'_, str>>, &'static str> {
-    match entry.get("email") {
-        Some(Value::String(email)) if !email.is_empty() => {
-            Ok(Some(std::borrow::Cow::Borrowed(email)))
-        }
-        None | Some(Value::Null | Value::String(_)) => {
-            // Outlook users should see an attendee when the scheduling URI
-            // supplies a mailbox. Other URI schemes have no shared email
-            // representation and stay in the stored participant map.
-            Ok(entry
-                .get("calendarAddress")
-                .and_then(Value::as_str)
-                .and_then(mailto_email))
-        }
-        Some(_) => Err("JMAP participant email is not a string"),
+) -> Result<Option<CalendarAddress>, &'static str> {
+    let email = match entry.get("email") {
+        Some(Value::String(email)) if !email.is_empty() => Some(email),
+        None | Some(Value::Null | Value::String(_)) => None,
+        Some(_) => return Err("JMAP participant email is not a string"),
+    };
+    Ok(match entry.get("calendarAddress") {
+        None | Some(Value::Null) => email.map(|email| CalendarAddress::Email(email.clone())),
+        Some(Value::String(address)) => match mailto_email(address) {
+            Some(mailbox) => Some(CalendarAddress::Email(mailbox.into_owned())),
+            None => bifrost_types::is_scheduling_uri(address)
+                .then(|| CalendarAddress::Uri(address.clone())),
+        },
+        Some(_) => None,
+    })
+}
+
+/// The `calendarAddress` an attendee is scheduled at.
+fn attendee_calendar_address(address: &CalendarAddress) -> Result<String, &'static str> {
+    match address {
+        CalendarAddress::Email(email) => Ok(mailto_calendar_address(email)),
+        CalendarAddress::Uri(uri) if bifrost_types::is_scheduling_uri(uri) => Ok(uri.clone()),
+        _ => Err("JMAP attendee scheduling address is not a valid URI"),
     }
+}
+
+/// Whether a stored participant is the calendar user `address` names: by its
+/// `calendarAddress` when it has one, by its `email` only when it has none.
+fn participant_is(entry: &Map<String, Value>, address: &CalendarAddress, target: &str) -> bool {
+    match entry.get("calendarAddress") {
+        Some(Value::String(stored)) => {
+            same_calendar_address(target, stored)
+                || matches!(
+                    (address, mailto_email(stored)),
+                    (CalendarAddress::Email(email), Some(mailbox)) if *email == mailbox
+                )
+        }
+        None | Some(Value::Null) => match address {
+            CalendarAddress::Email(email) => entry
+                .get("email")
+                .and_then(Value::as_str)
+                .is_some_and(|stored| stored.eq_ignore_ascii_case(email)),
+            _ => false,
+        },
+        // A malformed scheduling address is not absent: the participant is
+        // hidden from the projection and never matched by its contact email.
+        Some(_) => false,
+    }
+}
+
+/// The shared attendee a stored participant projects as, or `None` when it
+/// stays outside the projection (kept untouched by attendee edits).
+///
+/// A mailbox participant with roles or a status the shared model cannot
+/// carry fails the read, as it always has. A URI participant with them is
+/// left out instead: such participants were outside the projection before
+/// URI identities were modelled, and an Outlook user expects the rest of the
+/// meeting to stay readable rather than lose it to one exotic invitee.
+fn projected_attendee(object: &Map<String, Value>) -> Result<Option<EventAttendee>, &'static str> {
+    let Some(address) = participant_address(object)? else {
+        return Ok(None);
+    };
+    let fields = attendee_role(object.get("roles")).and_then(|role| {
+        rsvp_status(object.get("participationStatus").and_then(Value::as_str))
+            .map(|status| (role, status))
+    });
+    let (role, status) = match (fields, &address) {
+        (Ok(fields), _) => fields,
+        (Err(_), CalendarAddress::Uri(_)) => return Ok(None),
+        (Err(message), _) => return Err(message),
+    };
+    Ok(Some(EventAttendee {
+        address,
+        name: object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        role,
+        status,
+    }))
 }
 
 pub(super) fn attendees(
@@ -2412,18 +2487,9 @@ pub(super) fn attendees(
         .flat_map(Map::values)
         .filter_map(Value::as_object)
     {
-        let Some(email) = participant_email(object)? else {
-            continue;
-        };
-        attendees.push(EventAttendee {
-            email: email.into_owned(),
-            name: object
-                .get("name")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            role: attendee_role(object.get("roles"))?,
-            status: rsvp_status(object.get("participationStatus").and_then(Value::as_str))?,
-        });
+        if let Some(attendee) = projected_attendee(object)? {
+            attendees.push(attendee);
+        }
     }
     Ok(attendees)
 }
@@ -2467,11 +2533,11 @@ pub(super) fn organizer(participants: Option<&Map<String, Value>>) -> Option<Eve
             let object = value.as_object()?;
             // Outlook users expect the scheduling owner, so a disabled
             // owner role is treated the same as an absent one.
+            // An owner with no usable scheduling address is not offered as an
+            // organizer: an empty address would read as a mailbox nobody has.
+            let address = participant_address(object).ok().flatten()?;
             is_owner(object).then(|| EventOrganizer {
-                email: participant_email(object)
-                    .ok()
-                    .flatten()
-                    .map_or_else(String::new, std::borrow::Cow::into_owned),
+                address,
                 name: object
                     .get("name")
                     .and_then(Value::as_str)
@@ -3355,6 +3421,10 @@ pub(super) fn validate_shared_attendees(
             operation,
             "JMAP cannot serialize an unknown attendee role or participation status",
         ));
+    }
+    for attendee in attendees {
+        attendee_calendar_address(&attendee.address)
+            .map_err(|message| unsupported(operation, message))?;
     }
     Ok(())
 }

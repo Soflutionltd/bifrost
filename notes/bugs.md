@@ -397,13 +397,66 @@ Also: the `ScriptedQueryTransport` double acknowledges `/set` only for id
 result; they cannot catch a write that is encoded right but always reports
 failure.
 
-## BUG-917 - Non-mailto JMAP attendees have no shared representation
+## BUG-1095 - CalDAV mailto attendees are not decoded or encoded as RFC 6068 URIs
 
-JMAP keeps participants with non-mailto scheduling URIs and no email in
-the stored participant map, but omits them from the shared attendee list.
-`EventAttendee.email` cannot represent a native scheduling URI. Add a
-shared identity representation so an Outlook user can see and edit these
-attendees without treating their scheduling URI as an email address.
+**Reported by:** codex review of the shared CalendarAddress change, pre-existing.
+
+`crates/caldav/src/ical.rs` `mailto` strips the scheme and keeps the rest
+verbatim, and `push_cal_address` writes `mailto:` plus the raw mailbox. So
+`mailto:ops%3Fwest@example.test` projects as `Email("ops%3Fwest@...")` (a
+copy to JMAP encodes the `%` again and invites a different mailbox), a
+mailbox holding `?` is written as a URI query, and a comma-separated
+recipient list projects as one mailbox. JMAP's `mailto_email` /
+`mailto_calendar_address` already do this right; CalDAV should share one
+decode and encode rule.
+
+## BUG-1096 - CalDAV attendee edits and RSVP drop ATTENDEE parameters on retained rows
+
+**Reported by:** codex spar and review of the shared CalendarAddress change, pre-existing.
+
+The patch splice removes every projectable ATTENDEE line and rewrites each
+from the shared model with only the address, `CN`, `ROLE` and `PARTSTAT`.
+A retained attendee loses `RSVP`, `CUTYPE`, `SENT-BY`, `DELEGATED-*`,
+`SCHEDULE-AGENT` and `X-` parameters when another attendee is edited or the
+user RSVPs; dropping `SCHEDULE-AGENT=NONE` turns server scheduling back on
+for that attendee. Matched rows should keep their raw line and change only
+the edited fields; RSVP should edit only the answering row's `PARTSTAT`.
+
+## BUG-1097 - CalDAV RSVP cannot answer as or to a non-mailto calendar user
+
+**Reported by:** codex review of the shared CalendarAddress change, pre-existing limit.
+
+Discovery (`crates/caldav/src/client.rs`) keeps only the first `mailto:` of
+`calendar-user-address-set`, the reply finds the answering attendee by
+mailbox only, and an organizer whose address is a URI is now refused
+`Unsupported` before posting. RFC 6638 allows principal URIs as calendar
+user addresses, so an invitation using one is visible but cannot be
+answered. Needs the principal's full address set, a unique match on any of
+them, and outbox `Originator` / `Recipient` built from the real addresses.
+
+## BUG-1098 - JMAP participant comparison and role vocabulary gaps
+
+**Reported by:** codex review of the shared CalendarAddress change.
+
+`same_calendar_address` applies only scheme case and percent normalisation
+to non-mailto URIs, so `https://CAL.example.test/users/./ada` and
+`https://cal.example.test/users/ada` differ: an edit naming the second
+spelling deletes and recreates the participant, create can split owner and
+attendee, RSVP can miss the account's row (RFC 3986 s6.2.2 host case and
+dot-segment removal). Separately, `attendee_role` refuses the JSCalendar
+`required` and `informational` roles: a mailbox participant carrying one
+fails the whole read, and a URI participant carrying one is left out of the
+projection.
+
+## BUG-1099 - JMAP create writes no organizerCalendarAddress
+
+**Reported by:** codex spar of the shared CalendarAddress change, pre-existing.
+
+A created event names its organizer only as an `owner` participant. The
+JSCalendar draft JMAP Calendars draft-26 cites requires the event-level
+`organizerCalendarAddress` when participants have scheduling addresses, and
+it is the property that identifies the scheduling organizer; reads ignore it
+too (it is only listed among ignored override properties).
 
 ## BUG-869 - Deleting a JMAP event or occurrence sends no scheduling message
 

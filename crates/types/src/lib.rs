@@ -81,12 +81,12 @@ pub use capabilities::{
 
 // Calendar primitives.
 pub use calendar::{
-    AttendeeRole, Calendar, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee,
-    EventAvailability, EventCreate, EventId, EventOrganizer, EventPatch, EventRange,
+    AttendeeRole, Calendar, CalendarAddress, CalendarEvent, CalendarId, CalendarProvenance,
+    EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer, EventPatch, EventRange,
     EventRecurrence, EventReminder, EventSearchRequest, EventStatus, EventTime, EventTimeError,
     EventTimeKind, EventVisibility, RecurrenceDay, RecurrenceEdit, RecurrenceEnd,
     RecurrenceEndKind, RecurrenceRule, RecurrenceRuleError, RecurrenceUntil, ReminderOffset,
-    ReminderRelativeTo, ReminderTrigger, RsvpStatus,
+    ReminderRelativeTo, ReminderTrigger, RsvpStatus, is_scheduling_uri,
 };
 
 // Cloud-storage attachment hosting.

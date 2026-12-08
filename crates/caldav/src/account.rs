@@ -965,7 +965,7 @@ impl Account for CalDavAccount {
             let organizer_email = current
                 .organizer
                 .as_ref()
-                .map(|organizer| organizer.email.clone())
+                .and_then(|organizer| organizer.address.email().map(ToString::to_string))
                 .ok_or_else(|| unsupported_error(AccountOperation::EventRsvp))?;
             client
                 .post_schedule_reply(&schedule_outbox_url, &rsvp_email, &organizer_email, reply)
@@ -1804,7 +1804,7 @@ fn event_matches(event: &CalendarEvent, needle: &str) -> bool {
         || event
             .attendees
             .iter()
-            .any(|attendee| contains(&attendee.email, &needle))
+            .any(|attendee| contains(attendee.address.as_str(), &needle))
 }
 
 fn contains(value: &str, needle: &str) -> bool {

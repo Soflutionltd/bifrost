@@ -922,7 +922,7 @@ fn project(
             for row in &group.children {
                 if let Some((email, name)) = mailbox(row) {
                     attendees.push(EventAttendee {
-                        email,
+                        address: CalendarAddress::Email(email),
                         name,
                         role,
                         status: response(row.value("ResponseType")),
@@ -1017,7 +1017,10 @@ fn project(
         organizer: node
             .child("Organizer")
             .and_then(mailbox)
-            .map(|(email, name)| EventOrganizer { email, name }),
+            .map(|(email, name)| EventOrganizer {
+                address: CalendarAddress::Email(email),
+                name,
+            }),
         attendees,
         reminders: Vec::new(),
         recurrence: EventRecurrence {
@@ -1223,7 +1226,10 @@ mod tests {
                 Some("2026-10-20T11:00:00")
             );
             assert!(!event.recurrence.incomplete);
-            assert_eq!(event.organizer.as_ref().unwrap().email, "ada@example.test");
+            assert_eq!(
+                event.organizer.as_ref().unwrap().address.email(),
+                Some("ada@example.test")
+            );
             assert_eq!(event.attendees[0].status, RsvpStatus::Tentative);
             assert_eq!(event.self_response, RsvpStatus::Accepted);
             assert_eq!(event.availability, EventAvailability::OutOfOffice);

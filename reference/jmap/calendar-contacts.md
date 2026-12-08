@@ -581,28 +581,44 @@ and answer through RSVP. Create payloads stamp `@type: Event` and the nested
 
 ## Attendees
 
-New attendees and an explicit organizer write the caller's email as `email`
-and as a percent-encoded `mailto:` `calendarAddress` (RFC 6068 section 2), as
-an Outlook user expects scheduling messages to reach the mailbox they gave.
-Created events write the organizer as `owner`. When one attendee has the
-organizer's scheduling address, create writes one participant with the owner
-role and the attendee's roles and reply fields, the organizer's email and any
-explicit organizer name taking precedence; matching uses RSVP's address
-comparison. Several attendee entries for the organizer are refused, since they
-can supply conflicting participation details.
+New attendees and an explicit organizer with a `CalendarAddress::Email` write
+it as `email` and as a percent-encoded `mailto:` `calendarAddress` (RFC 6068
+section 2), as an Outlook user expects scheduling messages to reach the
+mailbox they gave. A `CalendarAddress::Uri` is written as `calendarAddress`
+alone, never as `email`, and must pass `is_scheduling_uri`, else the write is
+`Unsupported`. Created events write the organizer as `owner`. When one
+attendee has the organizer's scheduling address, create writes one
+participant with the owner role and the attendee's roles and reply fields,
+the organizer's address and any explicit organizer name taking precedence;
+matching uses RSVP's address comparison. Several attendee entries for the
+organizer are refused, since they can supply conflicting participation
+details.
 
-Attendee and organizer reads prefer a nonempty `email`, else recover a single
-mailbox from a `mailto:` `calendarAddress`, so invitees whose scheduling
-identity is their only address stay visible. Other URI schemes have no shared
-email representation.
+Attendee and organizer reads take the scheduling identity from
+`calendarAddress`, which JSCalendar makes the identity while `email` is only
+contact information: a single-mailbox `mailto:` projects
+`CalendarAddress::Email`, any other well-formed URI projects
+`CalendarAddress::Uri` even when the participant also has an `email`, so an
+invitation copied from the projection keeps reaching the calendar user the
+server schedules. An unusable `calendarAddress` projects nothing rather than
+falling back to `email`. Only a participant with no `calendarAddress`
+projects its nonempty `email`. An owner with no usable address is not
+projected as the organizer. A URI participant whose roles or participation
+status the shared model cannot carry stays outside the projection (kept by
+attendee edits) instead of failing the read, as it did before URI identities
+were modelled; a mailbox participant with them is still `Unsupported`. A
+non-string `calendarAddress` is unusable, not absent: that participant is
+never matched by its `email`.
 
 An attendee patch reads the stored map before replacing `participants`. It
-matches by case-insensitive email or equivalent `mailto:` address and refuses
-ambiguous matches. A match keeps its participant id, `calendarAddress` and
-fields outside the shared model, so editing the list does not break later
-replies. Omitted projected attendees are removed; the organizer and
-participants without a projected email stay, and each new attendee gets an
-unused key. A matched attendee keeps an unknown role or participation status
+matches by scheduling identity: a stored `calendarAddress` equivalent under
+RSVP's comparison (or carrying the same `mailto:` mailbox), and the stored
+`email` only for a participant with no `calendarAddress`. Ambiguous matches
+are refused. A match keeps its participant id, `calendarAddress`, `email`
+and fields outside the shared model, so editing the list does not break later
+replies. Omitted projected attendees, URI attendees included, are removed;
+the organizer and participants with no projected address stay, and each new
+attendee gets an unused key. A matched attendee keeps an unknown role or participation status
 when the stored field also projects as unknown; create, new attendees and a
 changed role or status need known values. Shared attendees write
 `expectReply: true`, and `ROLE` / `CUTYPE` map through JSCalendar roles.

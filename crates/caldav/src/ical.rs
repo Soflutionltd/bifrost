@@ -10,10 +10,10 @@ use bifrost_types::calendar::{
     OccurrenceKey, RecurrenceDate, RecurrenceRule, RecurrenceUntil, SeriesClock,
 };
 use bifrost_types::{
-    AttendeeRole, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee, EventAvailability,
-    EventCreate, EventId, EventOrganizer, EventPatch, EventRecurrence, EventReminder, EventStatus,
-    EventTime, EventTimeKind, EventVisibility, ProtocolKind, ReminderRelativeTo, ReminderTrigger,
-    RsvpStatus,
+    AttendeeRole, CalendarAddress, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee,
+    EventAvailability, EventCreate, EventId, EventOrganizer, EventPatch, EventRecurrence,
+    EventReminder, EventStatus, EventTime, EventTimeKind, EventVisibility, ProtocolKind,
+    ReminderRelativeTo, ReminderTrigger, RsvpStatus,
 };
 use caldata::{ContentLineParser, LineReader};
 use jiff::tz::{Offset, TimeZone};
@@ -938,6 +938,11 @@ pub(crate) fn patch_to_ical(
             replace_names
                 .iter()
                 .any(|replace| prop.name.eq_ignore_ascii_case(replace))
+                // An ATTENDEE whose value is no scheduling address never
+                // reached the projected list the caller edited, so the
+                // caller cannot have meant to remove it: keep its line.
+                && !(prop.name.eq_ignore_ascii_case("ATTENDEE")
+                    && cal_address(&prop.value).is_none())
         })
         .map(|(_, line)| *line)
         .collect::<Vec<_>>();
@@ -1550,7 +1555,12 @@ pub(crate) fn rsvp_patch(
     let mut attendees = current.attendees.clone();
     let attendee = attendees
         .iter_mut()
-        .find(|attendee| attendee.email.eq_ignore_ascii_case(self_email))
+        .find(|attendee| {
+            attendee
+                .address
+                .email()
+                .is_some_and(|email| email.eq_ignore_ascii_case(self_email))
+        })
         .ok_or("authenticated attendee not found")?;
     attendee.status = status;
     Ok(EventPatch {
@@ -1606,7 +1616,12 @@ pub(crate) fn rsvp_reply_ical(
     let mut attendee = current
         .attendees
         .iter()
-        .find(|attendee| attendee.email.eq_ignore_ascii_case(self_email))
+        .find(|attendee| {
+            attendee
+                .address
+                .email()
+                .is_some_and(|email| email.eq_ignore_ascii_case(self_email))
+        })
         .cloned()
         .ok_or(ReplyError::Missing("authenticated attendee not found"))?;
     attendee.status = status;
@@ -1614,6 +1629,14 @@ pub(crate) fn rsvp_reply_ical(
         .organizer
         .as_ref()
         .ok_or(ReplyError::Missing("event organizer not found"))?;
+    // The outbox routes a reply to a mailbox only. An Outlook user answering
+    // an organizer named by another URI is told the reply cannot be sent,
+    // before anything is posted, rather than having it routed elsewhere.
+    if organizer.address.email().is_none() {
+        return Err(ReplyError::Missing(
+            "event organizer has no scheduling mailbox",
+        ));
+    }
     let uid = current
         .uid
         .as_deref()
@@ -3144,7 +3167,7 @@ fn ical_event_status(status: EventStatus) -> &'static str {
 
 fn organizer_from_property(prop: &Prop) -> Option<EventOrganizer> {
     Some(EventOrganizer {
-        email: mailto(&prop.value)?,
+        address: cal_address(&prop.value)?,
         // A pure RFC 6868 decode. Legacy Exchange text escapes are resolved
         // before tokenization by `normalize_exchange_cn_param`; applying
         // `unescape_text` again here would eat a literal backslash.
@@ -3158,14 +3181,54 @@ fn organizer_to_line(organizer: &EventOrganizer) -> Result<String, WriteError> {
         line.push_str(";CN=");
         line.push_str(&param_value("organizer name", name)?);
     }
-    line.push_str(":mailto:");
-    line.push_str(plain_value("organizer email", &organizer.email)?);
+    push_cal_address(&mut line, "organizer address", &organizer.address)?;
     Ok(line)
+}
+
+/// The scheduling identity of a `CAL-ADDRESS` value: a `mailto:` mailbox,
+/// or any other well-formed URI (`urn:uuid:`, `sip:`, ...) kept as written so
+/// an Outlook user sees, keeps and can remove that attendee. A value that is
+/// neither projects nothing, and an attendee edit keeps its line untouched.
+fn cal_address(value: &str) -> Option<CalendarAddress> {
+    match mailto(value) {
+        Some(email) => (!email.is_empty()).then_some(CalendarAddress::Email(email)),
+        None => bifrost_types::is_scheduling_uri(value).then(|| CalendarAddress::Uri(value.into())),
+    }
+}
+
+fn push_cal_address(
+    line: &mut String,
+    field: &'static str,
+    address: &CalendarAddress,
+) -> Result<(), WriteError> {
+    match address {
+        CalendarAddress::Email(email) => {
+            line.push_str(":mailto:");
+            line.push_str(plain_value(field, email)?);
+        }
+        CalendarAddress::Uri(uri) => {
+            if !bifrost_types::is_scheduling_uri(uri) {
+                return Err(WriteError {
+                    field,
+                    reason: "is not a scheduling URI",
+                });
+            }
+            line.push(':');
+            line.push_str(uri);
+        }
+        _ => {
+            return Err(WriteError {
+                field,
+                reason: "has no iCalendar form",
+            });
+        }
+    }
+    Ok(())
 }
 
 fn attendee_from_property(prop: &Prop) -> Option<EventAttendee> {
     Some(EventAttendee {
-        email: mailto(&prop.value)?,
+        address: cal_address(&prop.value)?,
         name: prop.text_param("CN"),
         role: attendee_role(prop.param("ROLE")),
         status: rsvp_status(prop.param("PARTSTAT")),
@@ -3194,8 +3257,7 @@ fn attendee_to_line(attendee: &EventAttendee) -> Result<String, WriteError> {
         RsvpStatus::Delegated => "DELEGATED",
         RsvpStatus::NeedsAction | RsvpStatus::Unknown | _ => "NEEDS-ACTION",
     });
-    line.push_str(":mailto:");
-    line.push_str(plain_value("attendee email", &attendee.email)?);
+    push_cal_address(&mut line, "attendee address", &attendee.address)?;
     Ok(line)
 }
 
@@ -5706,7 +5768,10 @@ mod tests {
         assert_eq!(event.start.timezone(), Some("Custom:Zone;X"));
         assert_eq!(event.attendees.len(), 1);
         assert_eq!(event.attendees[0].name.as_deref(), Some("Doe, John"));
-        assert_eq!(event.attendees[0].email, "john@example.test");
+        assert_eq!(
+            event.attendees[0].address.email(),
+            Some("john@example.test")
+        );
         assert_eq!(event.attendees[0].status, RsvpStatus::Accepted);
     }
 
@@ -6610,7 +6675,7 @@ mod tests {
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
                 organizer: Some(EventOrganizer {
-                    email: "ada@example.test".to_string(),
+                    address: CalendarAddress::Email("ada@example.test".to_string()),
                     name: Some("Ada Lovelace".to_string()),
                 }),
                 attendees: Vec::new(),
@@ -7983,7 +8048,7 @@ mod tests {
     fn literal_caret_sequences_survive_parameter_round_trip() {
         let name = "Ada ^n ^' ^^";
         let attendee = attendee_to_line(&EventAttendee {
-            email: "ada@example.test".to_string(),
+            address: CalendarAddress::Email("ada@example.test".to_string()),
             name: Some(name.to_string()),
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
@@ -8032,7 +8097,7 @@ mod tests {
     fn attendee_cn_with_a_literal_backslash_round_trips() {
         let name = "Doe\\n John";
         let line = attendee_to_line(&EventAttendee {
-            email: "doe@example.test".to_string(),
+            address: CalendarAddress::Email("doe@example.test".to_string()),
             name: Some(name.to_string()),
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
@@ -8116,7 +8181,7 @@ mod tests {
         );
 
         assert_eq!(event.attendees.len(), 1);
-        assert_eq!(event.attendees[0].email, "ada@example.test");
+        assert_eq!(event.attendees[0].address.email(), Some("ada@example.test"));
     }
 
     #[test]
@@ -8170,7 +8235,7 @@ mod tests {
 
     fn attendee(email: &str, name: Option<&str>) -> EventAttendee {
         EventAttendee {
-            email: email.to_string(),
+            address: CalendarAddress::Email(email.to_string()),
             name: name.map(ToString::to_string),
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
@@ -8196,14 +8261,21 @@ mod tests {
 
         let mut event = writable_create();
         event.attendees = vec![attendee("a@example.test\r\nX-EVIL:1", None)];
-        assert_eq!(refusal(&event).field, "attendee email");
+        assert_eq!(refusal(&event).field, "attendee address");
+
+        let mut event = writable_create();
+        event.attendees = vec![EventAttendee {
+            address: CalendarAddress::Uri("urn:uuid:a\r\nX-EVIL:1".to_string()),
+            ..attendee("unused@example.test", None)
+        }];
+        assert_eq!(refusal(&event).field, "attendee address");
 
         let mut event = writable_create();
         event.organizer = Some(EventOrganizer {
-            email: "o@example.test\nX-EVIL:1".to_string(),
+            address: CalendarAddress::Email("o@example.test\nX-EVIL:1".to_string()),
             name: None,
         });
-        assert_eq!(refusal(&event).field, "organizer email");
+        assert_eq!(refusal(&event).field, "organizer address");
 
         let mut event = writable_create();
         event.start = EventTime::from_observed(
@@ -8256,7 +8328,7 @@ mod tests {
 
         let mut event = writable_create();
         event.organizer = Some(EventOrganizer {
-            email: "o@example.test".to_string(),
+            address: CalendarAddress::Email("o@example.test".to_string()),
             name: Some("Own\u{7f}er".to_string()),
         });
         assert_eq!(refusal(&event).field, "organizer name");
@@ -8276,6 +8348,70 @@ mod tests {
             None,
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260602T120000Z\r\nDTEND:20260602T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         )
+    }
+
+    /// A non-mailto CAL-ADDRESS projects as a URI attendee, survives an edit
+    /// of the other attendees, is removable, and a value that is no
+    /// scheduling address at all keeps its line through an attendee edit.
+    #[test]
+    fn uri_attendees_project_and_survive_attendee_edits() {
+        let current = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260602T120000Z\r\n\
+             DTEND:20260602T130000Z\r\nORGANIZER;CN=Boss:urn:uuid:boss\r\n\
+             ATTENDEE;CN=Ada;PARTSTAT=ACCEPTED:mailto:ada@example.test\r\n\
+             ATTENDEE;CN=Room;PARTSTAT=TENTATIVE:urn:uuid:room-1\r\n\
+             ATTENDEE;CN=Odd:not a uri\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(
+            current.organizer.as_ref().map(|o| o.address.clone()),
+            Some(CalendarAddress::Uri("urn:uuid:boss".to_string()))
+        );
+        let addresses = current
+            .attendees
+            .iter()
+            .map(|attendee| attendee.address.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            addresses,
+            [
+                CalendarAddress::Email("ada@example.test".to_string()),
+                CalendarAddress::Uri("urn:uuid:room-1".to_string()),
+            ]
+        );
+        assert_eq!(current.attendees[1].status, RsvpStatus::Tentative);
+
+        let mut attendees = current.attendees.clone();
+        attendees[0].name = Some("Ada L".to_string());
+        let body = patch_to_ical(
+            &current,
+            &EventPatch {
+                attendees: Some(attendees),
+                ..EventPatch::default()
+            },
+        )
+        .expect("an edit keeping the URI attendee writes");
+        assert!(body.contains("CN=Ada L"), "{body}");
+        assert!(
+            body.contains(
+                "ATTENDEE;CN=Room;ROLE=REQ-PARTICIPANT;PARTSTAT=TENTATIVE:urn:uuid:room-1"
+            ),
+            "{body}"
+        );
+        assert!(body.contains("ATTENDEE;CN=Odd:not a uri"), "{body}");
+
+        let body = patch_to_ical(
+            &current,
+            &EventPatch {
+                attendees: Some(vec![current.attendees[0].clone()]),
+                ..EventPatch::default()
+            },
+        )
+        .expect("removing the URI attendee writes");
+        assert!(!body.contains("urn:uuid:room-1"), "{body}");
+        assert!(body.contains("ATTENDEE;CN=Odd:not a uri"), "{body}");
     }
 
     /// The patch splice writes through the same emitters, so the same values
@@ -8302,7 +8438,7 @@ mod tests {
         let Err(PatchError::Write(error)) = patch_to_ical(&current, &attendees) else {
             panic!("an injected attendee address must be refused");
         };
-        assert_eq!(error.field, "attendee email");
+        assert_eq!(error.field, "attendee address");
 
         let start = EventPatch {
             start: Some(EventTime::from_observed(

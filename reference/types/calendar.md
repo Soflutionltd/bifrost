@@ -416,6 +416,28 @@ by the base's mode). Sibling split-offs each describe their own mode, and
 `recurrenceIdTimeZone` supplies only the clock. Dropping every midnight key
 instead would unmatch the common all-day split-off.
 
+## Attendee and organizer addresses
+
+`EventAttendee::address` and `EventOrganizer::address` are a
+`CalendarAddress`: the scheduling identity, where invitations and replies for
+that calendar user are routed. `Email` is a mailbox without the `mailto:`
+scheme; `Uri` is any other scheduling URI (`urn:uuid:`, `sip:`, `tel:`, ...)
+in the provider's spelling. An Outlook user expects such an attendee listed
+with name and response and removable like any other, never treated as a mail
+address, and never re-routed to a contact mailbox the provider stores beside
+it, so a provider projects the scheduling address itself and carries no
+separate contact email. `email()` is the scheduling mailbox or `None`;
+`as_str()` is the text for display and search.
+
+`is_scheduling_uri` is the check every writer applies to a `Uri` before
+sending it: an RFC 3986 scheme, a non-empty remainder of unreserved, reserved
+and well-formed percent-encoded octets, brackets only as one IP-literal host
+after `//` and optional userinfo, at most one `#`, and never `mailto:` (that
+is `Email`). It is a syntax screen, not a full RFC 3986 parser. Providers that route to
+mailboxes only (Graph, Google) refuse a write carrying a `Uri` attendee as
+`Unsupported` before any request: dropping the row would report success for
+a different guest list, and inventing a mailbox would invite someone else.
+
 ## Calendar rights
 
 `Calendar::can_create_events`, `can_update_events` and `can_delete_events`

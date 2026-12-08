@@ -7,10 +7,10 @@ use bifrost_types::calendar::{OccurrenceKey, RangeWindow, RecurrenceEndKind, Ser
 mod public;
 
 use bifrost_types::{
-    AccountError, AccountOperation, AttendeeRole, Calendar, CalendarEvent, CalendarId,
-    CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer,
-    EventPatch, EventRange, EventRecurrence, EventSearchRequest, EventStatus, EventTime,
-    EventVisibility, Page, ProtocolKind, RsvpStatus,
+    AccountError, AccountOperation, AttendeeRole, Calendar, CalendarAddress, CalendarEvent,
+    CalendarId, CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId,
+    EventOrganizer, EventPatch, EventRange, EventRecurrence, EventSearchRequest, EventStatus,
+    EventTime, EventVisibility, Page, ProtocolKind, RsvpStatus,
 };
 use serde_json::{Value, json};
 
@@ -244,6 +244,7 @@ pub(crate) async fn create(
         ));
     }
     reject_create_organizer(&event)?;
+    reject_uri_attendees(&event.attendees, AccountOperation::EventCreate)?;
     reject_unwritable_status(event.status, AccountOperation::EventCreate)?;
     reject_unusable_write_times(
         AccountOperation::EventCreate,
@@ -288,6 +289,27 @@ fn reject_create_organizer(event: &EventCreate) -> Result<(), AccountError> {
         return Err(unsupported_error(
             AccountOperation::EventCreate,
             "Graph event organizer is server-derived on event creation".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Graph routes invitations to SMTP mailboxes only. An attendee whose
+/// scheduling identity is another URI cannot be expressed: dropping the row
+/// would report success for a different guest list, and inventing a mailbox
+/// would invite someone else, so an Outlook user is told it cannot be saved.
+fn reject_uri_attendees(
+    attendees: &[EventAttendee],
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    if attendees
+        .iter()
+        .any(|attendee| attendee.address.email().is_none())
+    {
+        return Err(unsupported_error(
+            operation,
+            "Graph attendees must be mailboxes; a non-mailbox scheduling address cannot be written"
+                .to_string(),
         ));
     }
     Ok(())
@@ -554,6 +576,9 @@ pub(crate) async fn update(
     validate_event_patch_timezones(&patch)?;
     if let Some(status) = patch.status {
         reject_unwritable_status(status, operation)?;
+    }
+    if let Some(attendees) = &patch.attendees {
+        reject_uri_attendees(attendees, operation)?;
     }
     // Prevalidate whole-schedule writes before the fetch. Resolve the range
     // anchor and any Set echo against the fetched event below.
@@ -1747,7 +1772,7 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
         organizer: event.organizer.and_then(|recipient| {
             let email = recipient.email_address?;
             Some(EventOrganizer {
-                email: email.address?,
+                address: CalendarAddress::Email(email.address?),
                 name: email.name,
             })
         }),
@@ -2964,7 +2989,7 @@ fn empty_time() -> EventTime {
 fn attendee_from_graph(attendee: GraphAttendee) -> Option<EventAttendee> {
     let email = attendee.email_address?;
     Some(EventAttendee {
-        email: email.address?,
+        address: CalendarAddress::Email(email.address?),
         name: email.name,
         role: if attendee.kind.as_deref() == Some("optional") {
             AttendeeRole::Optional
@@ -2985,7 +3010,8 @@ fn attendee_from_graph(attendee: GraphAttendee) -> Option<EventAttendee> {
 fn graph_attendee(attendee: &EventAttendee) -> GraphAttendee {
     GraphAttendee {
         email_address: Some(CalendarEmailAddress {
-            address: Some(attendee.email.clone()),
+            // `reject_uri_attendees` runs before every caller builds a body.
+            address: attendee.address.email().map(ToString::to_string),
             name: attendee.name.clone(),
         }),
         kind: Some(
@@ -3790,7 +3816,7 @@ mod tests {
             visibility: EventVisibility::Default,
             organizer: None,
             attendees: vec![EventAttendee {
-                email: "room@example.test".to_string(),
+                address: CalendarAddress::Email("room@example.test".to_string()),
                 name: None,
                 role: AttendeeRole::Resource,
                 status: RsvpStatus::Accepted,
@@ -3836,7 +3862,7 @@ mod tests {
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,
             organizer: Some(EventOrganizer {
-                email: "owner@example.test".to_string(),
+                address: CalendarAddress::Email("owner@example.test".to_string()),
                 name: None,
             }),
             attendees: Vec::new(),
@@ -3847,6 +3873,34 @@ mod tests {
         assert!(matches!(
             error.kind(),
             bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventCreate)
+        ));
+    }
+
+    #[test]
+    fn graph_uri_attendee_is_refused_before_any_write() {
+        let attendee = |address| EventAttendee {
+            address,
+            name: Some("Room".to_string()),
+            role: AttendeeRole::Required,
+            status: RsvpStatus::NeedsAction,
+        };
+        assert!(
+            reject_uri_attendees(
+                &[attendee(CalendarAddress::Email(
+                    "a@example.test".to_string()
+                ))],
+                AccountOperation::EventUpdate,
+            )
+            .is_ok()
+        );
+        let error = reject_uri_attendees(
+            &[attendee(CalendarAddress::Uri("urn:uuid:room".to_string()))],
+            AccountOperation::EventUpdate,
+        )
+        .expect_err("a URI attendee has no Graph representation");
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         ));
     }
 

@@ -382,7 +382,9 @@ nothing to write sends no PATCH.
 Create and update attendees accept only Google's `accepted`, `declined`,
 `tentative` and `needsAction`. Shared `Delegated`, `Unknown` and future
 statuses are `Unsupported(EventCreate | EventUpdate)` before any request, and
-before an update's move.
+before an update's move. So is an attendee whose `CalendarAddress` is a
+non-mailbox `Uri`: Google invites mailboxes only, and dropping the row or
+inventing a mailbox would change the guest list.
 
 ### Moving an event between calendars
 
