@@ -1006,11 +1006,7 @@ impl DavDispatch {
         if !response.status.is_success() {
             return Ok(evidence);
         }
-        let verdict = if response.status == StatusCode::MULTI_STATUS {
-            read_mutation_multistatus(&response.body, true)
-        } else {
-            MutationVerdict::Completed
-        };
+        let verdict = successful_mutation_verdict(response, true);
         let why = match verdict {
             MutationVerdict::Completed => {
                 self.confirm_write_target(
@@ -1044,7 +1040,10 @@ impl DavDispatch {
         Err(self.uncertain_write_response(
             operation,
             effect,
-            format!("DAV PUT answered 207 with an uncertain outcome: {why}"),
+            format!(
+                "DAV PUT answered {} with an uncertain outcome: {why}",
+                response.status
+            ),
             evidence.reconciliation_targets,
             committed_move,
         ))
@@ -1150,7 +1149,8 @@ impl DavDispatch {
     /// `Ok(None)` means the server does not implement MOVE, so the caller can
     /// fall back to copy-then-delete. `Ok(Some(destination))` names where the
     /// resource now lives: a redirect of the source rebases the `Destination`
-    /// on the same hop, so it can differ from `to`. Every other non-2xx is a
+    /// on the same hop, so it can differ from `to`. An inconclusive 2xx
+    /// requires reconciliation. Every other non-2xx is a
     /// real error - in particular 412 (the destination is occupied, or the
     /// source no longer matches `if_match`; both are a conflict and the answer
     /// does not say which) and 502 (the server refuses the destination) are
@@ -1210,8 +1210,8 @@ impl DavDispatch {
         // landed, so it is reported as an outcome to reconcile against the
         // target (`Reconcile(CheckTarget)`), never as moved and never as a
         // refusal the user could retry into a source that is already gone.
-        if response.status == StatusCode::MULTI_STATUS {
-            let verdict = match mutation_multistatus_verdict(&response.body) {
+        if response.status.is_success() {
+            let verdict = match successful_mutation_verdict(&response, false) {
                 // The refusal speaks for the answered hop only. An earlier hop
                 // that may have committed (net refuses an outer non-2xx in that
                 // case, but a 207 is 2xx) leaves the move unresolved.
@@ -1239,15 +1239,16 @@ impl DavDispatch {
                     return Err(self.uncertain_write_response(
                         operation,
                         StepEffect::Moved,
-                        format!("DAV MOVE answered 207 with an unreadable outcome: {why}"),
+                        format!(
+                            "DAV MOVE answered {} with an uncertain outcome: {why}",
+                            response.status
+                        ),
                         reconciliation_targets,
                         None,
                     ));
                 }
                 MutationVerdict::Completed => {}
             }
-        }
-        if response.status.is_success() {
             self.confirm_write_target(operation, StepEffect::Moved, &reconciliation_targets, None)?;
             // The Destination the answered hop carried is where the resource
             // went. Reconstructing it from the first and final URLs is wrong
@@ -1438,15 +1439,25 @@ impl HopPolicy for DavHopPolicy {
     }
 }
 
-/// What the 207 body establishes about the mutation.
+/// What the response establishes about the mutation.
 #[derive(Debug, PartialEq, Eq)]
 enum MutationVerdict {
     /// A member refused the mutation.
     Failed(StatusCode),
-    /// Every member reports completion.
+    /// The response reports completion.
     Completed,
-    /// The body proves neither; the reason is for diagnostics.
+    /// The response proves neither; the reason is for diagnostics.
     Unreadable(&'static str),
+}
+
+fn successful_mutation_verdict(response: &DavResponse, single_target: bool) -> MutationVerdict {
+    // A user moving an item expects the destination to hold it before we edit
+    // that destination or remove the source. A 202 only acknowledges receipt.
+    match response.status.as_u16() {
+        200 | 201 | 204 => MutationVerdict::Completed,
+        207 => read_mutation_multistatus(&response.body, single_target),
+        _ => MutationVerdict::Unreadable("a status without a completion code"),
+    }
 }
 
 /// Read a MOVE or DELETE 207 using response-level statuses. Propstats

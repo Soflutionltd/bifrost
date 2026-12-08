@@ -1823,6 +1823,64 @@ mod tests {
     use reqwest::header::HeaderMap;
 
     #[tokio::test]
+    async fn accepted_relocation_write_stops_before_follow_up() {
+        let base = "https://dav.example.test";
+        let source = "https://dav.example.test/cal/event.ics";
+        let target = "https://dav.example.test/other/";
+        let response = |status, body| DavResponse {
+            retry_after: None,
+            status,
+            headers: HeaderMap::new(),
+            body,
+            url: bifrost_dav_core::DavHref::parse(source).unwrap(),
+        };
+        for fallback in [true, false] {
+            let mut responses = Vec::new();
+            if fallback {
+                responses.push(response(StatusCode::METHOD_NOT_ALLOWED, String::new()));
+            }
+            responses.push(response(StatusCode::ACCEPTED, String::new()));
+            responses.push(response(StatusCode::OK, "original".to_owned()));
+            responses.push(response(StatusCode::NO_CONTENT, String::new()));
+            let script = dav_script(responses);
+            let client = CalDavClient::with_account_net(base, scripted_dav_net(&script));
+            let result = CalDavAccount::relocate_event(
+                &client,
+                RelocationSource {
+                    url: source,
+                    etag: None,
+                    data: "original",
+                },
+                target,
+                (!fallback).then(|| "edited".to_owned()),
+            )
+            .await;
+
+            let methods: Vec<_> = transcripts(&script)
+                .into_iter()
+                .map(|request| request.method)
+                .collect();
+            let mut expected = vec![bifrost_dav_core::MOVE.clone()];
+            if fallback {
+                expected.push(reqwest::Method::PUT);
+            }
+            assert_eq!(methods, expected, "a pending write must stop relocation");
+            let Err(RelocateFailure::Before(error)) = result else {
+                panic!("expected an unconfirmed relocation: {result:?}");
+            };
+            assert!(matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::Reconcile(advice)
+                    if advice.guidance.actions.contains(&bifrost_types::ReconcileAction::CheckTarget)
+            ));
+            assert_eq!(
+                error.scope().and_then(ErrorScope::object_id),
+                Some("https://dav.example.test/other/event.ics")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn lifecycle_subscriptions_wait_until_close_and_wake_together() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::{Context, Poll, Wake, Waker};

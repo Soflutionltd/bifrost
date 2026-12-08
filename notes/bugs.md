@@ -528,14 +528,12 @@ Inventory and delta use the same scope membership helper. Check the native
 parent before publishing those memberships and settle how sync reports
 malformed membership evidence before advancing a checkpoint.
 
-## BUG-1045 - DAV relocation can treat an accepted write as completed
+## BUG-1060 - DAV DELETE can report a pending removal as completed
 
-**Reported by:** DAV redirected-write follow-up (lateral, source-traced).
+**Reported by:** DAV relocation completion audit (lateral, source-traced).
 
-`DavDispatch::send_put_request` treats a top-level 202 Accepted as a
-completed PUT. Its 207 member verdict already treats 202 as inconclusive.
-When a server refuses MOVE, `DavCollectionAccount::relocate` can take that
-202 as proof the fallback copy exists and delete the source while the copy
-is still pending. The direct MOVE path also accepts a top-level 202 as a
-completed move. Audit the completion status policy before reporting success
-or starting source cleanup.
+`DavDispatch::send_delete_request` passes through a top-level 202 Accepted.
+The collection delete paths treat that response as completed, so standalone
+deletes and relocation cleanup can report removal while the source is still
+present. Require completion evidence and preserve the confirmed destination
+copy when source removal requires reconciliation.
