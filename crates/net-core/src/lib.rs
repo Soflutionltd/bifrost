@@ -25,6 +25,7 @@ pub mod attempt;
 pub mod auth;
 pub mod bandwidth;
 pub mod budget;
+pub mod claims;
 pub mod credentials;
 pub mod error;
 pub mod hold;

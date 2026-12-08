@@ -2225,6 +2225,21 @@ public-folder routing map; both mint the first cursor through inventory. A delta
 `describe_cursor` is cheap/`ServerCursor`/fresh; a public-folder cursor is
 cheap/`Poll`/fresh; invalid cursors reseed through inventory.
 
+### Public-folder reply threading
+
+EWS public-folder `FindItem` and full-shape `GetItem` read
+`PidTagInternetMessageId`, `PidTagInReplyToId` and
+`PidTagInternetReferences` as extended string properties. They are
+class-neutral paths, so a mixed folder or a cold item-class cache needs no
+extra request. Outlook users expect to see replies linked to their parent
+posts in both the folder view and the opened message. Inventory and metadata
+hydration carry the Message-ID and reply headers, and typed message hydration
+carries the reply headers. Missing or ambiguous evidence leaves the
+corresponding field empty. References retain their wire order.
+[FindItem](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/finditem-operation)
+can truncate streamable properties, so a listing can carry less threading
+evidence than a detail read.
+
 ### Public-folder cursor (no delta token)
 
 Graph cursor envelope v5 invalidates the former public-folder baselines,
@@ -4521,11 +4536,19 @@ the engine then records ALONE.
   envelope code and whether or not the body is an envelope. It asks for a new
   token, not for consent, and an Outlook user expects a sign-in prompt rather
   than "no permission"; as `PermissionDenied` it would also be laned by the
-  webhook arm and quarantined on a shared scope. The kind does not promise
-  that an ordinary sign-in satisfies it: the `claims` value is not carried to
-  the consumer or the token source, so an authentication-context step-up can
-  be challenged again. A 401 challenge still takes bifrost-net's forced
-  refresh first and surfaces as `AuthLost`.
+  webhook arm and quarantined on a shared scope. An ordinary sign-in does not
+  satisfy an authentication-context step-up, so the decoded `claims` value
+  rides on the cause and on `RemediationAction::Reauthorize { challenge }`
+  (parsing is `bifrost_net::claims`, shared with the status table). Graph sets
+  `StatusPolicy::claims_challenge_on_403`, so a 403 challenge is read inside
+  bifrost-net's own status projection too, including when it ends an
+  attempt history. A 401 challenge still takes bifrost-net's one forced
+  refresh first (the only way a raw source's refused token leaves the shared
+  cache) and carries the challenge into `AuthLost` (see `reference/net.md`).
+  After signing in with the claims, the consumer installs the token in the
+  live source (`OAuthRefresher::install`, or its own coordinating source):
+  a 403 or `$batch` subresponse challenge has no refresh path, so otherwise
+  the refused, still-unexpired token keeps being sent.
 - `ConditionalAccessBlocked` / `AccessRestricted` /
   `MailboxNotEnabledForRestApi` -> `Authorization(ConditionalAccessBlocked
   | PolicyBlocked | MailboxNotLicensed)` -> `NeedsPolicyChange`.

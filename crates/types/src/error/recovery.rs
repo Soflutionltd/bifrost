@@ -509,7 +509,13 @@ pub enum ThrottleWork<'a> {
 #[non_exhaustive]
 pub enum RemediationAction {
     RefreshToken,
-    Reauthorize,
+    /// Sign the user in again. `challenge` is the resource's claims
+    /// challenge when the refusal was one: the sign-in must request those
+    /// claims (see [`super::ClaimsChallenge`]), and the resulting token must
+    /// reach the live token source the account uses.
+    Reauthorize {
+        challenge: Option<super::ClaimsChallenge>,
+    },
     /// Correct the HTTP proxy credentials and rebuild the account transport
     /// with them. The provider account's credentials are not in question.
     CheckProxySettings,
@@ -770,7 +776,9 @@ pub(crate) fn suggest(
         }
         AccountErrorKind::Authentication(
             AuthErrorKind::Revoked | AuthErrorKind::ReauthorizationRequired,
-        ) => Some(RemediationAction::Reauthorize),
+        ) => Some(RemediationAction::Reauthorize {
+            challenge: claims_challenge(chain),
+        }),
         AccountErrorKind::Authentication(AuthErrorKind::RefreshTransient) => None,
         AccountErrorKind::Authorization(AccessErrorKind::AdminConsentRequired) => {
             Some(RemediationAction::RequestAdminConsent {
@@ -822,6 +830,21 @@ pub(crate) fn suggest(
                 }) =>
         {
             Some(RemediationAction::CheckProxySettings)
+        }
+        // A write that may have committed and then met a claims challenge
+        // keeps its readback, but the user must still satisfy the challenge
+        // before the write can be reissued: a read can be allowed with the
+        // current token while the write needs step-up, so the readback is
+        // not proof the requirement is met. The classification prefix holds
+        // the terminal attempt's causes only, never earlier attempts', so a
+        // historical challenge is not offered.
+        AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse)
+            if matches!(recovery, RecoveryClass::Reconcile(_))
+                && claims_challenge(chain).is_some() =>
+        {
+            Some(RemediationAction::Reauthorize {
+                challenge: claims_challenge(chain),
+            })
         }
         AccountErrorKind::Transport(_)
         | AccountErrorKind::SyncState(
@@ -1062,6 +1085,15 @@ fn transient_retry_or_reconcile(
 
 fn transmission_state(chain: &CauseChain) -> Option<TransmissionState> {
     chain.iter().find_map(Cause::transmission_state)
+}
+
+/// The claims challenge a classification chain carries. Producers put at most
+/// one reauthorization cause in a classification prefix, so the first is it.
+fn claims_challenge(chain: &CauseChain) -> Option<super::ClaimsChallenge> {
+    chain.iter().find_map(|cause| match cause {
+        Cause::Auth(auth) => auth.claims_challenge().cloned(),
+        _ => None,
+    })
 }
 
 fn access_needed(chain: &CauseChain) -> Option<&'static str> {

@@ -1109,7 +1109,7 @@ mod tests {
             );
             assert!(error.chain().iter().any(|cause| matches!(
                 cause,
-                Cause::Auth(bifrost_types::AuthCause::ReauthorizationRequired)
+                Cause::Auth(bifrost_types::AuthCause::ReauthorizationRequired { .. })
             )));
             assert!(!error.chain().iter().any(|cause| matches!(
                 cause,
@@ -1188,6 +1188,7 @@ mod tests {
             Canned::Error(Error::AuthLost {
                 transmission_state: None,
                 final_response: None,
+                claims: None,
             }),
             Canned::Error(Error::Network {
                 message: "replacement connect failed".into(),
@@ -1338,6 +1339,7 @@ mod tests {
             Canned::Error(Error::AuthLost {
                 transmission_state: None,
                 final_response: None,
+                claims: None,
             }),
         ]);
         let net = scripted_net(&script, NetConfig::default());

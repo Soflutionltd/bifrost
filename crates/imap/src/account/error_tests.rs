@@ -153,6 +153,7 @@ fn sieve_failures_carry_the_managesieve_protocol() {
         crate::sieve::Error::OAuthToken(bifrost_net_core::Error::AuthLost {
             transmission_state: None,
             final_response: None,
+            claims: None,
         }),
         ctx(),
     );
@@ -1243,6 +1244,7 @@ fn permission_denied_answers_token_failures_without_classifying_them() {
         bifrost_net_core::Error::AuthLost {
             transmission_state: None,
             final_response: None,
+            claims: None,
         },
         bifrost_types::Protocol::Imap,
     );
@@ -1267,6 +1269,7 @@ fn oauth_token_failures_preserve_net_classification_and_context() {
         bifrost_net_core::Error::AuthLost {
             transmission_state: None,
             final_response: None,
+            claims: None,
         },
     ];
     for error in errors {

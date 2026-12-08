@@ -636,7 +636,7 @@ fn classify(error: &Error, ctx: &ImapErrorContext) -> Translation {
                 use bifrost_sasl::RefusalClass;
                 let cause = match refusal.refusal_class() {
                     RefusalClass::Credential => {
-                        PrimaryCause::Auth(AuthCause::ReauthorizationRequired)
+                        PrimaryCause::Auth(AuthCause::reauthorization_required())
                     }
                     RefusalClass::Policy => PrimaryCause::Access(AccessCause::PolicyBlocked),
                     RefusalClass::Protocol => PrimaryCause::Protocol {
@@ -888,7 +888,7 @@ fn classify_sieve(
             Translation::new(PrimaryCause::Access(AccessCause::PolicyBlocked))
         }
         Some(Sc::TransitionNeeded | Sc::Sasl) => {
-            Translation::new(PrimaryCause::Auth(AuthCause::ReauthorizationRequired))
+            Translation::new(PrimaryCause::Auth(AuthCause::reauthorization_required()))
         }
         Some(Sc::Referral) => {
             let operation = ctx.operation;
@@ -940,13 +940,13 @@ fn classify_auth(
     let cause = match code {
         Some(ResponseCode::Expired) => PrimaryCause::Auth(AuthCause::Expired),
         Some(ResponseCode::AuthenticationFailed) | None => {
-            PrimaryCause::Auth(AuthCause::ReauthorizationRequired)
+            PrimaryCause::Auth(AuthCause::reauthorization_required())
         }
         Some(ResponseCode::AuthorizationFailed) => {
             PrimaryCause::Access(AccessCause::PermissionDenied { resource: None })
         }
         Some(ResponseCode::PrivacyRequired) => PrimaryCause::Access(AccessCause::PolicyBlocked),
-        _ => PrimaryCause::Auth(AuthCause::ReauthorizationRequired),
+        _ => PrimaryCause::Auth(AuthCause::reauthorization_required()),
     };
     let mut t = Translation::new(cause);
     let mechanism = mechanism.map(crate::types::AuthMechanism::name);
@@ -1071,7 +1071,7 @@ fn classify_response_code(code: &ResponseCode, ctx: &ImapErrorContext) -> Option
         // it locally before yielding; the outer binding stays immutable.
         // Auth / policy
         ResponseCode::AuthenticationFailed => {
-            Translation::new(PrimaryCause::Auth(AuthCause::ReauthorizationRequired))
+            Translation::new(PrimaryCause::Auth(AuthCause::reauthorization_required()))
         }
         ResponseCode::Expired => Translation::new(PrimaryCause::Auth(AuthCause::Expired)),
         ResponseCode::AuthorizationFailed | ResponseCode::NoPerm => {
@@ -1798,7 +1798,7 @@ pub(super) mod test_support {
     #[cfg(feature = "dav")]
     pub(in crate::account) fn factory_auth_lost() -> AccountError {
         bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Auth(
-            bifrost_types::AuthCause::ReauthorizationRequired,
+            bifrost_types::AuthCause::reauthorization_required(),
         ))
         .operation(AccountOperation::Discover)
         .try_build()

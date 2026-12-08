@@ -272,6 +272,12 @@ pub enum Error {
         transmission_state: Option<TransmissionState>,
         /// Final 401 response evidence for repeated target failures.
         final_response: Option<FinalResponse>,
+        /// A claims challenge an earlier 401 of the same authenticated hop
+        /// made, when `final_response` carries none of its own: the forced
+        /// refresh in between was ordinary, so the requirement still stands.
+        /// The account-error projection prefers the final response's own
+        /// challenge over this one.
+        claims: Option<bifrost_types::ClaimsChallenge>,
     },
 
     /// Server returned 429 and the retry budget was exhausted.
@@ -531,10 +537,12 @@ impl std::fmt::Debug for Error {
             Self::AuthLost {
                 transmission_state,
                 final_response,
+                claims,
             } => f
                 .debug_struct("AuthLost")
                 .field("transmission_state", transmission_state)
                 .field("final_response", final_response)
+                .field("claims", claims)
                 .finish(),
             Self::RateLimited { final_response } => f
                 .debug_struct("RateLimited")
@@ -616,6 +624,7 @@ impl Error {
             | Self::AuthLost {
                 transmission_state: Some(_),
                 final_response: Some(final_response),
+                ..
             } => crate::is_proven_refusal(final_response.status),
             Self::UnexpectedResponse { response } => crate::is_proven_refusal(response.status),
             _ => false,

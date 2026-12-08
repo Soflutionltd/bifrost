@@ -802,7 +802,7 @@ fn classify_response(
             return malformed_cause(format!("HTTP {status} invalidQuery"));
         }
         GmailSignal::InvalidCredentials | GmailSignal::AuthError => {
-            return PrimaryCause::Auth(AuthCause::ReauthorizationRequired);
+            return PrimaryCause::Auth(AuthCause::reauthorization_required());
         }
         GmailSignal::Forbidden => {
             return PrimaryCause::Access(AccessCause::PermissionDenied {
@@ -1047,6 +1047,7 @@ fn http_error_policy(ctx: &GmailErrorContext) -> bifrost_net::HttpErrorPolicy {
             // and push contexts carry `Cursor(Account)` for diagnostics but
             // present no history id, so they name no recovery target.
             cursor_recovery_target: history.then_some(CursorScope::Account),
+            claims_challenge_on_403: false,
         },
         throttle_scope: ctx.throttle_scope.or(Some(ThrottleScope::Account)),
         throttle_budget: None,

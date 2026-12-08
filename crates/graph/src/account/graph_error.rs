@@ -19,7 +19,7 @@ use bifrost_types::{
     ThrottleScope, TransmissionState, WireCause,
 };
 use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, WWW_AUTHENTICATE};
+use reqwest::header::HeaderMap;
 
 use crate::error::{GraphError, GraphInnerError, GraphResponseError};
 use crate::ews::{EwsError, SoapFaultCode};
@@ -275,7 +275,7 @@ fn net_to_account_error(net: bifrost_net::Error, ctx: &GraphErrorContext) -> Acc
         let response = GraphResponseError::from_response(status, headers, body, retry_after);
         if response.signal.is_some()
             || response.body.is_empty()
-            || is_claims_challenge(&response.headers)
+            || claims_challenge(&response.headers).is_some()
         {
             return response_to_account_error(response, ctx);
         }
@@ -312,6 +312,8 @@ fn http_error_policy(ctx: &GraphErrorContext) -> bifrost_net::HttpErrorPolicy {
             // a delta request only.
             overrides: &[(400, bifrost_net::StatusOverride::CursorInvalid)],
             cursor_recovery_target: ctx.cursor_recovery_target(),
+            // Graph documents its claims challenge on 403 as well as 401.
+            claims_challenge_on_403: true,
         },
         throttle_scope: throttle_scope_for(),
         throttle_budget: ctx.budget.clone(),
@@ -753,10 +755,12 @@ fn response_to_account_error(
     // envelope; that is provider contract violation territory unless
     // the status code itself carries enough information (5xx is enough,
     // regardless of whether an edge server supplied an HTML body).
-    let cause = if is_claims_challenge(&headers) {
+    let cause = if let Some(challenge) = claims_challenge(&headers) {
         // A claims challenge outranks the envelope code, which on such a
         // response may be `AccessDenied`, `Forbidden` or anything else.
-        PrimaryCause::Auth(AuthCause::ReauthorizationRequired)
+        PrimaryCause::Auth(AuthCause::ReauthorizationRequired {
+            challenge: Some(challenge),
+        })
     } else {
         match signal.as_ref() {
             Some(signal) => classify(ctx, code, signal, retry_hint),
@@ -812,7 +816,7 @@ fn classify(
 ) -> PrimaryCause {
     match signal {
         GraphSignal::InvalidAuthenticationToken => {
-            PrimaryCause::Auth(AuthCause::ReauthorizationRequired)
+            PrimaryCause::Auth(AuthCause::reauthorization_required())
         }
         GraphSignal::AccessDenied | GraphSignal::Forbidden => {
             PrimaryCause::Access(AccessCause::PermissionDenied {
@@ -993,9 +997,9 @@ fn body_diagnostic(body: &bytes::Bytes) -> Option<DiagnosticText> {
     (!body.is_empty()).then(|| bifrost_net::account_error::body_size_text(body.len()))
 }
 
-/// Whether any `WWW-Authenticate` field carries a Bearer challenge whose
-/// `error` parameter is `insufficient_claims` (RFC 6750, Microsoft Conditional
-/// Access and Continuous Access Evaluation).
+/// The claims challenge any `WWW-Authenticate` field carries: a Bearer
+/// challenge whose `error` parameter is `insufficient_claims` (Microsoft
+/// Conditional Access and Continuous Access Evaluation).
 ///
 /// Such a refusal asks for a new token with more claims, not for consent, so
 /// it classifies as `Authentication(ReauthorizationRequired)`: an Outlook user
@@ -1003,98 +1007,13 @@ fn body_diagnostic(body: &bytes::Bytes) -> Option<DiagnosticText> {
 /// not have permission". Classifying it as `PermissionDenied` also made the
 /// webhook arm lane the resource and the shared-scope path quarantine it.
 ///
-/// The kind does not promise that an ordinary sign-in satisfies the
-/// challenge. An authentication-context (`acrs`) step-up needs the `claims`
-/// value passed to the authorization request, and no bifrost surface carries
-/// that value to the consumer or the token source yet; an ordinary sign-in can
-/// then be challenged again.
-///
-/// Parameters are only read from the Bearer challenge that owns them: the
-/// header may list several challenges, and a value may be a quoted string
-/// holding commas.
-fn is_claims_challenge(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(WWW_AUTHENTICATE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(bearer_challenge_has_insufficient_claims)
-}
-
-fn bearer_challenge_has_insufficient_claims(field: &str) -> bool {
-    let mut in_bearer = false;
-    for item in split_challenge_items(field) {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        // An item opens a new challenge when its first word is not itself
-        // `name=`: `Bearer realm="x"` or a bare `Basic`.
-        let param = match item.split_once([' ', '\t']) {
-            // `name = value` (whitespace is allowed around `=`) is a param.
-            Some((head, rest)) if !head.contains('=') && !rest.trim_start().starts_with('=') => {
-                in_bearer = head.eq_ignore_ascii_case("bearer");
-                rest.trim_start()
-            }
-            None if !item.contains('=') => {
-                in_bearer = item.eq_ignore_ascii_case("bearer");
-                continue;
-            }
-            _ => item,
-        };
-        if !in_bearer {
-            continue;
-        }
-        if let Some((name, value)) = param.split_once('=')
-            && name.trim().eq_ignore_ascii_case("error")
-            && unquote(value.trim()).eq_ignore_ascii_case("insufficient_claims")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Split a header field on the commas that are not inside a quoted string.
-fn split_challenge_items(field: &str) -> Vec<&str> {
-    let mut items = Vec::new();
-    let mut start = 0;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (i, c) in field.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if quoted && c == '\\' {
-            escaped = true;
-        } else if c == '"' {
-            quoted = !quoted;
-        } else if c == ',' && !quoted {
-            items.push(&field[start..i]);
-            start = i + 1;
-        }
-    }
-    items.push(&field[start..]);
-    items
-}
-
-fn unquote(value: &str) -> String {
-    let Some(inner) = value
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    else {
-        return value.to_string();
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+/// An ordinary sign-in does not satisfy an authentication-context (`acrs`)
+/// step-up, so the decoded `claims` value rides on the cause and on
+/// `RemediationAction::Reauthorize` for the consumer to pass to its token
+/// request. Parsing is `bifrost_net::claims`, shared with the status table
+/// (which reads it on every 401 and, under Graph's opt-in, on a 403).
+fn claims_challenge(headers: &HeaderMap) -> Option<bifrost_types::ClaimsChallenge> {
+    bifrost_net::claims::claims_challenge(headers)
 }
 
 /// `Account`, never tenant-wide. Microsoft documents the Outlook mail, calendar

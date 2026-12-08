@@ -3653,7 +3653,7 @@ mod tests {
             assert!(
                 !matches!(
                     err.suggested_remediation(),
-                    Some(bifrost_types::RemediationAction::Reauthorize)
+                    Some(bifrost_types::RemediationAction::Reauthorize { challenge: None })
                 ),
                 "{operation:?}: re-authorizing cannot add a primary account"
             );

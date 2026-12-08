@@ -628,6 +628,21 @@ feeds the per-account meter and the bandwidth-cap throttle.
   evidence. The 401-recovery budget is **separate** from the network
   retry budget: a 401 retry no longer burns one of the `max_attempts`
   network attempts.
+  A 401 carrying a Bearer `insufficient_claims` challenge (parsed by
+  `claims::claims_challenge`) still takes the one ordinary forced refresh:
+  it is the only way a raw source's refused token leaves the shared cache,
+  and the consumer's `refresh()` may already return a token that satisfies
+  the claims. The challenge is remembered for the hop (reset with the auth
+  budget on a redirect, so one resource's challenge never rides another's
+  refusal). If the retry is refused again without a challenge of its own,
+  or the refresh fails with `AuthLost`, the `AuthLost` carries the
+  remembered challenge (the latter with the first 401 as its final
+  response); a transient refresh failure stays the refresh failure it is.
+  The account-error projection reads the challenge into
+  `AuthCause::ReauthorizationRequired { challenge }` on every 401 for every
+  provider, and on a 403 only where `StatusPolicy::claims_challenge_on_403`
+  opts in (Graph): the header otherwise would promote a permission refusal
+  to an account-wide sign-in on any provider.
 - 5xx or in `policy.statuses` -> retry candidate, subject to resolved replay
   policy (401/429/405/501 refusals excepted). The effective wait is the
   server's `Retry-After` (delta-seconds + RFC 9110 HTTP-date via `httpdate`),
@@ -844,6 +859,15 @@ for an opaque token); an unusable replacement is refreshed instead. The same
 holds when the replacement is the fallback of a flight in progress. The refresh driver is spawned independently of the requesting
 task, so cancellation of the request that first observed 401 neither poisons
 the state nor strands waiters.
+
+`OAuthRefresher::install(token)` puts a token the consumer obtained outside
+the refresh path - the result of a sign-in that satisfied a claims challenge -
+into the cache ahead of everything else: waiters on an in-flight refresh get
+it, any backoff clears, and an install generation fences the flight already
+out, which publishes neither its token nor a backoff when it lands. A
+resource can refuse a token that is still unexpired, and only a target 401
+evicts one, so a 403 or `$batch` claims challenge would otherwise keep being
+answered with the refused token.
 
 A failure with no usable fallback enters an error backoff. Calls during
 the quiet interval return the shared typed failure without contacting
@@ -1883,11 +1907,13 @@ variants:
 - `RateLimited { final_response }` - 429 stopped by the retry
   budget or the overall deadline. The preserved response carries the hint
   in `final_response.retry_after`.
-- `AuthLost { transmission_state, final_response }` - irrecoverable
+- `AuthLost { transmission_state, final_response, claims }` - irrecoverable
   token failure. Local token-source loss has no final response;
   repeated target 401 after forced refresh preserves the 401 status,
   headers, and capped body with `transmission_state:
-  Some(Acknowledged)`. Token-endpoint 401/403 during refresh also
+  Some(Acknowledged)`. `claims` is the claims challenge an earlier 401 of
+  the same hop made; the projection prefers the final response's own
+  challenge (see the 401 row of the request loop). Token-endpoint 401/403 during refresh also
   preserves its response evidence, but leaves `transmission_state`
   unset because it is not evidence for the target request.
 - `RefreshFailed { retry_after, source: Arc<Error> }` - transient

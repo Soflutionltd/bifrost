@@ -75,6 +75,7 @@ fn auth_lost_stays_a_transport_error() {
             body: bytes::Bytes::from_static(br#"{"type":"urn:ietf:params:jmap:error:limit"}"#),
             retry_after: None,
         }),
+        claims: None,
     })
     .into();
 

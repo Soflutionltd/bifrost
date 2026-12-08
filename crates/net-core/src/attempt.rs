@@ -132,6 +132,7 @@ impl AttemptLedger {
             Error::AuthLost {
                 transmission_state: Some(state),
                 final_response,
+                ..
             } => {
                 if let Some(response) = final_response {
                     self.record(AttemptOutcome::Response(response.status), replayable);

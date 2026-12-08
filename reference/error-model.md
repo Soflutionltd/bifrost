@@ -378,7 +378,19 @@ queue is the consumer's to build off the broadcast
 `SyncEvent::Terminated`.
 
 `RemediationAction` (operator-facing suggestion, derived by `suggest`):
-`RefreshToken`, `Reauthorize`, `CheckProxySettings` (correct the proxy
+`RefreshToken`, `Reauthorize { challenge }` (sign in again; `challenge` is
+the resource's `ClaimsChallenge` when the refusal was a Bearer
+`insufficient_claims` challenge, read from
+`AuthCause::ReauthorizationRequired { challenge }` in the classification
+chain. Its `claims()` is the decoded claims request the sign-in must pass,
+or a `ClaimsDefect` (missing, undecodable, conflicting, too large) so a
+consumer never mistakes an unreadable challenge for an ordinary sign-in. The
+value names tenant policy and is internal-only: redacted `Debug`, not
+serialized, in no support export, not in the wire ledger, which stores the
+unchanged `ReauthorizationRequired` kind. A reconciling `PartialResponse`
+whose classification prefix carries a challenge also suggests it: a read can
+pass with the current token while the write needs step-up, so the readback
+does not prove the requirement met), `CheckProxySettings` (correct the proxy
 credentials and rebuild the transport; derived from the
 `ProxyCredentialsRejected` recovery itself, so a partial-commit projection that
 promotes a secondary leg's proxy rejection still names the proxy, or from
@@ -391,6 +403,13 @@ classification prefix),
 implementation that failed: this library, or the consumer's own `Account`
 implementation; derived for every `Internal(_)` kind, on either of its
 recovery arms).
+
+When a partial-commit projection makes a secondary leg's barrier the
+headline recovery (`AuthLost`, `NoPermission`, ...), the remediation is that
+leg's own suggested remediation, including none: the projection reports which
+leg it selected, and the primary leg's chain says nothing about that leg's
+failure. A claims challenge on a sibling leg therefore reaches the sign-in it
+asks for.
 
 Lifecycle streams report their first classified failure and end. The engine
 owns reconnect pacing, throttle holds and directive routing; it treats Retry

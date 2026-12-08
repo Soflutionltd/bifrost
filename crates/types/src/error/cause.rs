@@ -82,7 +82,7 @@ impl PrimaryCause {
                 AuthCause::Expired => AuthErrorKind::Expired,
                 AuthCause::RefreshTransient => AuthErrorKind::RefreshTransient,
                 AuthCause::Revoked => AuthErrorKind::Revoked,
-                AuthCause::ReauthorizationRequired => AuthErrorKind::ReauthorizationRequired,
+                AuthCause::ReauthorizationRequired { .. } => AuthErrorKind::ReauthorizationRequired,
             }),
             Self::Access(c) => AccountErrorKind::Authorization(match c {
                 AccessCause::InsufficientScope { .. } => AccessErrorKind::InsufficientScope,
@@ -511,18 +511,115 @@ pub enum AuthCause {
     Expired,
     RefreshTransient,
     Revoked,
-    ReauthorizationRequired,
+    /// The resource refused the credential and a new sign-in is needed.
+    /// `challenge` is set when the refusal was a claims challenge (a Bearer
+    /// `WWW-Authenticate` with `error="insufficient_claims"`): the sign-in
+    /// must then request the claims it names, or the resource refuses the
+    /// new token too.
+    ReauthorizationRequired {
+        challenge: Option<ClaimsChallenge>,
+    },
 }
 
 impl AuthCause {
+    /// A reauthorization refusal that carries no claims challenge.
+    #[must_use]
+    pub const fn reauthorization_required() -> Self {
+        Self::ReauthorizationRequired { challenge: None }
+    }
+
+    /// The claims challenge this refusal carries, if any.
+    #[must_use]
+    pub fn claims_challenge(&self) -> Option<&ClaimsChallenge> {
+        match self {
+            Self::ReauthorizationRequired { challenge } => challenge.as_ref(),
+            _ => None,
+        }
+    }
+
     fn native_code(&self) -> Option<&'static str> {
         match self {
             Self::Expired => Some("expired"),
             Self::RefreshTransient => Some("refresh_transient"),
             Self::Revoked => Some("revoked"),
-            Self::ReauthorizationRequired => Some("reauthorization_required"),
+            Self::ReauthorizationRequired { .. } => Some("reauthorization_required"),
         }
     }
+}
+
+/// A resource's claims challenge: a Bearer `WWW-Authenticate` challenge with
+/// `error="insufficient_claims"` (Microsoft Conditional Access
+/// authentication-context step-up and Continuous Access Evaluation).
+///
+/// Its presence means the resource asked for a token carrying more claims. An
+/// ordinary sign-in can succeed without them, after which the resource refuses
+/// the new token again, so the consumer passes [`Self::claims`] to its token
+/// request (MSAL's `claims` / `WithClaims`). When the value is unusable,
+/// [`Self::claims`] is `Err` naming why, so a consumer can tell "sign in with
+/// these claims" from "the resource demanded claims we could not read" rather
+/// than falling back to an ordinary sign-in that cannot satisfy it.
+///
+/// The value names tenant policy (authentication-context ids), so it is
+/// internal-only: `Debug` redacts it, it is not serialized, and no support
+/// export carries it. It lives only on the live error and its remediation.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ClaimsChallenge {
+    claims: Result<String, ClaimsDefect>,
+}
+
+impl ClaimsChallenge {
+    /// A challenge whose `claims` value decoded to this text.
+    #[must_use]
+    pub fn new(claims: impl Into<String>) -> Self {
+        Self {
+            claims: Ok(claims.into()),
+        }
+    }
+
+    /// A challenge whose `claims` value could not be used.
+    #[must_use]
+    pub fn defective(defect: ClaimsDefect) -> Self {
+        Self {
+            claims: Err(defect),
+        }
+    }
+
+    /// The decoded claims request: the UTF-8 text of the challenge's base64
+    /// `claims` parameter, which Microsoft documents as a JSON object. It is
+    /// not validated as JSON here; the consumer's token library does that.
+    pub fn claims(&self) -> Result<&str, ClaimsDefect> {
+        self.claims.as_deref().map_err(|defect| *defect)
+    }
+}
+
+impl fmt::Debug for ClaimsChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.claims {
+            Ok(claims) => f
+                .debug_struct("ClaimsChallenge")
+                .field("claims", &"<redacted>")
+                .field("len", &claims.len())
+                .finish(),
+            Err(defect) => f
+                .debug_struct("ClaimsChallenge")
+                .field("defect", defect)
+                .finish(),
+        }
+    }
+}
+
+/// Why a claims challenge's `claims` value is unusable.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum ClaimsDefect {
+    /// The challenge carried no `claims` parameter.
+    Missing,
+    /// The value was not base64 of UTF-8 text.
+    Undecodable,
+    /// Several challenges carried different claims values.
+    Conflicting,
+    /// The value exceeded the size bound and was not decoded.
+    TooLarge,
 }
 
 impl fmt::Display for AuthCause {

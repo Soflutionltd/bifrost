@@ -473,6 +473,7 @@ mod test {
         let error = super::oauth_token_error(NetError::AuthLost {
             transmission_state: None,
             final_response: None,
+            claims: None,
         });
         let account = into_account_error(
             error,
@@ -586,6 +587,7 @@ mod test {
                 Err(bifrost_net_core::Error::AuthLost {
                     transmission_state: None,
                     final_response: None,
+                    claims: None,
                 })
             }
             fn current(

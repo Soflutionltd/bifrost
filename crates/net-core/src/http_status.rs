@@ -31,6 +31,35 @@ pub struct StatusPolicy {
     /// `CursorInvalid` override is inert and 410 keeps its server-error
     /// classification.
     pub cursor_recovery_target: Option<CursorScope>,
+    /// Whether a 403 carrying a Bearer `insufficient_claims` challenge is the
+    /// resource asking for a token with more claims
+    /// (`Authentication(ReauthorizationRequired)`) rather than a permission
+    /// refusal. Opt-in per provider: the header promotes a 403 to an
+    /// account-wide sign-in, so only a provider that documents the challenge
+    /// on 403 (Microsoft Graph) sets it. A 401's challenge is read for every
+    /// provider, since a 401 is already a reauthorization.
+    pub claims_challenge_on_403: bool,
+}
+
+/// Attach a response's claims challenge to its status classification: a 401
+/// (already a reauthorization) gains the challenge, and a 403 becomes a
+/// reauthorization carrying it when the provider opted in.
+#[must_use]
+pub fn apply_claims_challenge(
+    cause: PrimaryCause,
+    code: u16,
+    headers: &http::HeaderMap,
+    policy: &StatusPolicy,
+) -> PrimaryCause {
+    if code != 401 && !(code == 403 && policy.claims_challenge_on_403) {
+        return cause;
+    }
+    match crate::claims::claims_challenge(headers) {
+        Some(challenge) => PrimaryCause::Auth(AuthCause::ReauthorizationRequired {
+            challenge: Some(challenge),
+        }),
+        None => cause,
+    }
 }
 
 /// Status and throttle policy carried through the complete transport funnel.
@@ -96,7 +125,7 @@ pub fn classify_status(
             400 | 422 => PrimaryCause::Request(RequestCause::Malformed {
                 detail: DiagnosticText::support_only(format!("HTTP {code} malformed request")),
             }),
-            401 => PrimaryCause::Auth(AuthCause::ReauthorizationRequired),
+            401 => PrimaryCause::Auth(AuthCause::reauthorization_required()),
             403 => PrimaryCause::Access(AccessCause::PermissionDenied { resource }),
             404 if resource.is_some() => {
                 let what = resource.expect("resource checked");

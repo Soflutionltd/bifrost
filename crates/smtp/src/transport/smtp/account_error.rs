@@ -694,7 +694,7 @@ fn auth_mechanism_refused() -> PrimaryCause {
 }
 
 fn auth_reauth() -> PrimaryCause {
-    PrimaryCause::Auth(AuthCause::ReauthorizationRequired)
+    PrimaryCause::Auth(AuthCause::reauthorization_required())
 }
 
 fn auth_refresh_transient() -> PrimaryCause {

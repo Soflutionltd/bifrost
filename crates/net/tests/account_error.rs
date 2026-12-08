@@ -485,6 +485,7 @@ fn auth_lost_refresh_response_keeps_validated_id_without_target_attempt() {
                 headers,
                 br#"{"error":"invalid_grant"}"#,
             )),
+            claims: None,
         },
         ctx(AccountOperation::SyncChanges),
     );
@@ -732,6 +733,7 @@ fn shared_http_status_policy_survives_attempt_history() {
             resource: Some(ResourceKind::Calendar),
             overrides: &[(423, bifrost_net::StatusOverride::ConcurrencyConflict)],
             cursor_recovery_target: None,
+            claims_challenge_on_403: false,
         },
         throttle_scope: Some(ThrottleScope::Account),
         throttle_budget: Some(budget.clone()),
@@ -772,6 +774,115 @@ fn shared_http_status_policy_survives_attempt_history() {
         }
         if matches!(status, 404 | 423) {
             assert!(error.throttle_budgets().is_empty());
+        }
+    }
+}
+
+const CLAIMS_HEADER: &str = r#"Bearer realm="", error="insufficient_claims", claims="eyJhY2Nlc3NfdG9rZW4iOnsiYWNycyI6eyJlc3NlbnRpYWwiOnRydWUsInZhbHVlIjoiYzEifX19""#;
+const CLAIMS_JSON: &str = r#"{"access_token":{"acrs":{"essential":true,"value":"c1"}}}"#;
+
+fn claims_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let (name, value) = header("www-authenticate", CLAIMS_HEADER);
+    headers.insert(name, value);
+    headers
+}
+
+/// The claims the error's remediation asks the sign-in to request.
+fn remediation_claims(error: &AccountError) -> Option<String> {
+    match error.suggested_remediation() {
+        Some(bifrost_types::RemediationAction::Reauthorize {
+            challenge: Some(challenge),
+        }) => challenge.claims().ok().map(str::to_owned),
+        _ => None,
+    }
+}
+
+#[test]
+fn auth_lost_hands_the_final_401_claims_to_the_sign_in() {
+    let error = convert(
+        Error::AuthLost {
+            transmission_state: Some(TransmissionState::Acknowledged),
+            final_response: Some(final_response(
+                StatusCode::UNAUTHORIZED,
+                claims_headers(),
+                b"",
+            )),
+            claims: None,
+        },
+        graph_ctx(AccountOperation::SyncChanges),
+    );
+    assert!(matches!(error.recovery(), RecoveryClass::AuthLost));
+    assert_eq!(remediation_claims(&error).as_deref(), Some(CLAIMS_JSON));
+    // Internal only: no export or Debug rendering carries the value.
+    let exported = format!(
+        "{:?} {:?} {:?}",
+        error,
+        error.support_internal().chain,
+        error.suggested_remediation()
+    );
+    assert!(!exported.contains("acrs"), "{exported}");
+}
+
+#[test]
+fn auth_lost_keeps_the_hop_challenge_when_the_final_401_names_none() {
+    let challenge = bifrost_net::claims::claims_challenge(&claims_headers());
+    let error = convert(
+        Error::AuthLost {
+            transmission_state: Some(TransmissionState::Acknowledged),
+            final_response: Some(final_response(
+                StatusCode::UNAUTHORIZED,
+                HeaderMap::new(),
+                b"",
+            )),
+            claims: challenge,
+        },
+        graph_ctx(AccountOperation::SyncChanges),
+    );
+    assert_eq!(remediation_claims(&error).as_deref(), Some(CLAIMS_JSON));
+}
+
+#[test]
+fn a_403_claims_challenge_is_a_reauthorization_only_where_the_provider_opts_in() {
+    for opt_in in [false, true] {
+        let policy = bifrost_net::HttpErrorPolicy {
+            status: bifrost_net::StatusPolicy {
+                claims_challenge_on_403: opt_in,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ledger = bifrost_net::AttemptLedger::default();
+        ledger.record(
+            bifrost_net::AttemptOutcome::Response(StatusCode::SERVICE_UNAVAILABLE),
+            true,
+        );
+        // Wrapped in attempt history, the shape a 403 after a retried 503
+        // reaches the account crate in.
+        let error = into_account_error_with_throttle_scope(
+            Error::AttemptHistory {
+                source: Box::new(Error::Status {
+                    code: StatusCode::FORBIDDEN,
+                    headers: claims_headers(),
+                    body: Bytes::new(),
+                    retry_after: None,
+                }),
+                evidence: bifrost_net::RequestEvidence::new(vec![], ledger.verdict()),
+            },
+            graph_ctx(AccountOperation::Hydrate),
+            policy,
+        );
+        if opt_in {
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::Authentication(AuthErrorKind::ReauthorizationRequired)
+            );
+            assert_eq!(remediation_claims(&error).as_deref(), Some(CLAIMS_JSON));
+        } else {
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::Authorization(bifrost_types::AccessErrorKind::PermissionDenied)
+            );
         }
     }
 }

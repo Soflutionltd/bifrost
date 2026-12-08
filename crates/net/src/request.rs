@@ -1506,6 +1506,14 @@ async fn exchange(
     // 1; the second 401 returns `Error::AuthLost`.
     let mut attempts = AttemptBudget::new(policy.max_attempts);
     let mut auth_budget = AuthBudget(false);
+    // The claims challenge this hop's first 401 made, and that 401's
+    // evidence. The forced refresh after it is an ordinary one (it is the
+    // only way a raw source's rejected token leaves the shared cache), so the
+    // requirement still stands if the retry is refused without a challenge of
+    // its own or the refresh fails for good. Scoped to the hop: a redirect
+    // resets it with the auth budget, so one resource's challenge is never
+    // attached to another's refusal.
+    let mut hop_claims: Option<(bifrost_types::ClaimsChallenge, FinalResponse)> = None;
     // Redirect hop count. Each redirect hop is a fresh logical
     // request - retry-budget zero, auth-budget zero, but one tick
     // against the configured `RedirectPolicy::max_hops`.
@@ -2044,8 +2052,11 @@ async fn exchange(
                         return Err(Error::AuthLost {
                             transmission_state: Some(TransmissionState::Acknowledged),
                             final_response: Some(evidence),
+                            claims: hop_claims.take().map(|(claims, _)| claims),
                         });
                     }
+                    hop_claims = crate::claims::claims_challenge(&evidence.headers)
+                        .map(|claims| (claims, evidence.clone()));
                     prior_attempts.push(status_evidence(evidence));
                     if let Some(debit) = rate_debit.as_ref() {
                         debit.refund_acknowledged();
@@ -2054,7 +2065,27 @@ async fn exchange(
                     permit = None;
                     let rejected_token = token.expect("authenticated request minted a token");
                     let refresh = source.refresh_if_unchanged(rejected_token);
-                    let replacement = deadline.bound(refresh).await??;
+                    let replacement = match deadline.bound(refresh).await? {
+                        Ok(replacement) => replacement,
+                        // The issuer refused for good after a claims
+                        // challenge: the user must sign in, and that sign-in
+                        // must still request the claims. A transient issuer
+                        // failure stays the refresh failure it is.
+                        // A coordinating source bypasses the refresher and
+                        // can hand the issuer's 401 or 403 back directly.
+                        Err(error)
+                            if hop_claims.is_some()
+                                && crate::auth::is_terminal_auth_error(&error) =>
+                        {
+                            let (claims, first) = hop_claims.take().expect("checked");
+                            return Err(Error::AuthLost {
+                                transmission_state: Some(TransmissionState::Acknowledged),
+                                final_response: Some(first),
+                                claims: Some(claims),
+                            });
+                        }
+                        Err(error) => return Err(error),
+                    };
                     crate::telemetry::retrying(
                         RetryReason::AuthRefresh,
                         attempt,
@@ -2252,6 +2283,7 @@ async fn exchange(
                                 // budget of the prior hop.
                                 attempts = AttemptBudget::new(retry_attempt_limit);
                                 auth_budget = AuthBudget(false);
+                                hop_claims = None;
                                 continue 'outer;
                             }
                         }
@@ -4460,6 +4492,7 @@ mod tests {
         let Error::AuthLost {
             transmission_state: Some(TransmissionState::Acknowledged),
             final_response: Some(final_response),
+            ..
         } = error.terminal()
         else {
             panic!("expected acknowledged AuthLost");
@@ -4471,6 +4504,40 @@ mod tests {
                 .headers
                 .contains_key(reqwest::header::WWW_AUTHENTICATE)
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn scripted_first_401_claims_survive_a_bare_second_401() {
+        let mut challenged = HeaderMap::new();
+        challenged.insert(
+            reqwest::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(r#"Bearer error="insufficient_claims", claims="e30=""#),
+        );
+        let script = ScriptedDispatch::new([
+            canned_with_headers(StatusCode::UNAUTHORIZED, challenged, b"first"),
+            canned(StatusCode::UNAUTHORIZED, b"second"),
+        ]);
+        let account = scripted_account(
+            &script,
+            NetConfig::default(),
+            Vec::new(),
+            RetryPolicy::disabled(),
+        );
+
+        let error = match account.get("https://auth.test/resource").send().await {
+            Err(error) => error,
+            Ok(_) => panic!("a second 401 must be terminal auth loss"),
+        };
+        let Error::AuthLost {
+            final_response: Some(final_response),
+            claims: Some(claims),
+            ..
+        } = error.terminal()
+        else {
+            panic!("expected AuthLost carrying the first 401's challenge");
+        };
+        assert_eq!(final_response.body, Bytes::from_static(b"second"));
+        assert_eq!(claims.claims(), Ok("{}"));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

@@ -31,7 +31,7 @@
 // admit against `BandwidthBudget`), and one definition means one type
 // identity across every crate.
 pub use bifrost_net_core::{
-    account_error, attempt, auth, bandwidth, budget, credentials, error, http_status,
+    account_error, attempt, auth, bandwidth, budget, claims, credentials, error, http_status,
 };
 pub use credentials::{Credentials, IntoSecretString};
 pub mod concurrency;

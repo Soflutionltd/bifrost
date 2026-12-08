@@ -794,6 +794,65 @@ fn partial_commit_permission_barrier_outranks_gating() {
     assert!(!error.partial_commit().unwrap().plan().gating.is_empty());
 }
 #[test]
+fn a_sibling_barrier_heading_the_operation_supplies_its_remediation() {
+    let challenged = classified(PrimaryCause::Auth(AuthCause::ReauthorizationRequired {
+        challenge: Some(ClaimsChallenge::new(r#"{"access_token":{}}"#)),
+    }));
+    let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
+        StepEffect::Submitted,
+        StepTargets::unknown(),
+        StepReplay::Blocking,
+        Application::Uncertain,
+    ));
+    record.failed_sibling(
+        None,
+        StepTargets::unknown(),
+        StepReplay::Repeatable,
+        Application::NotApplicable,
+        challenged,
+    );
+    // The primary leg was throttled; its own advice would be RetryLater.
+    let error = throttle()
+        .into_builder()
+        .partial_commit(record)
+        .try_build()
+        .unwrap();
+    assert!(matches!(error.recovery(), RecoveryClass::AuthLost));
+    assert!(matches!(
+        error.suggested_remediation(),
+        Some(RemediationAction::Reauthorize {
+            challenge: Some(challenge),
+        }) if challenge.claims() == Ok(r#"{"access_token":{}}"#)
+    ));
+}
+#[test]
+fn a_reconciling_partial_response_still_asks_for_the_terminal_claims() {
+    // The shape bifrost-net builds when a write may have committed on an
+    // earlier attempt and the terminal attempt met a claims challenge: the
+    // readback stands, and the challenge rides in the classification prefix.
+    let error = AccountErrorBuilder::new(PrimaryCause::Protocol {
+        kind: ProtocolErrorKind::PartialResponse,
+        wire: WireCause::MalformedResponse {
+            protocol: Protocol::Graph,
+            detail: None,
+        },
+    })
+    .operation(AccountOperation::Send)
+    .push_cause(Cause::Attempt(AttemptCause::new(
+        TransmissionState::InFlight,
+    )))
+    .push_cause(Cause::Auth(AuthCause::ReauthorizationRequired {
+        challenge: Some(ClaimsChallenge::new("{}")),
+    }))
+    .try_build()
+    .unwrap();
+    assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+    assert!(matches!(
+        error.suggested_remediation(),
+        Some(RemediationAction::Reauthorize { challenge: Some(_) })
+    ));
+}
+#[test]
 fn partial_commit_internal_failure_after_send_is_a_barrier() {
     let leaf = AccountErrorBuilder::new(PrimaryCause::Internal(InternalCause::new(
         InternalErrorKind::Panicked,

@@ -1090,6 +1090,7 @@ fn http_error_policy(resource: ResourceKind) -> bifrost_net::HttpErrorPolicy {
             overrides: &[(423, bifrost_net::StatusOverride::ConcurrencyConflict)],
             // DAV sync-token loss is a typed body condition, not a status.
             cursor_recovery_target: None,
+            claims_challenge_on_403: false,
         },
         throttle_scope: Some(bifrost_types::ThrottleScope::Account),
         throttle_budget: None,

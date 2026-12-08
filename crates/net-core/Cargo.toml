@@ -27,6 +27,8 @@ bifrost-sasl = { path = "../sasl" }
 bifrost-types = { path = "../types" }
 http = { workspace = true }
 bytes = { workspace = true }
+# Decodes the `claims` value of a Bearer `insufficient_claims` challenge.
+base64 = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "io-util"] }
 futures = { workspace = true }
 thiserror = { workspace = true }

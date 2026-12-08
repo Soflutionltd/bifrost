@@ -267,7 +267,8 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
         Error::AuthLost {
             transmission_state,
             final_response,
-        } => auth_lost(&ctx, transmission_state, final_response.as_ref()),
+            claims,
+        } => auth_lost(&ctx, transmission_state, final_response.as_ref(), claims),
         Error::RateLimited { final_response } => rate_limited(&ctx, &final_response, policy),
         // Cancellation has no dispatch evidence. Google Drive upload shutdown
         // returns this directly, including after a request may have left.
@@ -449,8 +450,17 @@ fn auth_lost(
     ctx: &NetErrorContext,
     transmission_state: Option<TransmissionState>,
     final_response: Option<&FinalResponse>,
+    remembered_claims: Option<bifrost_types::ClaimsChallenge>,
 ) -> AccountError {
-    let mut builder = base_builder(ctx, PrimaryCause::Auth(AuthCause::ReauthorizationRequired));
+    // The final 401's own challenge is the current requirement; an earlier
+    // one of the same hop stands only when the final response named none.
+    let challenge = final_response
+        .and_then(|response| crate::claims::claims_challenge(&response.headers))
+        .or(remembered_claims);
+    let mut builder = base_builder(
+        ctx,
+        PrimaryCause::Auth(AuthCause::ReauthorizationRequired { challenge }),
+    );
     if let Some(response) = final_response {
         builder = response_diagnostics(builder, response.status, &response.headers, &response.body);
     }
@@ -558,6 +568,8 @@ fn status_error(
         retry_hint_param,
         &policy.status,
     );
+    let cause =
+        crate::http_status::apply_claims_challenge(cause, status.as_u16(), headers, &policy.status);
     // A request that presented a cursor is filed under that cursor. The
     // builder's `.scope(Cursor(_))` retargets a cursor cause, so a different
     // diagnostic cursor in `ctx` would otherwise restart the wrong one.
@@ -848,7 +860,7 @@ fn support_cause_from_source(error: &Error) -> Option<Cause> {
                 )),
             )))
         }
-        Error::AuthLost { .. } => Some(Cause::Auth(AuthCause::ReauthorizationRequired)),
+        Error::AuthLost { .. } => Some(Cause::Auth(AuthCause::reauthorization_required())),
         Error::RefreshFailed { .. } => Some(Cause::Auth(AuthCause::RefreshTransient)),
         Error::RateLimited { final_response } => Some(Cause::Server(ServerCause::RateLimited {
             throttle: Default::default(),

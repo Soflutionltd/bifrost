@@ -513,15 +513,24 @@ impl AccountErrorBuilder {
             self.protocol,
         );
         let leg_recovery = recovery.clone();
-        let (partial_commit, recovery) = if let Some(record) = self.partial_commit {
+        let (partial_commit, recovery, headline) = if let Some(record) = self.partial_commit {
             let attempt = super::partial::first_attempt(classification_chain.iter());
-            let (record, projected) = record.finish(&recovery, attempt, &kind)?;
-            (Some(Arc::new(record)), projected)
+            let (record, projected, headline) = record.finish(&recovery, attempt, &kind)?;
+            (Some(Arc::new(record)), projected, headline)
         } else {
-            (None, recovery)
+            (None, recovery, None)
         };
-        let remediation =
-            recovery::suggest(&kind, &recovery, self.scope.as_ref(), &classification_chain);
+        // When a secondary leg's barrier heads the operation, its advice is
+        // the operation's (including none): the primary leg's chain says
+        // nothing about that leg's failure, and a claims challenge on it must
+        // reach the sign-in it asks for.
+        // The primary leg is neither a step nor a compensation, so it has no
+        // leg error and falls through to `suggest` on its own chain.
+        let barrier_leg = headline.and_then(|id| partial_commit.as_deref()?.leg_error(id));
+        let remediation = match barrier_leg {
+            Some(leg) => leg.suggested_remediation().cloned(),
+            None => recovery::suggest(&kind, &recovery, self.scope.as_ref(), &classification_chain),
+        };
         let message_key = message_key::derive(&kind);
 
         Ok(AccountError::from_parts(AccountErrorParts {

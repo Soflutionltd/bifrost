@@ -9,7 +9,7 @@ use bifrost_types::{
 };
 use bytes::Bytes;
 use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 
 fn body(json: &str) -> Bytes {
     Bytes::copy_from_slice(json.as_bytes())
@@ -328,11 +328,20 @@ fn access_denied_maps_to_permission_denied() {
 
 const CLAIMS_CHALLENGE: &str = r#"Bearer realm="", authorization_uri="https://login.microsoftonline.com/common/oauth2/authorize", error="insufficient_claims", claims="eyJhY2Nlc3NfdG9rZW4iOnsiYWNycyI6eyJlc3NlbnRpYWwiOnRydWUsInZhbHVlIjoiYzEifX19""#;
 
+const CLAIMS_JSON: &str = r#"{"access_token":{"acrs":{"essential":true,"value":"c1"}}}"#;
+
+/// A reauthorization whose remediation hands the consumer the decoded claims.
 fn is_reauth(error: &AccountError) -> bool {
     matches!(
         error.kind(),
         AccountErrorKind::Authentication(AuthErrorKind::ReauthorizationRequired)
     ) && matches!(error.recovery(), RecoveryClass::AuthLost)
+        && matches!(
+            error.suggested_remediation(),
+            Some(bifrost_types::RemediationAction::Reauthorize {
+                challenge: Some(challenge),
+            }) if challenge.claims() == Ok(CLAIMS_JSON)
+        )
 }
 
 #[test]
@@ -367,7 +376,7 @@ fn claims_challenge_parsing_reads_only_the_owning_bearer_challenge() {
     let hit = |value: &str| {
         let mut map = HeaderMap::new();
         map.append(WWW_AUTHENTICATE, HeaderValue::from_str(value).unwrap());
-        is_claims_challenge(&map)
+        claims_challenge(&map).is_some()
     };
     assert!(hit(CLAIMS_CHALLENGE));
     assert!(hit(
@@ -386,7 +395,7 @@ fn claims_challenge_parsing_reads_only_the_owning_bearer_challenge() {
     let mut map = HeaderMap::new();
     map.append(WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
     map.append(WWW_AUTHENTICATE, HeaderValue::from_static(CLAIMS_CHALLENGE));
-    assert!(is_claims_challenge(&map));
+    assert!(claims_challenge(&map).is_some());
 }
 
 #[test]

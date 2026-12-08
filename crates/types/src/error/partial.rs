@@ -443,7 +443,7 @@ impl PartialCommitBuilder {
         recovery: &RecoveryClass,
         attempt: Option<AttemptCause>,
         kind: &AccountErrorKind,
-    ) -> Result<(PartialCommit, RecoveryClass), AccountErrorBuildError> {
+    ) -> Result<(PartialCommit, RecoveryClass, Option<StepId>), AccountErrorBuildError> {
         use AccountErrorBuildError as E;
         if self.primary.replay == StepReplay::AuxiliaryResidual {
             return Err(E::PartialCommitApplication { step: StepId(0) });
@@ -542,8 +542,8 @@ impl PartialCommitBuilder {
         if has_target_local && record.plan.gating.is_empty() {
             return Err(E::PartialCommitTargetLocalUngated);
         }
-        let projected = record.project(recovery, kind);
-        Ok((record, projected))
+        let (projected, headline) = record.project(recovery, kind);
+        Ok((record, projected, headline))
     }
 }
 fn validate_leg(
@@ -734,9 +734,17 @@ impl PartialCommit {
             ReplaySafety::Safe
         };
     }
-    fn project(&self, leaf: &RecoveryClass, kind: &AccountErrorKind) -> RecoveryClass {
+    /// The failure the operation's error should be read as, and the leg whose
+    /// barrier heads it when one does. Remediation follows that leg: the
+    /// headline recovery is that leg's, so its advice (including a claims
+    /// challenge to sign in with) must be the operation's too.
+    fn project(
+        &self,
+        leaf: &RecoveryClass,
+        kind: &AccountErrorKind,
+    ) -> (RecoveryClass, Option<StepId>) {
         let p = &self.plan;
-        if let Some((_, r)) = p.barriers.iter().find(|(_, r)| {
+        if let Some((id, r)) = p.barriers.iter().find(|(_, r)| {
             matches!(
                 r,
                 RecoveryClass::AuthLost
@@ -746,7 +754,7 @@ impl PartialCommit {
                     | RecoveryClass::NoPermission { .. }
             )
         }) {
-            return r.clone();
+            return (r.clone(), Some(*id));
         }
         let blocking = self.outstanding_blocking(&self.resolved());
         // An engine directive heads the operation only while no recorded
@@ -763,7 +771,7 @@ impl PartialCommit {
             && p.gating.is_empty()
             && !blocking
         {
-            return RecoveryClass::Engine(d.directive.clone());
+            return (RecoveryClass::Engine(d.directive.clone()), None);
         }
         // A target-local leg's advice speaks for its target, so neither its
         // timing nor its reconcile reason heads the operation.
@@ -807,15 +815,18 @@ impl PartialCommit {
             if p.replay == ReplaySafety::Never {
                 push_unique(&mut actions, ReconcileAction::ObserveOnly);
             }
-            return RecoveryClass::Reconcile(ReconcileAdvice {
-                reason,
-                guidance: ReconcileGuidance { actions },
-                retry_hint,
-                throttle_scope,
-            });
+            return (
+                RecoveryClass::Reconcile(ReconcileAdvice {
+                    reason,
+                    guidance: ReconcileGuidance { actions },
+                    retry_hint,
+                    throttle_scope,
+                }),
+                None,
+            );
         }
-        if let Some((_, r)) = p.barriers.first() {
-            return r.clone();
+        if let Some((id, r)) = p.barriers.first() {
+            return (r.clone(), Some(*id));
         }
         let reason = match leaf {
             RecoveryClass::Retry(a) => a.reason,
@@ -830,7 +841,7 @@ impl PartialCommit {
                 _ => RetryReason::Transport,
             },
         };
-        RecoveryClass::Retry(RetryAdvice::new(
+        let retry = RecoveryClass::Retry(RetryAdvice::new(
             if p.prerequisites.state_refresh {
                 RetryDisposition::AfterStateRefresh
             } else if p.prerequisites.auth_refresh {
@@ -841,7 +852,26 @@ impl PartialCommit {
             retry_hint,
             reason,
             throttle_scope,
-        ))
+        ));
+        (retry, None)
+    }
+
+    /// The error a non-primary leg failed with: a failed step, or a failed or
+    /// unconfirmed compensation.
+    pub(crate) fn leg_error(&self, id: StepId) -> Option<&AccountError> {
+        if let Some(step) = self.step(id) {
+            return match &step.outcome {
+                StepOutcome::Failed { error, .. } => Some(error),
+                _ => None,
+            };
+        }
+        self.compensations
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| match &c.outcome {
+                CompensationOutcome::Failed(e) | CompensationOutcome::Unconfirmed(e) => Some(e),
+                _ => None,
+            })
     }
 }
 
