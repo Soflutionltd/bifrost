@@ -522,13 +522,14 @@ only the final URL, and an inconclusive result names only that URL. Track
 distinct earlier DELETE targets where removal remains possible, and
 reconcile them even when the final hop confirms completion.
 
-## BUG-1066 - A non-barrier batch can attribute repair debt to an unrelated domain
+## BUG-1075 - Fused inventory can persist coverage for another scope
 
-**Reported by:** backfill batch barrier audit (lateral, source-traced).
+**Reported by:** backfill partition extent audit (lateral, source-traced).
 
-`BackfillRunner::run_partition` accepts a batch with replayable obligations
-even when the coverage names a different scope or UID epoch. When the held
-page is published debt-only, `PageClaim::coverage_claim` retains the
-provider's reported domain for those obligations. The wrong domain can keep
-a walk of the requested partition from clearing its own reported debt.
-Reject unrelated degraded batch domains before forwarding the batch.
+`InventoryFusion` checks the scope of an offered checkpoint but does not
+check the scope of the coverage beside it. A degraded batch can forward
+foreign-scope debt through `PageClaim::Debt`. A fresh completion can also
+attach foreign-scope proof to a valid checkpoint for the requested scope.
+The acknowledgement writer applies each report to its named domain, so
+acknowledging one folder can introduce or discharge debt in another. Check
+coverage scope on both fused inventory events before judgment or publication.

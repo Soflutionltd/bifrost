@@ -97,12 +97,13 @@ pub(crate) fn inventory_removal_scope_contract_failure(scope: &CursorScope) -> A
     .expect("valid inventory removal scope contract error")
 }
 
-/// A batch tried to record a barrier outside the requested partition.
+/// A batch reported repair debt in an unrelated domain or a barrier outside
+/// the requested partition.
 #[must_use]
 pub(crate) fn inventory_batch_extent_contract_failure(scope: &CursorScope) -> AccountError {
     inventory_extent_contract_failure(
         scope,
-        "an inventory batch names a barrier outside the requested partition",
+        "an inventory batch reports unrelated repair debt or an out-of-partition barrier",
     )
 }
 

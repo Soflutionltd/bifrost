@@ -451,11 +451,14 @@ impl BackfillRunner {
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Err(Error::Account(error));
                     }
-                    // Outlook users should only be blocked by loss inside the
-                    // requested partition. Check the barrier before recording it.
-                    if batch.coverage.has_barrier()
-                        && super::extent::terminal_extent(&requested, &batch.coverage.domain)
-                            != super::extent::TerminalExtent::Proves
+                    // Keep repair debt tied to the inventory being walked so
+                    // users can clear it by repairing that inventory. Barriers
+                    // can block progress and must also fit the requested bounds.
+                    let extent = super::extent::terminal_extent(&requested, &batch.coverage.domain);
+                    if (extent == super::extent::TerminalExtent::Unrelated
+                        && !batch.coverage.is_complete())
+                        || (extent == super::extent::TerminalExtent::OverWide
+                            && batch.coverage.has_barrier())
                     {
                         let error =
                             crate::engine_errors::inventory_batch_extent_contract_failure(&scope);

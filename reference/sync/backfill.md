@@ -1042,7 +1042,9 @@ Before recording a batch barrier, the runner checks that its domain fits the
 requested partition, including the UID message view and UIDVALIDITY where
 applicable. An out-of-partition barrier terminates the walk with
 `Internal(AccountContract)`. A user should only be blocked on inventory loss
-within the requested partition.
+within the requested partition. The runner also refuses a degraded batch
+whose domain is unrelated to the requested partition before forwarding it.
+This keeps repair debt attributable to the inventory the user can re-walk.
 
 Contract-violation terminations from live changes drives use the same account
 and scope generation fence as ordinary publications. A malformed batch or

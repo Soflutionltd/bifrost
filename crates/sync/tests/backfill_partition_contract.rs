@@ -278,6 +278,52 @@ async fn a_partition_completion_rejects_an_over_wide_barrier_before_judgment() {
     );
 }
 
+#[tokio::test]
+async fn a_partition_batch_rejects_unrelated_repair_debt() {
+    use bifrost_types::{ImapMessageView, ObjectType, UidWindow};
+
+    let scope = CursorScope::Account;
+    let request =
+        InventoryPartition::Uid(UidWindow::new(ImapMessageView::Accept, 7, 1, 10).unwrap());
+    let other_epoch =
+        InventoryPartition::Uid(UidWindow::new(ImapMessageView::Accept, 8, 1, 10).unwrap());
+    let other_view =
+        InventoryPartition::Uid(UidWindow::new(ImapMessageView::Legacy, 7, 1, 10).unwrap());
+    let error = AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::Malformed {
+        detail: DiagnosticText::support_only("unreadable"),
+    }))
+    .try_build()
+    .expect("valid account error classification");
+    for domain in [
+        CoverageDomain::full(CursorScope::Type(ObjectType::Email)),
+        CoverageDomain::for_partition(scope.clone(), &other_epoch),
+        CoverageDomain::for_partition(scope.clone(), &other_view),
+    ] {
+        let page = InventoryEvent::Batch(InventoryBatch {
+            removed: Vec::new(),
+            items: Vec::new(),
+            page_boundary: PageBoundary::Page,
+            server_latency: Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: PageCheckpoint::None,
+            coverage: InventoryCoverageReport::degraded(
+                domain,
+                vec![InventoryObligation::Object {
+                    key: ObligationKey(b"lost".to_vec()),
+                    id: bifrost_types::ObjectId("lost".into()),
+                    error: error.clone(),
+                    repair: Vec::new(),
+                }],
+            ),
+            identity: None,
+        });
+        assert_contract_violation(
+            run(request.clone(), vec![page]).await,
+            "unrelated batch repair debt",
+        );
+    }
+}
+
 /// A completion labelled `Withheld` over clean coverage. Its `end`
 /// declaration is not read: a completion that contradicts itself has said
 /// nothing the walk can act on.
