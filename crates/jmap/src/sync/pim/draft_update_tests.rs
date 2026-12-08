@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const RAW: &str = "From: Me <me@example.test>\r\n\
@@ -43,6 +43,7 @@ struct DraftServer {
     stagings: Vec<&'static str>,
     /// Whether a submission names those staging Emails.
     staging_sent: bool,
+    staging_destroyed: Arc<AtomicBool>,
 }
 
 impl DraftServer {
@@ -62,6 +63,7 @@ impl DraftServer {
             created_id: "d2",
             stagings: Vec::new(),
             staging_sent: false,
+            staging_destroyed: Arc::default(),
         }
     }
 
@@ -88,6 +90,14 @@ impl DraftServer {
         String::from_utf8(self.uploads.lock().unwrap()[0].clone()).unwrap()
     }
 
+    fn read_state(&self) -> &'static str {
+        if self.staging_destroyed.load(Ordering::SeqCst) {
+            "s-after-cleanup"
+        } else {
+            "s1"
+        }
+    }
+
     fn write_answer(
         &self,
         method: &str,
@@ -96,6 +106,9 @@ impl DraftServer {
     ) -> Result<serde_json::Value, crate::test_wire::Refused> {
         if self.mismatches.load(Ordering::SeqCst) > 0 {
             self.mismatches.fetch_sub(1, Ordering::SeqCst);
+            return Ok(json!(["error", {"type": "stateMismatch"}, call[2]]));
+        }
+        if args["ifInState"] != self.read_state() {
             return Ok(json!(["error", {"type": "stateMismatch"}, call[2]]));
         }
         let key = if method == "Email/import" {
@@ -110,7 +123,8 @@ impl DraftServer {
             .next()
             .unwrap()
             .clone();
-        let mut answer = json!({"accountId": "primary", "oldState": "s1", "newState": "s2"});
+        let mut answer =
+            json!({"accountId": "primary", "oldState": self.read_state(), "newState": "s2"});
         match self.write {
             "lost" => return Err(crate::test_wire::Refused::lost("dropped mid-write")),
             "throttled" => return Err(crate::test_wire::Refused::answered(429, "")),
@@ -168,10 +182,17 @@ impl crate::test_wire::ServerDouble for DraftServer {
                         "position": 0, "ids": if found { json!(["sub1"]) } else { json!([]) }
                     }, call[2]])
                 }
-                "Email/query" => json!([method, {
-                    "accountId": "primary", "queryState": "eq1", "canCalculateChanges": false,
-                    "position": 0, "ids": self.stagings, "total": self.stagings.len()
-                }, call[2]]),
+                "Email/query" => {
+                    let ids = if self.staging_destroyed.load(Ordering::SeqCst) {
+                        &[][..]
+                    } else {
+                        self.stagings.as_slice()
+                    };
+                    json!([method, {
+                        "accountId": "primary", "queryState": "eq1", "canCalculateChanges": false,
+                        "position": 0, "ids": ids, "total": ids.len()
+                    }, call[2]])
+                }
                 "Email/get" if args["properties"] == json!(["id"]) => {
                     let found = self.survives;
                     let missing = !found || self.contradict;
@@ -182,12 +203,18 @@ impl crate::test_wire::ServerDouble for DraftServer {
                     }, call[2]])
                 }
                 "Email/get" => json!([method, {
-                    "accountId": "primary", "state": "s1", "list": [self.stored.clone()],
+                    "accountId": "primary", "state": self.read_state(), "list": [self.stored.clone()],
                     "notFound": []
                 }, call[2]]),
                 "Email/import" => self.write_answer(&method, &args, call)?,
                 "Email/set" if args["create"].is_object() => {
                     self.write_answer(&method, &args, call)?
+                }
+                "Email/set" if args["destroy"] == json!(["st1"]) && self.destroy == "ok" => {
+                    assert_eq!(args["ifInState"], self.read_state());
+                    self.staging_destroyed.store(true, Ordering::SeqCst);
+                    json!([method, {"accountId": "primary", "oldState": "s1",
+                        "newState": self.read_state(), "destroyed": ["st1"]}, call[2]])
                 }
                 "Email/set" => match self.destroy {
                     "mismatch" => json!(["error", {"type": "stateMismatch"}, call[2]]),
@@ -1194,4 +1221,55 @@ async fn a_removal_that_cannot_be_resolved_refuses_before_any_effect() {
         );
         assert!(server.args("Email/set").is_empty(), "{name}: wrote");
     }
+}
+
+fn patch_with_attachment() -> DraftPatch {
+    let mut patch = DraftPatch::default();
+    patch.attachments_inline = Some(vec![bifrost_types::AttachmentInline {
+        filename: "a.txt".into(),
+        mime: "text/plain".into(),
+        data: bytes::Bytes::from_static(b"a"),
+        inline: false,
+        content_id: None,
+    }]);
+    patch
+}
+
+#[tokio::test]
+async fn draft_attachment_preflight_refuses_before_cleanup_or_upload() {
+    for (handle, expected) in [
+        (
+            "malformed".to_string(),
+            bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed),
+        ),
+        (
+            super::super::body::encode_attachment_handle("departed", "blob", None),
+            bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Account),
+        ),
+    ] {
+        let mut server = DraftServer::new(stored_with_body());
+        server.stagings = vec!["st1"];
+        let mut patch = patch_with_attachment();
+        patch.attachments_uploaded = Some(vec![bifrost_types::AttachmentHandle(handle)]);
+        let error = update(&server, patch).await.unwrap_err();
+        assert_eq!(error.kind(), &expected);
+        assert!(server.args("Email/set").is_empty());
+        assert!(server.uploads.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn draft_attachment_upload_is_reused_after_staging_cleanup_moves_state() {
+    let mut server = DraftServer::new(stored_with_body());
+    server.stagings = vec!["st1"];
+    let updated = update(&server, patch_with_attachment()).await.unwrap();
+    assert!(matches!(updated.original, OriginalDraft::Replaced));
+
+    let writes = server.args("Email/set");
+    assert_eq!(writes[0]["destroy"], json!(["st1"]));
+    assert_eq!(writes[1]["ifInState"], "s1");
+    assert_eq!(writes[2]["ifInState"], "s-after-cleanup");
+    assert_eq!(writes[1]["create"], writes[2]["create"]);
+    assert_eq!(server.args("Email/get").len(), 2);
+    assert_eq!(*server.uploads.lock().unwrap(), vec![b"a".to_vec()]);
 }

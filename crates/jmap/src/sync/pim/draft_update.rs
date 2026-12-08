@@ -29,6 +29,7 @@
 //! object types with no joint precondition, so a submission another client
 //! creates between them is not seen.
 
+use super::body::{materialize_attachments, plan_uploaded_attachments};
 use super::draft_edit::{self, BodyPlanRequest};
 use super::drafts::apply_draft_identity;
 use super::submission::write_leg_error;
@@ -98,6 +99,7 @@ pub(crate) fn draft_update(
         // saved, and import would otherwise derive it from a Received header.
         let saved_at = jiff::Timestamp::now();
         let mut message_id = None;
+        let mut added_parts = None;
         let mut attempt = 0;
         let written = loop {
             attempt += 1;
@@ -112,6 +114,18 @@ pub(crate) fn draft_update(
                 None
             } else {
                 Some(plan_rebuilt(&mail, &stored, &patch, &removals)?)
+            };
+            // Reject stale attachment selections before removing a staging
+            // draft or transferring bytes. A retry that already transferred
+            // the parts only needs the destination blobs.
+            let uploaded = if added_parts.is_none() {
+                plan_uploaded_attachments(
+                    &mail,
+                    patch.attachments_uploaded.as_deref().unwrap_or_default(),
+                    OP,
+                )?
+            } else {
+                Vec::new()
             };
             // A staging Email a restamped `draft_send` made from this draft:
             // one that was submitted refuses the edit; an unsubmitted one is
@@ -138,7 +152,23 @@ pub(crate) fn draft_update(
             let outcome = match plan {
                 None => write_spliced(&mail, &stored, &patch, &mut message_id, saved_at).await,
                 Some(plan) => {
-                    write_rebuilt(&mail, &stored, &patch, plan, &mut message_id, saved_at).await
+                    // A state mismatch invalidates the stored body plan, but
+                    // the caller's attachments have already been transferred.
+                    // Reuse them so one save doesn't transfer the same bytes twice.
+                    let added = match &added_parts {
+                        Some(parts) => parts,
+                        None => added_parts.insert(
+                            materialize_attachments(
+                                &mail,
+                                patch.attachments_inline.as_deref().unwrap_or_default(),
+                                &uploaded,
+                                OP,
+                            )
+                            .await?,
+                        ),
+                    };
+                    let body = plan.finish(added.clone());
+                    write_rebuilt(&mail, &stored, &patch, body, &mut message_id, saved_at).await
                 }
             };
             match outcome {
@@ -582,7 +612,7 @@ async fn write_rebuilt(
     mail: &MailAccount,
     stored: &Stored,
     patch: &DraftPatch,
-    plan: draft_edit::BodyPlan,
+    body: draft_edit::BodyEdit,
     message_id: &mut Option<String>,
     saved_at: jiff::Timestamp,
 ) -> Result<Written, Write> {
@@ -595,16 +625,6 @@ async fn write_rebuilt(
             "the server did not return the stored draft's header fields",
         )
     })?;
-    let added = super::body::attachment_parts(
-        mail,
-        patch.attachments_inline.clone().unwrap_or_default(),
-        patch.attachments_uploaded.clone().unwrap_or_default(),
-        OP,
-    )
-    .await
-    .map_err(Write::Failed)?;
-    let body = plan.finish(added);
-
     let patched = draft_edit::patched_header_names(patch);
     let mut create = crate::email::EmailCreate::new(None);
     create.mailbox_ids(stored_mailboxes(email));

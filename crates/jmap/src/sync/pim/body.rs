@@ -2,6 +2,7 @@
 
 use super::{MailAccount, to_acct_err};
 use crate::core::SetCreate;
+use crate::core::id::BlobId;
 use crate::email::{
     DRAFT_KEYWORD, EmailAddress as JmapEmailAddress, EmailBodyPart, EmailBodyValue,
 };
@@ -221,7 +222,43 @@ pub(super) async fn attachment_parts(
     uploaded: Vec<bifrost_types::AttachmentHandle>,
     op: AccountOperation,
 ) -> Result<Vec<EmailBodyPart>, AccountError> {
-    let mut attachments = Vec::new();
+    let uploaded = plan_uploaded_attachments(mail, &uploaded, op)?;
+    materialize_attachments(mail, &inline, &uploaded, op).await
+}
+
+pub(super) struct UploadedAttachment {
+    source_account: String,
+    blob_id: BlobId,
+    mime: Option<String>,
+}
+
+pub(super) fn plan_uploaded_attachments(
+    mail: &MailAccount,
+    handles: &[bifrost_types::AttachmentHandle],
+    op: AccountOperation,
+) -> Result<Vec<UploadedAttachment>, AccountError> {
+    handles
+        .iter()
+        .map(|handle| {
+            let (source_account, blob_id, mime) =
+                decode_attachment_handle(&handle.0).ok_or_else(|| invalid_attachment_handle(op))?;
+            check_attachment_route(mail, &source_account, op)?;
+            Ok(UploadedAttachment {
+                source_account,
+                blob_id: BlobId::new(blob_id),
+                mime,
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn materialize_attachments(
+    mail: &MailAccount,
+    inline: &[bifrost_types::AttachmentInline],
+    uploaded: &[UploadedAttachment],
+    op: AccountOperation,
+) -> Result<Vec<EmailBodyPart>, AccountError> {
+    let mut attachments = Vec::with_capacity(inline.len() + uploaded.len());
     for attachment in inline {
         let blob = mail
             .upload(attachment.data.to_vec(), Some(&attachment.mime))
@@ -229,8 +266,8 @@ pub(super) async fn attachment_parts(
             .map_err(to_acct_err(op))?;
         let mut part = EmailBodyPart::new()
             .with_blob_id(blob.blob_id)
-            .with_name(attachment.filename)
-            .with_content_type(attachment.mime);
+            .with_name(attachment.filename.clone())
+            .with_content_type(attachment.mime.clone());
         // Carry the Content-ID so a `cid:` reference in the HTML body
         // resolves to this part. JMAP's `cid` property is the bare token
         // (no angle brackets); strip any the caller supplied.
@@ -249,16 +286,19 @@ pub(super) async fn attachment_parts(
         }
         attachments.push(part);
     }
-    for handle in uploaded {
-        let Some((source_account, blob_id, mime)) = decode_attachment_handle(&handle.0) else {
-            return Err(invalid_attachment_handle(op));
-        };
-        let blob_id = copy_attachment_blob(mail, &source_account, blob_id, op).await?;
+    for attachment in uploaded {
+        let blob_id = copy_attachment_blob(
+            mail,
+            &attachment.source_account,
+            attachment.blob_id.clone(),
+            op,
+        )
+        .await?;
         let mut part = EmailBodyPart::new()
             .with_blob_id(blob_id)
             .with_disposition("attachment");
-        if let Some(mime) = mime {
-            part = part.with_content_type(mime);
+        if let Some(mime) = &attachment.mime {
+            part = part.with_content_type(mime.clone());
         }
         attachments.push(part);
     }
@@ -289,20 +329,13 @@ pub(super) fn decode_attachment_handle(handle: &str) -> Option<(String, String, 
     Some((account, blob, mime))
 }
 
-async fn copy_attachment_blob(
+fn check_attachment_route(
     mail: &MailAccount,
     source_account: &str,
-    blob_id: String,
     op: AccountOperation,
-) -> Result<crate::core::id::BlobId, AccountError> {
-    let blob_id = crate::core::id::BlobId::new(blob_id);
-    // A handle whose source account this session no longer holds (a share
-    // revoked since the upload, a primary that changed) has no usable route,
-    // and is answered locally like every other such id rather than sent to
-    // the wire. Checked before the same-account fast path, so the rule does
-    // not depend on which account the draft lands in. The live session is
-    // the authority, not the open-time registry: uploads also land in the
-    // Submission family account, which need not be a registry Mail slot.
+) -> Result<(), AccountError> {
+    // The live session is the authority. Uploads can also land in the
+    // Submission family account, outside the open-time Mail registry.
     if mail.client().session().account(source_account).is_none() {
         return Err(crate::sync::error::no_route_unscoped(
             op,
@@ -310,6 +343,17 @@ async fn copy_attachment_blob(
             source_account,
         ));
     }
+    Ok(())
+}
+
+async fn copy_attachment_blob(
+    mail: &MailAccount,
+    source_account: &str,
+    blob_id: BlobId,
+    op: AccountOperation,
+) -> Result<BlobId, AccountError> {
+    // A request during staging cleanup or an upload can refresh the session.
+    check_attachment_route(mail, source_account, op)?;
     if source_account == mail.id_str() {
         return Ok(blob_id);
     }
