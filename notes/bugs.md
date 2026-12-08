@@ -522,13 +522,3 @@ treat a redirect as possibly committed. A later DELETE response confirms
 only the final URL, and an inconclusive result names only that URL. Track
 distinct earlier DELETE targets where removal remains possible, and
 reconcile them even when the final hop confirms completion.
-
-## BUG-1090 - The ledger version table omits viewed IMAP UID coverage
-
-**Reported by:** CITEFIX2 (lateral, source-traced).
-
-The ledger version table in `reference/sync/formats.md` ends at version 32.
-Version 33 writes IMAP UID coverage with its message view under tag 5.
-`LEDGER_ENVELOPE_VERSION` in `crates/sync/src/cursor/ledger_envelope.rs`
-documents how older tag 2 coverage decodes and what can discharge it.
-Record the version 33 change and older-row behavior in the table.

@@ -226,6 +226,7 @@ the older per-entry counters, which disagreed for a split lineage.
 | 30 | live exposure scope table | no armed scopes |
 | 31 | `InventorySighting` rebaseline reason | unchanged |
 | 32 | directive restart intent table | empty |
+| 33 | shared vocabulary version 33 (IMAP UID coverage with its message view, coordinate tag 5) | tag 2 decodes as `LegacyUidRange` with unknown view. Legacy UID proofs cannot discharge debt, and only a full walk can discharge legacy UID coverage debt. |
 
 The payload sections follow the proofs in this order: discharge audits,
 lineage budgets, the backfill then change purge tables, the backfill then
