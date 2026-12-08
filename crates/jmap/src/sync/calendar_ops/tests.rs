@@ -2222,6 +2222,7 @@ fn create_payload_stamps_jscalendar_types() {
     });
 
     assert_eq!(create.properties.get("@type"), Some(&json!("Event")));
+    assert!(!create.properties.contains_key("organizerCalendarAddress"));
     assert_eq!(
         create.properties["locations"]["loc1"]["@type"],
         json!("Location")
@@ -4299,7 +4300,7 @@ fn uri_attendees_project_by_scheduling_address_and_are_editable() {
 #[test]
 fn unprojectable_uri_and_malformed_address_participants_are_kept_aside() {
     let stored: Map<String, Value> = serde_json::from_value(json!({
-        "odd": {"calendarAddress": "urn:uuid:odd", "roles": {"required": true}},
+        "odd": {"calendarAddress": "urn:uuid:odd", "roles": {"example.test:observer": true}},
         "bad": {"calendarAddress": 7, "email": "bad@example.test",
                 "roles": {"attendee": true}}
     }))
@@ -4558,6 +4559,90 @@ fn participants_write_roles_to_jscalendar_roles() {
 }
 
 #[test]
+fn scheduling_regression_uri_comparison_preserves_non_host_case_and_separators() {
+    assert!(same_calendar_address(
+        "HTTPS://User@[2001:DB8::1]:443/a/%2E%2e/B//?q=/../#f",
+        "https://User@[2001:db8::1]:443/B//?q=/../#f",
+    ));
+    let address = "https://User@cal.example.test/A//%2F?q=/../#a";
+    for different in [
+        "https://user@cal.example.test/A//%2F?q=/../#a",
+        "https://User@cal.example.test/a//%2F?q=/../#a",
+        "https://User@cal.example.test/A/%2F?q=/../#a",
+        "https://User@cal.example.test/A///?q=/../#a",
+        "https://User@cal.example.test/A//%2F?q=/#a",
+        "https://User@cal.example.test/A//%2F?q=/../#A",
+        "https://User@cal.example.test:443/A//%2F?q=/../#a",
+    ] {
+        assert!(!same_calendar_address(address, different), "{different}");
+    }
+}
+
+#[test]
+fn scheduling_regression_attendee_edit_preserves_uri_and_roles() {
+    let stored = json!({
+        "guest": {
+            "calendarAddress": "mailto:guest@example.test",
+            "roles": {"required": true, "optional": true}
+        },
+        "observer": {
+            "calendarAddress": "https://CAL.example.test/users/./ada",
+            "roles": {"informational": true},
+            "participationStatus": "accepted"
+        }
+    });
+    let stored = stored.as_object().unwrap();
+    let mut projected = attendees(Some(stored)).unwrap();
+    assert_eq!(projected.len(), 2);
+    assert_eq!(projected[0].role, AttendeeRole::Required);
+    assert_eq!(projected[1].role, AttendeeRole::Optional);
+    projected[1].address = CalendarAddress::Uri("https://cal.example.test/users/ada".into());
+    projected[1].name = Some("Ada".into());
+    let edited = reconcile_participants(Some(stored), &projected).unwrap();
+    assert_eq!(edited.len(), 2);
+    assert_eq!(edited["observer"]["name"], "Ada");
+    assert_eq!(
+        edited["observer"]["calendarAddress"],
+        stored["observer"]["calendarAddress"]
+    );
+    assert_eq!(edited["observer"]["roles"], stored["observer"]["roles"]);
+    assert_eq!(edited["observer"]["participationStatus"], "accepted");
+}
+
+#[tokio::test]
+async fn scheduling_regression_read_prefers_event_organizer_address() {
+    let mut transport = ScriptedQueryTransport::new(Vec::new());
+    transport.event_properties.insert(
+        "organizerCalendarAddress".into(),
+        json!("https://CAL.example.test/users/./ada"),
+    );
+    transport.event_properties.insert(
+        "participants".into(),
+        json!({
+            "owner": {
+                "calendarAddress": "mailto:editor@example.test",
+                "name": "Editor",
+                "roles": {"owner": true}
+            },
+            "organizer": {
+                "calendarAddress": "https://cal.example.test/users/ada",
+                "name": "Ada"
+            }
+        }),
+    );
+
+    let event = get(transport.account(), EventId("one".into()))
+        .await
+        .unwrap();
+    let organizer = event.organizer.unwrap();
+    assert_eq!(
+        organizer.address,
+        CalendarAddress::Uri("https://CAL.example.test/users/./ada".into())
+    );
+    assert_eq!(organizer.name.as_deref(), Some("Ada"));
+}
+
+#[test]
 fn unknown_participation_vocabulary_is_not_presented_as_success() {
     let participants = serde_json::from_value(json!({
         "p0": {
@@ -4571,7 +4656,7 @@ fn unknown_participation_vocabulary_is_not_presented_as_success() {
 }
 
 #[test]
-fn create_payload_writes_organizer_as_owner_participant() {
+fn scheduling_regression_create_writes_mailbox_organizer() {
     let create = create_payload(&EventCreate {
         calendar_id: CalendarId("cal".to_string()),
         title: None,
@@ -4590,6 +4675,10 @@ fn create_payload_writes_organizer_as_owner_participant() {
         recurrence: EventRecurrence::default(),
     });
 
+    assert_eq!(
+        create.properties["organizerCalendarAddress"],
+        "mailto:owner@example.test"
+    );
     let participants = create
         .properties
         .get("participants")
@@ -4610,7 +4699,7 @@ fn create_payload_writes_organizer_as_owner_participant() {
 }
 
 #[test]
-fn create_payload_merges_organizer_with_matching_attendee() {
+fn scheduling_regression_create_merges_equivalent_uri_organizer() {
     let create = create_payload(&EventCreate {
         calendar_id: CalendarId("cal".into()),
         title: None,
@@ -4622,12 +4711,12 @@ fn create_payload_merges_organizer_with_matching_attendee() {
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
         organizer: Some(EventOrganizer {
-            address: CalendarAddress::Email("owner@example.test".into()),
+            address: CalendarAddress::Uri("https://CAL.example.test/users/./ada".into()),
             name: Some("Organizer".into()),
         }),
         attendees: vec![
             EventAttendee {
-                address: CalendarAddress::Email("owner@EXAMPLE.test".into()),
+                address: CalendarAddress::Uri("HTTPS://cal.example.test/users/ada".into()),
                 name: Some("Chair".into()),
                 role: AttendeeRole::Chair,
                 status: RsvpStatus::Accepted,
@@ -4641,6 +4730,10 @@ fn create_payload_merges_organizer_with_matching_attendee() {
         ],
         recurrence: EventRecurrence::default(),
     });
+    assert_eq!(
+        create.properties["organizerCalendarAddress"],
+        "https://CAL.example.test/users/./ada"
+    );
     let participants = create.properties["participants"].as_object().unwrap();
     assert_eq!(participants.len(), 2);
     assert_eq!(participants["p1"]["email"], "guest@example.test");
@@ -4651,7 +4744,7 @@ fn create_payload_merges_organizer_with_matching_attendee() {
     assert_eq!(owner["participationStatus"], "accepted");
     let reply = jmap_rsvp_patch_from_participants(
         Some(participants),
-        &["mailto:owner@example.test".into()],
+        &["https://cal.example.test/users/a/../%61da".into()],
         RsvpStatus::Declined,
     )
     .expect("one scheduling identity for the organizer");
@@ -5442,7 +5535,7 @@ fn organizer_requires_an_enabled_owner_role() {
         "b": {"roles": {"owner": true}, "email": "organizer@example.test"}
     });
     assert_eq!(
-        organizer(participants.as_object())
+        organizer(None, participants.as_object())
             .expect("organizer")
             .address,
         CalendarAddress::Email("organizer@example.test".into())
@@ -5450,7 +5543,7 @@ fn organizer_requires_an_enabled_owner_role() {
     // An owner with no scheduling address is not offered as an organizer
     // with an empty address.
     let participants = json!({"a": {"roles": {"owner": true}, "name": "Nobody"}});
-    assert_eq!(organizer(participants.as_object()), None);
+    assert_eq!(organizer(None, participants.as_object()), None);
 }
 
 #[tokio::test]

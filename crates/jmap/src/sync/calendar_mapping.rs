@@ -716,7 +716,12 @@ fn master_from_jmap(
         availability: availability(event.free_busy_status()),
         visibility: visibility(event.privacy()),
         self_response: RsvpStatus::Unknown,
-        organizer: organizer(event.participants()),
+        organizer: organizer(
+            event
+                .property("organizerCalendarAddress")
+                .and_then(Value::as_str),
+            event.participants(),
+        ),
         attendees,
         reminders,
         recurrence: EventRecurrence {
@@ -1466,8 +1471,8 @@ fn rsvp_participant_id<'a>(
 /// unreserved characters are decoded and the rest compare with upper-case
 /// hex, and for `mailto:` the domain is case-insensitive. The local part keeps
 /// its case (RFC 5321 s2.4 lets `Manager@` and `manager@` be two mailboxes).
-/// Scheduling addresses are `mailto:` in practice; other schemes get the
-/// percent and scheme steps only, not host case or dot-segment removal.
+/// Other URIs compare host case-insensitively and remove path dot
+/// segments, so spelling changes keep the same invitee and their response.
 pub(super) fn same_calendar_address(a: &str, b: &str) -> bool {
     fn split(uri: &str) -> Option<(&str, String)> {
         uri.split_once(':')
@@ -1480,7 +1485,7 @@ pub(super) fn same_calendar_address(a: &str, b: &str) -> bool {
         return false;
     }
     if !scheme_a.eq_ignore_ascii_case("mailto") {
-        return rest_a == rest_b;
+        return same_non_mailto_uri(&rest_a, &rest_b);
     }
     match (rest_a.rsplit_once('@'), rest_b.rsplit_once('@')) {
         (Some((local_a, domain_a)), Some((local_b, domain_b))) => {
@@ -1488,6 +1493,78 @@ pub(super) fn same_calendar_address(a: &str, b: &str) -> bool {
         }
         _ => rest_a == rest_b,
     }
+}
+
+fn same_non_mailto_uri(a: &str, b: &str) -> bool {
+    fn split(rest: &str) -> (Option<&str>, &str, &str) {
+        let (hierarchy, suffix) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+        if let Some(authority_and_path) = hierarchy.strip_prefix("//") {
+            let (authority, path) = authority_and_path.split_at(
+                authority_and_path
+                    .find('/')
+                    .unwrap_or(authority_and_path.len()),
+            );
+            (Some(authority), path, suffix)
+        } else {
+            (None, hierarchy, suffix)
+        }
+    }
+
+    fn authority_parts(authority: &str) -> (Option<&str>, &str, &str) {
+        let (userinfo, host_port) = authority
+            .rsplit_once('@')
+            .map_or((None, authority), |(userinfo, rest)| (Some(userinfo), rest));
+        let port_start = if host_port.starts_with('[') {
+            host_port.find(']').map(|end| end + 1)
+        } else {
+            host_port.find(':')
+        };
+        let (host, port) = host_port.split_at(port_start.unwrap_or(host_port.len()));
+        (userinfo, host, port)
+    }
+
+    let (authority_a, path_a, suffix_a) = split(a);
+    let (authority_b, path_b, suffix_b) = split(b);
+    let same_authority = match (authority_a, authority_b) {
+        (Some(a), Some(b)) => {
+            let (user_a, host_a, port_a) = authority_parts(a);
+            let (user_b, host_b, port_b) = authority_parts(b);
+            user_a == user_b && host_a.eq_ignore_ascii_case(host_b) && port_a == port_b
+        }
+        _ => authority_a == authority_b,
+    };
+    same_authority
+        && suffix_a == suffix_b
+        && (path_a == path_b || remove_dot_segments(path_a) == remove_dot_segments(path_b))
+}
+
+/// RFC 3986 section 5.2.4. Move ordinary segments verbatim, including
+/// empty segments, and remove only the segments named "." or "..".
+fn remove_dot_segments(mut input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    while !input.is_empty() {
+        if let Some(rest) = input
+            .strip_prefix("../")
+            .or_else(|| input.strip_prefix("./"))
+        {
+            input = rest;
+        } else if input.starts_with("/./") || input == "/." {
+            input = if input == "/." { "/" } else { &input[2..] };
+        } else if input.starts_with("/../") || input == "/.." {
+            input = if input == "/.." { "/" } else { &input[3..] };
+            output.truncate(output.rfind('/').unwrap_or(0));
+        } else if matches!(input, "." | "..") {
+            break;
+        } else {
+            let start = usize::from(input.starts_with('/'));
+            let end = input[start..]
+                .find('/')
+                .map_or(input.len(), |end| start + end);
+            output.push_str(&input[..end]);
+            input = &input[end..];
+        }
+    }
+    output
 }
 
 /// RFC 3986 s6.2.2.1 and s6.2.2.2: decode `%XX` that encodes an unreserved
@@ -1575,6 +1652,14 @@ pub(super) fn write_event_create(
     target.set_property("privacy", json!(jmap_visibility(event.visibility)));
     let participants =
         participants_from_event_create(event).map_err(|message| unsupported(operation, message))?;
+    // An explicit organizer controls where replies go. With no explicit
+    // organizer, draft-26 section 5.9 leaves address selection to the server.
+    if let Some(address) = participants
+        .get("owner")
+        .and_then(|owner| owner.get("calendarAddress"))
+    {
+        target.set_property("organizerCalendarAddress", address.clone());
+    }
     if !participants.is_empty() {
         target.participants(participants);
     }
@@ -2404,13 +2489,17 @@ fn participant_address(
     };
     Ok(match entry.get("calendarAddress") {
         None | Some(Value::Null) => email.map(|email| CalendarAddress::Email(email.clone())),
-        Some(Value::String(address)) => match mailto_email(address) {
-            Some(mailbox) => Some(CalendarAddress::Email(mailbox.into_owned())),
-            None => bifrost_types::is_scheduling_uri(address)
-                .then(|| CalendarAddress::Uri(address.clone())),
-        },
+        Some(Value::String(address)) => scheduling_address(address),
         Some(_) => None,
     })
+}
+
+fn scheduling_address(address: &str) -> Option<CalendarAddress> {
+    if let Some(mailbox) = mailto_email(address) {
+        Some(CalendarAddress::Email(mailbox.into_owned()))
+    } else {
+        bifrost_types::is_scheduling_uri(address).then(|| CalendarAddress::Uri(address.to_owned()))
+    }
 }
 
 /// The `calendarAddress` an attendee is scheduled at.
@@ -2494,8 +2583,15 @@ pub(super) fn attendees(
     Ok(attendees)
 }
 
-const PROJECTED_PARTICIPANT_ROLES: [&str; 5] =
-    ["chair", "owner", "optional", "resource", "attendee"];
+const PROJECTED_PARTICIPANT_ROLES: [&str; 7] = [
+    "chair",
+    "owner",
+    "required",
+    "optional",
+    "resource",
+    "attendee",
+    "informational",
+];
 
 pub(super) fn attendee_role(value: Option<&Value>) -> Result<AttendeeRole, &'static str> {
     let Some(roles) = value.and_then(Value::as_object) else {
@@ -2509,12 +2605,19 @@ pub(super) fn attendee_role(value: Option<&Value>) -> Result<AttendeeRole, &'sta
     Ok(
         if role_enabled(roles, "chair") || role_enabled(roles, "owner") {
             AttendeeRole::Chair
+        } else if role_enabled(roles, "required") {
+            AttendeeRole::Required
         } else if role_enabled(roles, "optional") {
             AttendeeRole::Optional
         } else if role_enabled(roles, "resource") {
             AttendeeRole::Resource
         } else if role_enabled(roles, "attendee") {
             AttendeeRole::Required
+        } else if role_enabled(roles, "informational") {
+            // The shared model has no copied-recipient role. Outlook users
+            // expect to see the recipient without marking them as required.
+            // An unchanged role keeps the stored informational flag.
+            AttendeeRole::Optional
         } else {
             AttendeeRole::Unknown
         },
@@ -2525,26 +2628,41 @@ pub(super) fn role_enabled(roles: &Map<String, Value>, role: &str) -> bool {
     roles.get(role).and_then(Value::as_bool).unwrap_or(false)
 }
 
-pub(super) fn organizer(participants: Option<&Map<String, Value>>) -> Option<EventOrganizer> {
-    participants
+pub(super) fn organizer(
+    organizer_address: Option<&str>,
+    participants: Option<&Map<String, Value>>,
+) -> Option<EventOrganizer> {
+    let objects = participants
         .into_iter()
         .flat_map(Map::values)
-        .filter_map(|value| {
-            let object = value.as_object()?;
-            // Outlook users expect the scheduling owner, so a disabled
-            // owner role is treated the same as an absent one.
-            // An owner with no usable scheduling address is not offered as an
-            // organizer: an empty address would read as a mailbox nobody has.
-            let address = participant_address(object).ok().flatten()?;
-            is_owner(object).then(|| EventOrganizer {
-                address,
-                name: object
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
+        .filter_map(Value::as_object);
+    let name = |object: &Map<String, Value>| {
+        object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+
+    // Outlook users expect the address that receives scheduling replies.
+    // A separate owner row may name someone entitled to edit the meeting.
+    if let Some(uri) = organizer_address
+        && let Some(address) = scheduling_address(uri)
+    {
+        let name = objects
+            .filter(|object| participant_is(object, &address, uri))
+            .find_map(name);
+        return Some(EventOrganizer { address, name });
+    }
+
+    // Legacy events identify the organizer by an enabled owner role.
+    objects
+        .filter(|object| is_owner(object))
+        .find_map(|object| {
+            Some(EventOrganizer {
+                address: participant_address(object).ok().flatten()?,
+                name: name(object),
             })
         })
-        .next()
 }
 
 /// Project JSCalendar `alerts` into `EventReminder`s. Each alert's

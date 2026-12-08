@@ -410,18 +410,6 @@ recipient list projects as one mailbox. JMAP's `mailto_email` /
 `mailto_calendar_address` already do this right; CalDAV should share one
 decode and encode rule.
 
-## BUG-1096 - CalDAV attendee edits and RSVP drop ATTENDEE parameters on retained rows
-
-**Reported by:** codex spar and review of the shared CalendarAddress change, pre-existing.
-
-The patch splice removes every projectable ATTENDEE line and rewrites each
-from the shared model with only the address, `CN`, `ROLE` and `PARTSTAT`.
-A retained attendee loses `RSVP`, `CUTYPE`, `SENT-BY`, `DELEGATED-*`,
-`SCHEDULE-AGENT` and `X-` parameters when another attendee is edited or the
-user RSVPs; dropping `SCHEDULE-AGENT=NONE` turns server scheduling back on
-for that attendee. Matched rows should keep their raw line and change only
-the edited fields; RSVP should edit only the answering row's `PARTSTAT`.
-
 ## BUG-1097 - CalDAV RSVP cannot answer as or to a non-mailto calendar user
 
 **Reported by:** codex review of the shared CalendarAddress change, pre-existing limit.
@@ -433,30 +421,6 @@ mailbox only, and an organizer whose address is a URI is now refused
 user addresses, so an invitation using one is visible but cannot be
 answered. Needs the principal's full address set, a unique match on any of
 them, and outbox `Originator` / `Recipient` built from the real addresses.
-
-## BUG-1098 - JMAP participant comparison and role vocabulary gaps
-
-**Reported by:** codex review of the shared CalendarAddress change.
-
-`same_calendar_address` applies only scheme case and percent normalisation
-to non-mailto URIs, so `https://CAL.example.test/users/./ada` and
-`https://cal.example.test/users/ada` differ: an edit naming the second
-spelling deletes and recreates the participant, create can split owner and
-attendee, RSVP can miss the account's row (RFC 3986 s6.2.2 host case and
-dot-segment removal). Separately, `attendee_role` refuses the JSCalendar
-`required` and `informational` roles: a mailbox participant carrying one
-fails the whole read, and a URI participant carrying one is left out of the
-projection.
-
-## BUG-1099 - JMAP create writes no organizerCalendarAddress
-
-**Reported by:** codex spar of the shared CalendarAddress change, pre-existing.
-
-A created event names its organizer only as an `owner` participant. The
-JSCalendar draft JMAP Calendars draft-26 cites requires the event-level
-`organizerCalendarAddress` when participants have scheduling addresses, and
-it is the property that identifies the scheduling organizer; reads ignore it
-too (it is only listed among ignored override properties).
 
 ## BUG-869 - Deleting a JMAP event or occurrence sends no scheduling message
 
@@ -554,24 +518,57 @@ reliable dialect signal for these writes so a legacy server cannot reject
 or ignore the intended recurrence. A write must not probe by submitting
 both properties or by retrying an ambiguously acknowledged create.
 
-## BUG-1070 - CalDAV RSVP treats a pending outbox POST as a committed reply
+## BUG-1107 - Copying a JMAP event loses a URI participant's contact email
 
-**Reported by:** DAV DELETE completion audit (lateral, source-traced).
+**Reported by:** the shared calendar-address work (lateral).
 
-`CalDavClient::post_schedule_reply` uses `DavDispatch::send_status_request`,
-which accepts a top-level 202. `CalDavAccount::event_rsvp` then updates the
-event and treats the organizer reply as committed in its partial-commit
-record if the update fails. Distinguish acknowledgement of the POST from
-a confirmed scheduling reply before editing the event or recording the
-submission as committed.
+`EventCreate` carries an attendee's scheduling address only, so copying a
+JMAP event whose participant has a non-mailto `calendarAddress` plus a
+contact `email` keeps the scheduling address and drops the email. Only the
+display is affected. A fix would need a contact-email slot on the shared
+attendee, which the landed ruling deliberately left out; decide whether the
+display loss is worth that.
 
-## BUG-1071 - Redirected DAV DELETE loses earlier removal candidates
+## BUG-1110 - CalDAV RSVP ignores the organizer's outbox delivery status
 
-**Reported by:** DAV DELETE completion audit (lateral, source-traced).
+**Reported by:** CalDAV RSVP HTTP completion audit (lateral, source-traced).
 
-`DavDispatch::dispatch_once` tracks possible write targets across redirects
-for MOVE and selected PUTs, but excludes DELETE. The attempt ledger can
-treat a redirect as possibly committed. A later DELETE response confirms
-only the final URL, and an inconclusive result names only that URL. Track
-distinct earlier DELETE targets where removal remains possible, and
-reconcile them even when the final hop confirms completion.
+The explicit scheduling POST used by `CalDavClient::post_schedule_reply`
+uses the outbox `Originator` and `Recipient` headers from
+draft-desruisseaux-caldav-sched-04 section 6.1. The same draft's section
+6.1.4 defines per-recipient outcomes in `CALDAV:schedule-response`. An HTTP
+200 can carry an organizer refusal in its `request-status`, but the client
+ignores the body and proceeds to update the local event. Check the addressed
+organizer's delivery outcome before recording a submitted reply.
+
+## BUG-1120 - Copying a JMAP informational recipient requests a reply
+
+**Reported by:** JMAP scheduling identity and organizer work (lateral).
+
+JMAP projects a JSCalendar `informational` recipient as Optional because
+the shared attendee role has no copied-recipient value. An unchanged
+attendee edit preserves the stored role, but a create from a read
+projection writes `optional` with `expectReply: true`. An exact copy
+would need the shared model to distinguish informational recipients from
+optional attendees.
+
+## BUG-1121 - JMAP occurrence edits reject equivalent attendee URI echoes
+
+**Reported by:** JMAP scheduling identity and organizer work (lateral).
+
+`update_occurrence` drops an echoed attendee list by exact shared value
+equality. A list differing only in spelling of an equivalent scheduling URI
+(for example, host case or a removed dot segment) is refused as a changed
+list. Apply scheduling identity comparison when detecting an attendee echo,
+while still refusing real edits to an occurrence's attendee list.
+
+## BUG-1122 - JMAP mailto comparison can fold header value case
+
+**Reported by:** JMAP scheduling identity and organizer work (lateral).
+
+`same_calendar_address` folds the part after the last literal `@` as the
+mailbox domain without separating the URI's header query. For instance,
+`mailto:ada@example.test?subject=FOO` matches the same URI with
+`subject=foo`, even though RFC 3986 syntax normalization preserves query
+case. An `@` in the header query can also prevent domain folding on the
+actual mailbox. Parse the mailto recipient and headers separately.

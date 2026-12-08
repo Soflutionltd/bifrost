@@ -246,9 +246,8 @@ an invented date.
   (OffsetTrigger to a relative offset with `relativeTo`, AbsoluteTrigger to an
   absolute `when`, `action` kept); malformed triggers are kept as `Unparsed`.
 - `privacy` maps to visibility (`secret` to `Confidential`), `status` to
-  `EventStatus`, and owner participants to organizers. Organizer projection
-  requires an enabled `owner` role, so a disabled role cannot mask the
-  organizer. `freeBusyStatus` standardizes `free` and `busy`, so shared
+  `EventStatus`. Organizer projection follows the [attendee mapping](#attendees).
+  `freeBusyStatus` standardizes `free` and `busy`, so shared
   Tentative and OutOfOffice serialize as busy.
 - Calendar `myRights` map to the event flags from the event-write grants
   alone: `can_create_events`, `can_update_events` and `can_delete_events` are
@@ -586,15 +585,19 @@ it as `email` and as a percent-encoded `mailto:` `calendarAddress` (RFC 6068
 section 2), as an Outlook user expects scheduling messages to reach the
 mailbox they gave. A `CalendarAddress::Uri` is written as `calendarAddress`
 alone, never as `email`, and must pass `is_scheduling_uri`, else the write is
-`Unsupported`. Created events write the organizer as `owner`. When one
-attendee has the organizer's scheduling address, create writes one
+`Unsupported`. Create writes an explicit organizer's scheduling URI as
+`organizerCalendarAddress` and writes an `owner` participant with that address.
+When you omit the organizer, the server selects the address if there are
+participants (JMAP Calendars draft-26 section 5.9).
+
+When one attendee has the organizer's scheduling address, create writes one
 participant with the owner role and the attendee's roles and reply fields,
 the organizer's address and any explicit organizer name taking precedence;
 matching uses RSVP's address comparison. Several attendee entries for the
 organizer are refused, since they can supply conflicting participation
 details.
 
-Attendee and organizer reads take the scheduling identity from
+Attendee reads take the scheduling identity from
 `calendarAddress`, which JSCalendar makes the identity while `email` is only
 contact information: a single-mailbox `mailto:` projects
 `CalendarAddress::Email`, any other well-formed URI projects
@@ -602,13 +605,18 @@ contact information: a single-mailbox `mailto:` projects
 invitation copied from the projection keeps reaching the calendar user the
 server schedules. An unusable `calendarAddress` projects nothing rather than
 falling back to `email`. Only a participant with no `calendarAddress`
-projects its nonempty `email`. An owner with no usable address is not
-projected as the organizer. A URI participant whose roles or participation
+projects its nonempty `email`. A URI participant whose roles or participation
 status the shared model cannot carry stays outside the projection (kept by
 attendee edits) instead of failing the read, as it did before URI identities
 were modelled; a mailbox participant with them is still `Unsupported`. A
 non-string `calendarAddress` is unusable, not absent: that participant is
 never matched by its `email`.
+
+Organizer reads use a usable `organizerCalendarAddress` and take a display
+name from a participant matching that identity, when available. This shows
+the organizer who receives scheduling replies even when another participant
+owns the event. Without a usable event-level address, legacy events use an
+enabled `owner` with a usable participant address.
 
 An attendee patch reads the stored map before replacing `participants`. It
 matches by scheduling identity: a stored `calendarAddress` equivalent under
@@ -622,17 +630,22 @@ attendee gets an unused key. A matched attendee keeps an unknown role or partici
 when the stored field also projects as unknown; create, new attendees and a
 changed role or status need known values. Shared attendees write
 `expectReply: true`, and `ROLE` / `CUTYPE` map through JSCalendar roles.
-Unknown enabled roles or unknown participation status strings are
-`Unsupported`.
+The standard `required` role maps to Required, as does legacy `attendee`.
+The projection follows JSCalendarbis-10 section 4.4.5 precedence for
+`chair`, `required`, `optional` and `informational`. Informational
+recipients appear as Optional when they have no stronger role, so they
+remain visible without being marked required. An attendee edit that echoes
+this role preserves the stored `informational` flag.
 
 ## RSVP
 
 RSVP patches the matching participant's `participationStatus` by escaped
 path. The participant is the one whose `calendarAddress` equals one of the
 account's `ParticipantIdentity` addresses, compared with RFC 3986 section
-6.2.2 normalization as draft-26 asks (scheme case-insensitive, percent-encoded
-unreserved characters decoded, the `mailto` domain case-insensitive, local
-part exact); draft-26 scopes `mayRSVP` to exactly those identities. The same
+6.2.2 normalization as draft-26 asks. Comparison folds scheme and authority
+host case, normalizes percent escapes and removes path dot segments. For
+`mailto`, comparison folds domain case and keeps the local part exact.
+Draft-26 scopes `mayRSVP` to exactly those identities. The same
 lookup runs on the user's own calendar and on a colleague's, where RSVP
 answers for the calendar owner, as an Outlook delegate answers on a manager's
 calendar. No match, several, or no identity is `Unsupported` before the
