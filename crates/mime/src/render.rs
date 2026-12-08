@@ -35,7 +35,7 @@ use crate::entity::{
 use crate::media_type::MediaType;
 #[cfg(test)]
 use crate::writer::{ENCODED_WORD_MAX, encode_header_value, encode_phrase};
-use crate::writer::{HeaderValue, is_atext, sanitize_header, write_header};
+use crate::writer::{HeaderValue, is_atext, write_header};
 
 use bifrost_types::compose::{Address, AttachmentInline, SendRequest};
 use bifrost_types::error::{
@@ -530,16 +530,12 @@ fn attachment_entity(attachment: &AttachmentInline) -> Result<RenderEntity, Acco
             parameters: &[("filename", &attachment.filename)],
         },
     )?;
-    let content_id = match attachment
-        .content_id
-        .as_deref()
-        .map(sanitize_header)
-        .filter(|id| !id.is_empty())
-    {
-        Some(id) => format!(
+    let content_id = match attachment.content_id.as_deref() {
+        Some(id) if valid_content_id(id) => format!(
             "{}\r\n",
             write_header("Content-ID", HeaderValue::MessageIds(&format!("<{id}>")))?
         ),
+        Some(_) => return Err(malformed("Invalid attachment Content-ID")),
         None => String::new(),
     };
     Ok(RenderEntity {
@@ -677,10 +673,33 @@ pub fn message_id_domain(domain: &str) -> Option<Cow<'_, str>> {
 
 /// RFC 5322 `dot-atom-text`: non-empty `atext` runs joined by single dots.
 fn is_dot_atom_text(value: &str) -> bool {
+    dot_atom_text_matches(value, is_atext)
+}
+
+fn dot_atom_text_matches(value: &str, is_atom_byte: impl Fn(u8) -> bool) -> bool {
     !value.is_empty()
         && value
             .split('.')
-            .all(|label| !label.is_empty() && label.bytes().all(is_atext))
+            .all(|label| !label.is_empty() && label.bytes().all(&is_atom_byte))
+}
+
+fn valid_content_id(id: &str) -> bool {
+    // RFC 5322 msg-id with RFC 6532 UTF-8 extensions. Keep a single legacy
+    // dot-atom as written so forwarded inline images retain their cid: links.
+    let dot_atom = |value| dot_atom_text_matches(value, |byte| !byte.is_ascii() || is_atext(byte));
+    let Some((left, right)) = id.split_once('@') else {
+        return dot_atom(id);
+    };
+    dot_atom(left)
+        && (dot_atom(right)
+            || right
+                .strip_prefix('[')
+                .and_then(|literal| literal.strip_suffix(']'))
+                .is_some_and(|literal| {
+                    literal
+                        .bytes()
+                        .all(|byte| !byte.is_ascii() || matches!(byte, 33..=90 | 94..=126))
+                }))
 }
 
 fn unsupported(operation: AccountOperation) -> AccountError {
@@ -1040,6 +1059,54 @@ mod tests {
         assert!(raw.contains("Content-ID: <logo@x>"));
         // An ASCII part section leaves the wrapper implicitly 7bit.
         assert!(!raw.contains("Content-Transfer-Encoding: 8bit"));
+    }
+
+    #[test]
+    fn attachment_content_id_checks_syntax_before_writing() {
+        let mut request = send_request(|r| {
+            r.to = vec![addr(None, "a@example.com")];
+            r.attachments_inline = vec![AttachmentInline {
+                filename: "logo.png".to_owned(),
+                mime: "image/png".to_owned(),
+                data: Bytes::from_static(b"img"),
+                inline: true,
+                content_id: None,
+            }];
+        });
+        let sender = addr(None, "me@sender.test");
+        for valid in ["logo", "Logo.1@Example", "logo@[IPv6:::1]", "logo@[x@y]"] {
+            request.attachments_inline[0].content_id = Some(valid.to_owned());
+            let rendered = send_request_to_rfc5322(&request, &sender).expect("renders");
+            let raw = String::from_utf8(rendered.raw).expect("utf8");
+            assert!(raw.contains(&format!("Content-ID: <{valid}>\r\n")));
+        }
+        for invalid in [
+            "",
+            "<logo@x>",
+            "logo@x> <other@x",
+            "logo..part@x",
+            "logo@x.",
+            "@x",
+            "logo@",
+            "logo@x@y",
+            "logo@[broken",
+            "logo@[a b]",
+            "logo@x\r\n",
+            "lo\tgo",
+            "logo\0",
+            " logo",
+        ] {
+            request.attachments_inline[0].content_id = Some(invalid.to_owned());
+            let err = send_request_to_rfc5322(&request, &sender)
+                .expect_err("malformed Content-ID rejected");
+            assert_eq!(
+                *err.kind(),
+                bifrost_types::error::AccountErrorKind::Request(
+                    bifrost_types::error::RequestErrorKind::Malformed
+                ),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]
