@@ -11,6 +11,39 @@ use bifrost_types::{
 };
 use std::sync::Arc;
 
+#[path = "search_verify.rs"]
+mod verify;
+
+/// Map a page of native ids into the consumer namespace.
+fn qualify_page<T>(page: Page<String>, map: impl Fn(String) -> T) -> Page<T> {
+    Page {
+        truncated: page.truncated,
+        items: page.items.into_iter().map(map).collect(),
+        next_cursor: page.next_cursor,
+        estimated_total: page.estimated_total,
+        failed_ids: page.failed_ids,
+        skipped_scopes: page.skipped_scopes,
+    }
+}
+
+/// An `Email/query` `total` in the cursor's `u64` domain. A total that does
+/// not fit is reported, not dropped: silently converting it to `None` would
+/// switch the walk's termination mode without saying so.
+fn query_total(total: Option<usize>, op: AccountOperation) -> Result<Option<u64>, AccountError> {
+    total
+        .map(|total| {
+            u64::try_from(total).map_err(|error| {
+                crate::sync::error::unsupported_error(
+                    op,
+                    None,
+                    bifrost_types::UnsupportedReason::DataRepresentation,
+                    format!("JMAP search total does not fit u64: {error}"),
+                )
+            })
+        })
+        .transpose()
+}
+
 /// The JMAP account a search runs against, derived from the `In`
 /// containers in its filter.
 ///
@@ -203,6 +236,12 @@ pub(crate) fn search(
         validate_search_filter(request.filter.as_ref(), op)?;
         let (routed, owner) = route_search(&foreign_mail, request.filter.as_ref(), op)?;
         let owner = Some(owner.as_str());
+        if verify::applies(routed, request.filter.as_ref()) {
+            let page = verify::search(routed, request, verify::Surface::Threads, owner, op).await?;
+            return Ok(qualify_page(page, |thread| {
+                ThreadId(qualify(owner, thread))
+            }));
+        }
         let page = search_email_ids(routed, request, true, owner, op).await?;
         if page.items.is_empty() {
             return Ok(Page {
@@ -321,6 +360,11 @@ pub(crate) fn search_messages(
         validate_search_filter(request.filter.as_ref(), op)?;
         let (routed, owner) = route_search(&foreign_mail, request.filter.as_ref(), op)?;
         let owner = Some(owner.as_str());
+        if verify::applies(routed, request.filter.as_ref()) {
+            let page =
+                verify::search(routed, request, verify::Surface::Messages, owner, op).await?;
+            return Ok(qualify_page(page, |id| ObjectId(qualify(owner, id))));
+        }
         let page = search_email_ids(routed, request, false, owner, op).await?;
         Ok(Page {
             truncated: false,
@@ -396,22 +440,7 @@ pub(super) async fn search_email_ids(
         return Err(crate::sync::error::search_result_set_superseded(op));
     }
 
-    // A `total` that does not fit `u64` is reported, not dropped: silently
-    // converting it to `None` would switch the walk's termination mode
-    // without saying so.
-    let total = response
-        .total()
-        .map(|total| {
-            u64::try_from(total).map_err(|error| {
-                crate::sync::error::unsupported_error(
-                    op,
-                    None,
-                    bifrost_types::UnsupportedReason::DataRepresentation,
-                    format!("JMAP search total does not fit u64: {error}"),
-                )
-            })
-        })
-        .transpose()?;
+    let total = query_total(response.total(), op)?;
     let served_from = response.position();
     let query_state = response.query_state().to_string();
     let ids = response.into_ids();
@@ -716,11 +745,12 @@ fn search_filter_to_jmap(
         // sending `hasAttachment AND text(name)` would answer a different
         // question (it once did: an Outlook user asking for attachments named
         // "invoice" got every attachment-bearing message mentioning the
-        // word). Refused instead; that full-text search stays available as
-        // `And(Attachment(Any), ProviderQuery(text))`. Client verification
-        // against `bodyStructure` would serve RFC-only servers, but the
-        // search cursor is a bare server position, so local filtering needs
-        // its own paging contract and is not built.
+        // word). That full-text search stays available as
+        // `And(Attachment(Any), ProviderQuery(text))`. On such a server a
+        // `Name` leaf never reaches this projection: `verify` answers the
+        // search by checking `bodyStructure` names itself. What is left here
+        // is a `Name` leaf the caller routed past `verify` and the
+        // attachment-type form, which no JMAP server can answer.
         SearchFilter::Attachment(_) => {
             return Err(crate::sync::error::unsupported_error(
                 op,

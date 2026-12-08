@@ -18,7 +18,8 @@
 //! `[anchor, queryState, criteria]` triple, where `criteria` is the
 //! [`walk_criteria`] digest of what the walk selects. Mail search payloads
 //! (`search-4`) carry the same digest over the built `Email/query` filter and
-//! `collapseThreads`. Retired payloads (including the `pim-3` pair and the
+//! `collapseThreads`; client-verified attachment-name searches (`verify-1`)
+//! add the threads a thread search already returned. Retired payloads (including the `pim-3` pair and the
 //! `search-3` position without criteria) restart the caller-owned walk.
 
 // The anchored half serves only the PIM families; a mail-only build keeps
@@ -55,6 +56,17 @@ enum CursorPayload {
         position: u64,
         query_state: String,
     },
+    /// A client-verified search (attachment names checked against
+    /// `bodyStructure`): the position is in the order of the widened
+    /// universe query, not of the user's filter, and a thread search carries
+    /// every thread it has already returned, because the server cannot
+    /// collapse threads by a match it does not evaluate.
+    Verified {
+        criteria: String,
+        position: u64,
+        query_state: String,
+        emitted: Vec<String>,
+    },
 }
 
 impl CursorPayload {
@@ -74,6 +86,15 @@ impl CursorPayload {
                 position,
                 query_state,
             } => Ok(format!("search-4:{criteria}:{position}:{query_state}")),
+            Self::Verified {
+                criteria,
+                position,
+                query_state,
+                emitted,
+            } => Ok(format!(
+                "verify-1:{}",
+                serde_json::to_string(&(criteria, position, query_state, emitted))?
+            )),
         }
     }
 
@@ -106,6 +127,18 @@ impl CursorPayload {
                 position,
                 query_state: query_state.to_owned(),
             });
+        } else if let Some(payload) = text.strip_prefix("verify-1:") {
+            let (criteria, position, query_state, emitted): (String, u64, String, Vec<String>) =
+                serde_json::from_str(payload)
+                    .map_err(|error| cursor_error(operation, error.to_string()))?;
+            if !criteria.is_empty() {
+                return Ok(Self::Verified {
+                    criteria,
+                    position,
+                    query_state,
+                    emitted,
+                });
+            }
         }
 
         Err(cursor_error(
@@ -151,6 +184,91 @@ pub(super) fn decode_search(
     owner: Option<&str>,
     operation: AccountOperation,
 ) -> Result<Option<DecodedSearch>, AccountError> {
+    match decode_owned_search(cursor, owner, operation)? {
+        None => Ok(None),
+        Some(CursorPayload::Search {
+            criteria,
+            position,
+            query_state,
+        }) => Ok(Some(DecodedSearch {
+            position,
+            query_state,
+            criteria,
+        })),
+        Some(CursorPayload::Verified { .. }) => Err(cursor_error(
+            operation,
+            "search page cursor was minted by a client-verified search".into(),
+        )),
+        Some(CursorPayload::Anchored { .. }) => Err(cursor_error(
+            operation,
+            "search page cursor has an anchored payload".into(),
+        )),
+    }
+}
+
+/// A decoded client-verified search cursor ([`encode_verified`]).
+#[derive(Debug)]
+pub(super) struct DecodedVerified {
+    pub(super) position: u64,
+    pub(super) query_state: String,
+    pub(super) criteria: String,
+    /// Native thread ids a thread search already returned; empty for a
+    /// message search.
+    pub(super) emitted: Vec<String>,
+}
+
+pub(super) fn encode_verified(
+    position: u64,
+    query_state: &str,
+    criteria: &str,
+    emitted: Vec<String>,
+    owner: Option<&str>,
+) -> Vec<u8> {
+    let payload = CursorPayload::Verified {
+        criteria: criteria.to_owned(),
+        position,
+        query_state: query_state.to_owned(),
+        emitted,
+    }
+    .encode()
+    .expect("verified search cursor formatting cannot fail");
+    match owner {
+        Some(owner) => super::foreign::encode_object(owner, &payload).into_bytes(),
+        None => payload.into_bytes(),
+    }
+}
+
+pub(super) fn decode_verified(
+    cursor: Option<&[u8]>,
+    owner: Option<&str>,
+    operation: AccountOperation,
+) -> Result<Option<DecodedVerified>, AccountError> {
+    match decode_owned_search(cursor, owner, operation)? {
+        None => Ok(None),
+        Some(CursorPayload::Verified {
+            criteria,
+            position,
+            query_state,
+            emitted,
+        }) => Ok(Some(DecodedVerified {
+            position,
+            query_state,
+            criteria,
+            emitted,
+        })),
+        Some(_) => Err(cursor_error(
+            operation,
+            "search page cursor was not minted by a client-verified search".into(),
+        )),
+    }
+}
+
+/// Settle a search cursor's UTF-8, owner binding and tag.
+fn decode_owned_search(
+    cursor: Option<&[u8]>,
+    owner: Option<&str>,
+    operation: AccountOperation,
+) -> Result<Option<CursorPayload>, AccountError> {
     let Some(bytes) = cursor else {
         return Ok(None);
     };
@@ -167,21 +285,7 @@ pub(super) fn decode_search(
             owner,
         ));
     }
-    match CursorPayload::decode(payload, operation)? {
-        CursorPayload::Search {
-            criteria,
-            position,
-            query_state,
-        } => Ok(Some(DecodedSearch {
-            position,
-            query_state,
-            criteria,
-        })),
-        CursorPayload::Anchored { .. } => Err(cursor_error(
-            operation,
-            "search page cursor has an anchored payload".into(),
-        )),
-    }
+    CursorPayload::decode(payload, operation).map(Some)
 }
 
 /// Refuse a search cursor minted by a search with other criteria.

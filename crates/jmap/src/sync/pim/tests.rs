@@ -1051,8 +1051,10 @@ fn search_dialect_follows_the_cyrus_capability() {
 }
 
 /// Without a server extension JMAP has no attachment-name or attachment-type
-/// condition, so those forms are refused rather than sent as a `text` search
-/// over other fields; the old full-text behaviour composes as
+/// condition, so the wire projection refuses those forms rather than sending
+/// a `text` search over other fields (the search doors answer `Name` by
+/// client verification instead; see `search_verify_tests.rs`). The old
+/// full-text behaviour composes as
 /// `Attachment(Any)` plus a raw leaf.
 #[test]
 fn attachment_search_maps_only_presence_and_the_raw_leaf_is_text() {

@@ -109,9 +109,13 @@ pub enum AttachmentFilter {
     /// where the session advertises it (Cyrus, so Fastmail: an index-term
     /// match over the MIME names of every part, inline ones included);
     /// RFC 8621 itself has no attachment-name condition (`text` searches
-    /// other fields), so any other JMAP server refuses this form as
-    /// `Unsupported`. The old JMAP behaviour of a full-text match among attachment-bearing
-    /// messages is `And(Attachment(Any), ProviderQuery(text))`. An empty or
+    /// other fields), so on any other JMAP server bifrost checks each
+    /// candidate's `bodyStructure` itself: a case-insensitive substring of
+    /// any part name, inline parts included, an embedded message counting
+    /// by its own name only. Those pages can be short or empty while their
+    /// cursor continues, and carry no `estimated_total`. The old JMAP
+    /// behaviour of a full-text match among attachment-bearing messages is
+    /// `And(Attachment(Any), ProviderQuery(text))`. An empty or
     /// whitespace-only name is `Request(Malformed)`.
     Name(String),
     /// An attachment of this MIME type. Only IMAP evaluates it (from
