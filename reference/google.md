@@ -1893,6 +1893,11 @@ precise `RecoveryClass`; the crate keeps no local classification
 tables. Send and draft-send contexts inherit idempotency from the shared
 operation table without a local override.
 
+Net translation reads the final Google reason even when a retry adds attempt
+history. Users get throttle recovery for a quota refusal, while a possible
+write still requires reconciliation. The same evidence gates the Trash
+fallback, batch label bisection and absorption of upload cancellation errors.
+
 Mapping highlights:
 
 - Stable Gmail reason codes from `GmailErrorEnvelope.primary_reason()`

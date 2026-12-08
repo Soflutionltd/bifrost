@@ -2,6 +2,65 @@ use super::*;
 use crate::account::batch::subrequest_replayable;
 
 #[test]
+fn retried_graph_refusal_keeps_its_signal_and_respects_commit_evidence() {
+    let context = GraphErrorContext::graph(AccountOperation::PushSubscribe).idempotent();
+    for verdict in [
+        bifrost_net::CommitEvidence::Acknowledged,
+        bifrost_net::CommitEvidence::MayHaveCommitted,
+    ] {
+        let error = net_to_account_error(
+            bifrost_net::Error::AttemptHistory {
+                source: Box::new(bifrost_net::Error::Status {
+                    code: StatusCode::FORBIDDEN,
+                    body: bytes::Bytes::from_static(
+                        br#"{"error":{"code":"AdminConsentRequired"}}"#,
+                    ),
+                    headers: HeaderMap::new(),
+                    retry_after: None,
+                }),
+                evidence: bifrost_net::RequestEvidence::new(
+                    vec![bifrost_net::Error::Status {
+                        code: StatusCode::SERVICE_UNAVAILABLE,
+                        body: bytes::Bytes::new(),
+                        headers: HeaderMap::new(),
+                        retry_after: None,
+                    }],
+                    verdict,
+                ),
+            },
+            &context,
+        );
+        assert!(error.chain().iter().any(|cause| matches!(
+            cause,
+            Cause::Wire(WireCause::Graph(GraphSignal::AdminConsentRequired))
+        )));
+        assert!(
+            error
+                .chain()
+                .iter()
+                .any(|cause| matches!(cause, Cause::Server(ServerCause::Unavailable { .. })))
+        );
+        if verdict == bifrost_net::CommitEvidence::MayHaveCommitted {
+            assert!(matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::Reconcile(_)
+            ));
+            assert_eq!(
+                bifrost_types::Application::from_leaf(&error),
+                bifrost_types::Application::Uncertain
+            );
+        } else {
+            assert!(matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Authorization(
+                    bifrost_types::AccessErrorKind::AdminConsentRequired
+                )
+            ));
+        }
+    }
+}
+
+#[test]
 fn an_idempotent_context_cannot_widen_a_net_possible_commit() {
     let context = GraphErrorContext::graph(AccountOperation::PushSubscribe).idempotent();
     let net_error = || bifrost_net::Error::AttemptHistory {

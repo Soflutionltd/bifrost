@@ -923,7 +923,7 @@ fn is_not_found(error: &GmailError) -> bool {
     // contract identifying which resource a 404 names. A canned missing-label
     // test would merely encode our guess, so it cannot justify changing this
     // predicate or the shared 128-request budget.
-    account_error::response_parts(error).is_some_and(|(status, _)| status == 404)
+    account_error::response_parts_for_write(error).is_some_and(|(status, _)| status == 404)
 }
 
 fn failed_outcomes(ids: &[ObjectId], error: &AccountError) -> Vec<ItemOutcome<MutationSuccess>> {

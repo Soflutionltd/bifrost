@@ -457,10 +457,8 @@ pub(crate) fn skipped_outcomes(ids: &[ObjectId]) -> Vec<ItemOutcome<MutationSucc
 /// `Status { code: 403, .. }`, or - when the final attempt was a
 /// rate-limit / budget-exhaustion - wrapped in `RateLimited` /
 /// `RetryBudgetExhausted` with the 403 preserved as `final_response`.
-/// All of these are the same logical permission failure, so the detector
-/// looks through every shape rather than only `Error::Response`, staying
-/// consistent with how the classifier (which refines the wrapped final
-/// response via the Gmail body) sees a 403.
+/// The detector reads these response shapes when the attempt ledger
+/// permits another write.
 pub(crate) fn is_batch_delete_scope_failure(error: &Error) -> bool {
     let reason = match error {
         // `Error::Response` carries a pre-parsed envelope; use it directly.
@@ -476,7 +474,7 @@ pub(crate) fn is_batch_delete_scope_failure(error: &Error) -> bool {
         // The bifrost-net shapes preserve only the raw body bytes; parse
         // the Gmail envelope out of them.
         _ => {
-            let Some((status, body)) = response_parts(error) else {
+            let Some((status, body)) = response_parts_for_write(error) else {
                 return false;
             };
             if status != 403 {
@@ -496,24 +494,51 @@ pub(crate) fn is_batch_delete_scope_failure(error: &Error) -> bool {
     matches!(reason, Some("forbidden") | Some("insufficientPermissions"))
 }
 
-/// Terminal response evidence shared by mutation decisions and translation.
-/// Local hold refusals do not expose an earlier response as their own status.
-pub(crate) fn response_parts(error: &Error) -> Option<(u16, &[u8])> {
+/// Terminal response evidence for decisions that can start another write or
+/// absorb a failure. Users need reconciliation when an earlier write may
+/// have landed, even if the final response would otherwise allow a fallback.
+pub(crate) fn response_parts_for_write(error: &Error) -> Option<(u16, &[u8])> {
     let net = match error {
         Error::Response(response) => return Some((response.status, &response.body)),
         Error::Net(net) => net,
         Error::ObservedNet(observed) => &observed.error,
         _ => return None,
     };
-    match net {
-        bifrost_net::Error::Status { code, body, .. } => Some((code.as_u16(), body.as_ref())),
-        bifrost_net::Error::RateLimited { final_response } => {
-            Some((final_response.status.as_u16(), final_response.body.as_ref()))
+    let mut terminal = net;
+    while let bifrost_net::Error::AttemptHistory { source, evidence } = terminal {
+        if evidence.verdict() == bifrost_net::CommitEvidence::MayHaveCommitted {
+            return None;
         }
-        bifrost_net::Error::RetryBudgetExhausted {
+        terminal = source;
+    }
+    net_response_parts(terminal).map(|(status, _, body, _)| (status, body.as_ref()))
+}
+
+fn net_response_parts(
+    terminal: &bifrost_net::Error,
+) -> Option<(
+    u16,
+    &reqwest::header::HeaderMap,
+    &bytes::Bytes,
+    Option<RetryHint>,
+)> {
+    match terminal {
+        bifrost_net::Error::Status {
+            code,
+            headers,
+            body,
+            retry_after,
+        } => Some((code.as_u16(), headers, body, *retry_after)),
+        bifrost_net::Error::RateLimited { final_response }
+        | bifrost_net::Error::RetryBudgetExhausted {
             final_response: Some(final_response),
             ..
-        } => Some((final_response.status.as_u16(), final_response.body.as_ref())),
+        } => Some((
+            final_response.status.as_u16(),
+            &final_response.headers,
+            &final_response.body,
+            final_response.retry_after,
+        )),
         _ => None,
     }
 }
@@ -615,79 +640,36 @@ fn translate_net_error(net_error: bifrost_net::Error, ctx: &GmailErrorContext) -
             .try_build()
             .expect("valid local hold classification");
     }
-    // For HTTP status responses the bifrost-net translator does generic
-    // HTTP mapping. Gmail JSON reason codes are more precise, so we
-    // peek at the body first.
-    if let bifrost_net::Error::Status {
-        ref code,
-        ref body,
-        ref headers,
-        retry_after,
-    } = net_error
-        && let Some(refined) =
-            refine_status_with_gmail_body(code.as_u16(), headers, retry_after, body.as_ref(), ctx)
-    {
-        return refined;
-    }
-
-    // For rate-limit / retry-budget exhaustion paths where the net
-    // error carries a final response, attempt to refine using the
-    // Gmail JSON reason. If parsing fails, the net-derived
-    // classification stands.
-    if let Some(refined) = try_refine_net_with_final_response(&net_error, ctx) {
-        return refined;
-    }
-
     let net_ctx = bifrost_net::NetErrorContext {
         provider: provider_for(ctx),
         protocol: protocol_for(ctx),
         operation: ctx.operation,
         scope: ctx.scope.clone(),
     };
-    bifrost_net::into_account_error_with_throttle_scope(net_error, net_ctx, http_error_policy(ctx))
-}
-
-fn try_refine_net_with_final_response(
-    net_error: &bifrost_net::Error,
-    ctx: &GmailErrorContext,
-) -> Option<AccountError> {
-    let response = match net_error {
-        bifrost_net::Error::RateLimited { final_response } => Some(final_response),
-        bifrost_net::Error::RetryBudgetExhausted {
-            final_response: Some(response),
-            ..
-        } => Some(response),
-        _ => None,
-    }?;
-    refine_status_with_gmail_body(
-        response.status.as_u16(),
-        &response.headers,
-        response.retry_after,
-        response.body.as_ref(),
-        ctx,
+    // Users need the provider's recovery signal after a retry. Net owns
+    // the attempt ledger and keeps uncertain writes in reconciliation.
+    bifrost_net::account_error::into_account_error_with_terminal(
+        net_error,
+        net_ctx,
+        http_error_policy(ctx),
+        |terminal| {
+            let (status, headers, body, retry_after) = net_response_parts(terminal)?;
+            let envelope = parse_envelope(body)?;
+            let headers = ctx.observed_headers.clone().unwrap_or_else(|| {
+                crate::error::GmailResponseHeaders::from_headers(headers, retry_after)
+            });
+            Some(translate_response(
+                GmailResponseError {
+                    service: ctx.surface,
+                    status,
+                    headers,
+                    body: body.clone(),
+                    envelope: Some(envelope),
+                },
+                ctx,
+            ))
+        },
     )
-}
-
-fn refine_status_with_gmail_body(
-    status: u16,
-    headers: &reqwest::header::HeaderMap,
-    retry_after: Option<RetryHint>,
-    body: &[u8],
-    ctx: &GmailErrorContext,
-) -> Option<AccountError> {
-    let env = parse_envelope(body)?;
-    let resp_headers = ctx
-        .observed_headers
-        .clone()
-        .unwrap_or_else(|| crate::error::GmailResponseHeaders::from_headers(headers, retry_after));
-    let resp = GmailResponseError {
-        service: ctx.surface,
-        status,
-        headers: resp_headers,
-        body: bytes::Bytes::copy_from_slice(body),
-        envelope: Some(env),
-    };
-    Some(translate_response(resp, ctx))
 }
 
 fn parse_envelope(body: &[u8]) -> Option<GmailErrorEnvelope> {
@@ -1999,6 +1981,59 @@ mod tests {
             body: Bytes::copy_from_slice(body.as_bytes()),
             retry_after: None,
         }
+    }
+
+    fn retried_google_refusal(reason: &str, verdict: bifrost_net::CommitEvidence) -> Error {
+        Error::Net(bifrost_net::Error::AttemptHistory {
+            source: Box::new(bifrost_net::Error::Status {
+                code: reqwest::StatusCode::FORBIDDEN,
+                headers: reqwest::header::HeaderMap::new(),
+                body: Bytes::from(body_with_reason(reason)),
+                retry_after: None,
+            }),
+            evidence: bifrost_net::RequestEvidence::new(
+                vec![bifrost_net::Error::Status {
+                    code: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    headers: reqwest::header::HeaderMap::new(),
+                    body: Bytes::new(),
+                    retry_after: None,
+                }],
+                verdict,
+            ),
+        })
+    }
+
+    #[test]
+    fn retried_google_refusal_uses_final_reason_and_keeps_write_evidence() {
+        let translate = |verdict| {
+            into_account_error(
+                retried_google_refusal("rateLimitExceeded", verdict),
+                GmailErrorContext::mutation(AccountOperation::BulkDestroy),
+            )
+        };
+        let refused = translate(bifrost_net::CommitEvidence::Acknowledged);
+        assert!(matches!(
+            refused.recovery(),
+            RecoveryClass::Retry(advice) if advice.reason == RetryReason::RateLimited
+        ));
+
+        let uncertain = translate(bifrost_net::CommitEvidence::MayHaveCommitted);
+        assert!(matches!(uncertain.recovery(), RecoveryClass::Reconcile(_)));
+        assert_eq!(
+            uncertain.telemetry_fields().native_code,
+            Some("rateLimitExceeded")
+        );
+    }
+
+    #[test]
+    fn retried_google_refusal_allows_trash_only_without_possible_commit() {
+        let confirmed =
+            retried_google_refusal("forbidden", bifrost_net::CommitEvidence::Acknowledged);
+        assert!(is_batch_delete_scope_failure(&confirmed));
+
+        let uncertain =
+            retried_google_refusal("forbidden", bifrost_net::CommitEvidence::MayHaveCommitted);
+        assert!(!is_batch_delete_scope_failure(&uncertain));
     }
 
     #[test]

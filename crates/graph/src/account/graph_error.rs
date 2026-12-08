@@ -240,17 +240,9 @@ fn internal(kind: InternalErrorKind, message: String, ctx: &GraphErrorContext) -
 /// envelope first when the failure carries one.
 ///
 /// `bifrost-net` never hands a 4xx or 5xx back as a response: the retry
-/// loop converts it into `Status`, `RateLimited`, or
-/// `RetryBudgetExhausted` with the body preserved. Delegating those
-/// straight to `bifrost_net::into_account_error_with_throttle_scope` with
-/// Graph's explicit account throttle scope classifies them on the HTTP
-/// status alone and throws Graph's typed `error.code` away, so the
-/// whole `GraphSignal` table below applied only to `$batch` subresponses
-/// and never to an ordinary REST call: a 400 `InvalidDeltaToken` - the
-/// documented delta-expiry signal - landed on `Request(Malformed)` ->
-/// `ClientBug` instead of `SyncState(CursorInvalid)` -> `RestartScope`,
-/// and a 403 `AdminConsentRequired` on `PermissionDenied` instead of
-/// `NeedsAdminConsent`.
+/// loop preserves the body in its terminal error. Outlook users need the
+/// specific recovery Graph signals, including consent and cursor expiry.
+/// Net still applies the attempt ledger so an uncertain write gets readback.
 ///
 /// Refinement needs the body to be Graph's: either an envelope decoded, or
 /// there was no body at all and the status table is the whole answer (a
@@ -271,16 +263,20 @@ fn internal(kind: InternalErrorKind, message: String, ctx: &GraphErrorContext) -
 /// bifrost-net's mapping it would read as `PermissionDenied`.
 #[must_use]
 fn net_to_account_error(net: bifrost_net::Error, ctx: &GraphErrorContext) -> AccountError {
-    if let Some((status, headers, body, retry_after)) = graph_envelope_evidence(&net) {
-        let response = GraphResponseError::from_response(status, headers, body, retry_after);
-        if response.signal.is_some()
-            || response.body.is_empty()
-            || claims_challenge(&response.headers).is_some()
-        {
-            return response_to_account_error(response, ctx);
-        }
-    }
-    apply_idempotency_override(net_transport_error(net, ctx), ctx)
+    let error = bifrost_net::account_error::into_account_error_with_terminal(
+        net,
+        ctx.to_net_ctx(),
+        http_error_policy(ctx),
+        |terminal| {
+            let (status, headers, body, retry_after) = graph_envelope_evidence(terminal)?;
+            let response = GraphResponseError::from_response(status, headers, body, retry_after);
+            (response.signal.is_some()
+                || response.body.is_empty()
+                || claims_challenge(&response.headers).is_some())
+            .then(|| response_to_account_error(response, ctx))
+        },
+    );
+    apply_idempotency_override(contextualize_transport_error(error, ctx), ctx)
 }
 
 /// A typed hop-policy refusal is created before its operation and cursor scope
@@ -291,6 +287,10 @@ fn net_transport_error(net: bifrost_net::Error, ctx: &GraphErrorContext) -> Acco
         ctx.to_net_ctx(),
         http_error_policy(ctx),
     );
+    contextualize_transport_error(error, ctx)
+}
+
+fn contextualize_transport_error(error: AccountError, ctx: &GraphErrorContext) -> AccountError {
     let builder = error
         .into_builder()
         .context(ctx.identity())

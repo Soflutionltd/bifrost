@@ -81,7 +81,35 @@ pub fn into_account_error_with_throttle_scope(
     translate(error, ctx, &policy.into())
 }
 
+/// Translate a request failure with an optional provider classification of
+/// its terminal error. Earlier failures use the shared transport mapping.
+/// The attempt ledger still determines whether the logical request requires
+/// reconciliation, even when the final response proves a refusal.
+#[must_use]
+pub fn into_account_error_with_terminal(
+    error: Error,
+    ctx: NetErrorContext,
+    policy: impl Into<HttpErrorPolicy>,
+    classify_terminal: impl Fn(&Error) -> Option<AccountError>,
+) -> AccountError {
+    translate_with_terminal(error, ctx, &policy.into(), classify_terminal)
+}
+
 fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> AccountError {
+    translate_with_terminal(error, ctx, policy, |_| None)
+}
+
+fn translate_with_terminal(
+    error: Error,
+    ctx: NetErrorContext,
+    policy: &HttpErrorPolicy,
+    classify_terminal: impl Fn(&Error) -> Option<AccountError>,
+) -> AccountError {
+    if !matches!(error, Error::AttemptHistory { .. } | Error::HopPolicy(_))
+        && let Some(classified) = classify_terminal(&error)
+    {
+        return classified;
+    }
     match error {
         Error::HopPolicy(error) => *error,
         Error::AttemptHistory { source, evidence } => {
@@ -98,7 +126,7 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
                     Error::Network { .. } | Error::Timeout { .. } | Error::Tls { .. }
                 );
             let typed_hop_refusal = matches!(source.as_ref(), Error::HopPolicy(_));
-            let terminal = translate(*source, ctx.clone(), policy);
+            let terminal = translate_with_terminal(*source, ctx.clone(), policy, classify_terminal);
             let previous: Vec<_> = attempts
                 .into_iter()
                 .map(|error| translate(error, ctx.clone(), policy))

@@ -415,7 +415,7 @@ async fn cancel_upload_session(
         ))),
         Ok(_) => Ok(()),
         Err(error)
-            if super::error::response_parts(&error)
+            if super::error::response_parts_for_write(&error)
                 .is_some_and(|(status, _)| matches!(status, 404 | 410 | 499)) =>
         {
             Ok(())
