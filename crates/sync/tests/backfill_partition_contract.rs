@@ -261,6 +261,23 @@ async fn a_barrier_batch_outside_the_requested_partition_fails_before_judgment()
     }
 }
 
+#[tokio::test]
+async fn a_partition_completion_rejects_an_over_wide_barrier_before_judgment() {
+    use bifrost_types::{ImapMessageView, UidWindow};
+
+    let request =
+        InventoryPartition::Uid(UidWindow::new(ImapMessageView::Accept, 7, 1, 10).unwrap());
+    let done = InventoryEvent::Done(InventoryCompletion::new(
+        None,
+        barrier(&CursorScope::Account),
+        PartitionEnd::Exhausted,
+    ));
+    assert_contract_violation(
+        run(request, vec![done]).await,
+        "over-wide completion barrier",
+    );
+}
+
 /// A completion labelled `Withheld` over clean coverage. Its `end`
 /// declaration is not read: a completion that contradicts itself has said
 /// nothing the walk can act on.

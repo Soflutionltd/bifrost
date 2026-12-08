@@ -573,7 +573,13 @@ impl BackfillRunner {
                     // nothing (`TerminalExtent::OverWide`).
                     let extent =
                         super::extent::terminal_extent(&requested, &completion.coverage.domain);
-                    if extent == super::extent::TerminalExtent::Unrelated {
+                    // A completion barrier must fit the same bounds as a
+                    // batch barrier. Users should only be blocked by loss
+                    // inside the partition the provider was asked to walk.
+                    if extent == super::extent::TerminalExtent::Unrelated
+                        || (extent == super::extent::TerminalExtent::OverWide
+                            && completion.coverage.has_barrier())
+                    {
                         let error =
                             crate::engine_errors::inventory_completion_extent_contract_failure(
                                 &scope,

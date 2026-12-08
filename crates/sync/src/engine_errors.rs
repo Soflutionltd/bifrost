@@ -110,12 +110,13 @@ pub(crate) fn inventory_batch_extent_contract_failure(scope: &CursorScope) -> Ac
 /// walk requested: another scope, another UIDVALIDITY epoch, or a coordinate
 /// kind with no relation to the request. It may describe a different
 /// enumeration altogether, so neither its proof nor its `end` declaration can
-/// be taken for the requested window.
+/// be taken for the requested window. A barrier must also fit within the
+/// requested partition.
 #[must_use]
 pub(crate) fn inventory_completion_extent_contract_failure(scope: &CursorScope) -> AccountError {
     inventory_extent_contract_failure(
         scope,
-        "an inventory partition's completion names an extent unrelated to the partition",
+        "an inventory completion reports an unrelated extent or an out-of-partition barrier",
     )
 }
 

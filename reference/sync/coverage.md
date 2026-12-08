@@ -939,7 +939,9 @@ producer:
   not evidence, and narrowing it would rebind its debt. Another scope, epoch or
   unrelated coordinate is a contract violation: the held page is flushed as
   debt and the partition terminates, since the completion may describe another
-  enumeration and its `end` cannot stand for the window either.
+  enumeration and its `end` cannot stand for the window either. A wider
+  completion with a barrier follows the same refusal path before judgment.
+  This keeps a retry from blocking on inventory outside the requested partition.
 
 An acknowledgement proves only that the acknowledging receiver committed the
 publication it names, not the walk's earlier pages: a receiver that joined

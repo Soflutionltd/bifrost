@@ -522,18 +522,6 @@ only the final URL, and an inconclusive result names only that URL. Track
 distinct earlier DELETE targets where removal remains possible, and
 reconcile them even when the final hop confirms completion.
 
-## BUG-1065 - An over-wide partition completion can record a barrier
-
-**Reported by:** backfill batch barrier audit (lateral, source-traced).
-
-`BackfillRunner::run_partition` rejects a completion with an unrelated
-extent, but lets an over-wide one reach `InventoryWalk::judge`. The rule
-that over-wide completions prove nothing is applied after judgment. A
-provider answering a UID window with a whole-scope barrier in `Done` can
-therefore record an incident beyond the requested window and force a later
-whole-scope scan. Apply the requested-partition bound to completion
-barriers before judgment.
-
 ## BUG-1066 - A non-barrier batch can attribute repair debt to an unrelated domain
 
 **Reported by:** backfill batch barrier audit (lateral, source-traced).
