@@ -85,17 +85,6 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-1030 - JMAP header-only draft retries re-upload the spliced message
-
-**Reported by:** the JMAP draft attachment preflight work (lateral).
-
-`draft_update` calls `write_spliced` on each guarded attempt for a header-only
-edit. That writer downloads the same immutable draft blob, splices its
-headers, and uploads a fresh RFC822 blob before `Email/import`. A staging
-destroy or unrelated Email change moves the guard, so a retry downloads and
-uploads the entire message again. Keep the spliced blob for the save while
-re-running draft eligibility and using the latest guarded state.
-
 ## BUG-875 - DedupeByClientId is projected where no client id is carried
 
 **Reported by:** BUG-252 spar (lateral).
@@ -222,19 +211,21 @@ can refresh its revision and invalidate an in-flight repair result. The
 `carried` slot merges claims, so one publication's share cannot be subtracted
 without dropping others'. The same observation identity closes it.
 
-## BUG-861 - A UID partition window carries no message view
+## BUG-1040 - A partition batch's barrier is recorded before its domain is checked
 
-**Reported by:** codex spar and cold review of the message-view change
-(source-traced).
+**Reported by:** codex cold review of the UID message-view change
+(source-traced; pre-existing).
 
-`bifrost_types::UidWindow` and the IMAP `InventoryPartitioning::UidRange` plan
-carry UIDVALIDITY and a bound but no view, so the partition stream checks only
-UIDVALIDITY and stickiness. Engine-owned windows are safe: a reopen in another
-view relists under a new generation, the new lineage purges backfill rows, and
-a completion stamped with another generation fails. A caller that keeps a raw
-window across a view change can still run it to completion under the new view
-with bounds observed in the old one. A fix needs a view (or an opaque
-generation) in the shared window type, which is a `crates/types` change.
+The backfill runner (`crates/sync/src/backfill/runner.rs`) judges and records a
+barrier a partition BATCH declares before anything compares the batch's
+coverage domain with the partition it requested; the extent check runs only on
+`Done`, which a walk stopped at the barrier never reaches. A provider that
+answers a UID window of one message view (or UIDVALIDITY) with a batch whose
+barrier names another persists a barrier on a domain it was never asked to
+walk, and the next scan may force a whole-scope inventory for it. The built-in
+IMAP walk stamps the requested domain, so only an inconsistent provider
+reaches this. A fix would refuse a batch whose domain the requested partition
+does not cover before recording anything from it.
 
 ## BUG-687 - Graph `$search` escaping is unprobed
 
@@ -525,37 +516,6 @@ reliable dialect signal for these writes so a legacy server cannot reject
 or ignore the intended recurrence. A write must not probe by submitting
 both properties or by retrying an ambiguously acknowledged create.
 
-## BUG-1025 - JMAP hydration ignores malformed legacy excluded rule containers
-
-A non-null, non-array `excludedRecurrenceRules` is rejected by partial
-recurrence edits, but hydration and the series clock guard see the same
-container as absent. Report an unprojectable schedule on reads and account
-for the malformed retained exclusion data before clock changes.
-
-## BUG-1020 - A successful redirected DAV create can leave an unreported duplicate
-
-**Reported by:** DAV relocation success review (lateral, source-traced).
-
-CalDAV `event_create` and CardDAV `contact_create` issue create-only PUTs.
-`DavDispatch::send_put_request` can confirm the final PUT even if
-an earlier hop may also have created the resource at a different URL.
-The dispatcher already tracks both destinations for create-only PUTs.
-Account create wrappers also stamp the locally minted URL on errors,
-which can replace the effective destination chosen by the dispatcher.
-Settle how create reports both candidates without losing the effective URL.
-
-## BUG-1021 - A successful redirected DAV update can hide a write to another resource
-
-**Reported by:** DAV relocation success review (lateral, source-traced).
-
-`DavCollectionClient::put_at` returns the last URL after a successful
-redirected `If-Match` PUT. An earlier hop could already have applied the
-update to a different resource. This includes the content PUT after a
-confirmed MOVE in `DavCollectionAccount::relocate`. The dispatcher tracks
-redirected targets for MOVE and create-only PUT, but omits them for
-`If-Match` PUT. Trace the edited targets and preserve the committed MOVE
-when its follow-up edit requires reconciliation.
-
 ## BUG-1015 - Graph typed hydration and sync accept malformed parent folder IDs
 
 **Reported by:** Graph batch hydration parent validation (lateral, source-traced).
@@ -567,3 +527,15 @@ folder membership, and a shared message can publish an unroutable folder.
 Inventory and delta use the same scope membership helper. Check the native
 parent before publishing those memberships and settle how sync reports
 malformed membership evidence before advancing a checkpoint.
+
+## BUG-1045 - DAV relocation can treat an accepted write as completed
+
+**Reported by:** DAV redirected-write follow-up (lateral, source-traced).
+
+`DavDispatch::send_put_request` treats a top-level 202 Accepted as a
+completed PUT. Its 207 member verdict already treats 202 as inconclusive.
+When a server refuses MOVE, `DavCollectionAccount::relocate` can take that
+202 as proof the fallback copy exists and delete the source while the copy
+is still pending. The direct MOVE path also accepts a top-level 202 as a
+completed move. Audit the completion status policy before reporting success
+or starting source cleanup.
