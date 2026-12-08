@@ -772,7 +772,11 @@ impl DavDispatch {
         request: DavRequest,
         operation: AccountOperation,
     ) -> Result<(), AccountError> {
-        let response = self.send_raw_request(request, operation).await?;
+        let response = if request.method == Method::DELETE {
+            self.send_delete_request(request, operation).await?.response
+        } else {
+            self.send_raw_request(request, operation).await?
+        };
         if response.status.is_success() {
             Ok(())
         } else {
@@ -838,6 +842,92 @@ impl DavDispatch {
         settle_body(response, operation, self.protocol)
     }
 
+    pub(crate) async fn send_put_request(
+        &self,
+        request: DavRequest,
+        operation: AccountOperation,
+    ) -> Result<Evidenced, AccountError> {
+        let evidence = self.send_evidenced_request(request, operation).await?;
+        let response = &evidence.response;
+        if response.status != StatusCode::MULTI_STATUS {
+            return Ok(evidence);
+        }
+
+        let why = match read_mutation_multistatus(&response.body, true) {
+            MutationVerdict::Completed => return Ok(evidence),
+            MutationVerdict::Failed(status) if !evidence.earlier_may_have_committed => {
+                return Err(item_status_error(
+                    response.retry_after,
+                    operation,
+                    status,
+                    evidence.response.body,
+                    self.protocol,
+                ));
+            }
+            MutationVerdict::Failed(_) => {
+                "a member refusal after an earlier attempt that may have committed"
+            }
+            MutationVerdict::Unreadable(why) => why,
+        };
+        // The user expects confirmation that the item was saved. Read back
+        // an uncertain write before retrying a create or sending another
+        // scheduling update.
+        Err(response_read_error(
+            operation,
+            format!("DAV PUT answered 207 with an uncertain outcome: {why}"),
+            self.protocol,
+        )
+        .into_builder()
+        .idempotency_override(false)
+        .try_build()
+        .expect("valid uncertain PUT outcome classification"))
+    }
+
+    pub(crate) async fn send_delete_request(
+        &self,
+        request: DavRequest,
+        operation: AccountOperation,
+    ) -> Result<Evidenced, AccountError> {
+        let evidence = self.send_evidenced_request(request, operation).await?;
+        let response = &evidence.response;
+        if response.status != StatusCode::MULTI_STATUS {
+            return Ok(evidence);
+        }
+
+        // RFC 4918 section 9.6.1. A member refusal can leave the target in
+        // place, and the user expects to know when deletion is incomplete.
+        let why = match mutation_multistatus_verdict(&response.body) {
+            MutationVerdict::Completed => return Ok(evidence),
+            MutationVerdict::Failed(_) if evidence.earlier_may_have_committed => {
+                "a member refusal after an earlier attempt that may have committed"
+            }
+            // Only an outer 404/410 proves the target absent. In particular,
+            // relocation cleanup treats an item NotFound as a completed move.
+            MutationVerdict::Failed(status) if delete_target_already_gone(status) => {
+                "an absent member does not establish absence of the DELETE target"
+            }
+            MutationVerdict::Failed(status) => {
+                return Err(item_status_error(
+                    response.retry_after,
+                    operation,
+                    status,
+                    evidence.response.body,
+                    self.protocol,
+                ));
+            }
+            MutationVerdict::Unreadable(why) => why,
+        };
+        Err(response_read_error(
+            operation,
+            format!("DAV DELETE answered 207 with an uncertain outcome: {why}"),
+            self.protocol,
+        )
+        .into_builder()
+        .idempotency_override(false)
+        .try_build()
+        .expect("valid uncertain DELETE outcome classification"))
+    }
+
     /// `DELETE` one resource. A target that is already gone is a success.
     ///
     /// RULED 2026-09-07 (dav-D1). A DELETE is REPLAYABLE, as HTTP says, and
@@ -861,7 +951,7 @@ impl DavDispatch {
     ) -> Result<(), AccountError> {
         let request = DavRequest::new(Method::DELETE, url)
             .replay(bifrost_net::ReplayPolicy::IdempotentUnlessConditional);
-        let response = self.send_raw_request(request, operation).await?;
+        let response = self.send_delete_request(request, operation).await?.response;
         if response.status.is_success() || delete_target_already_gone(response.status) {
             Ok(())
         } else {
@@ -953,17 +1043,19 @@ impl DavDispatch {
         // target (`Reconcile(CheckTarget)`), never as moved and never as a
         // refusal the user could retry into a source that is already gone.
         if response.status == StatusCode::MULTI_STATUS {
-            let verdict = match move_multistatus_verdict(&response.body) {
+            let verdict = match mutation_multistatus_verdict(&response.body) {
                 // The refusal speaks for the answered hop only. An earlier hop
                 // that may have committed (net refuses an outer non-2xx in that
                 // case, but a 207 is 2xx) leaves the move unresolved.
-                MoveVerdict::Failed(_) if earlier_may_have_committed => MoveVerdict::Unreadable(
-                    "a member refusal after an earlier attempt that may have committed",
-                ),
+                MutationVerdict::Failed(_) if earlier_may_have_committed => {
+                    MutationVerdict::Unreadable(
+                        "a member refusal after an earlier attempt that may have committed",
+                    )
+                }
                 verdict => verdict,
             };
             match verdict {
-                MoveVerdict::Failed(status) => {
+                MutationVerdict::Failed(status) => {
                     return Err(item_status_error(
                         response.retry_after,
                         operation,
@@ -972,7 +1064,7 @@ impl DavDispatch {
                         self.protocol,
                     ));
                 }
-                MoveVerdict::Unreadable(why) => {
+                MutationVerdict::Unreadable(why) => {
                     return Err(response_read_error(
                         operation,
                         format!("DAV MOVE answered 207 with an unreadable outcome: {why}"),
@@ -986,7 +1078,7 @@ impl DavDispatch {
                     .try_build()
                     .expect("valid unreadable MOVE outcome classification"));
                 }
-                MoveVerdict::Moved => {}
+                MutationVerdict::Completed => {}
             }
         }
         if response.status.is_success() {
@@ -1156,43 +1248,31 @@ impl HopPolicy for DavHopPolicy {
     }
 }
 
-/// What a MOVE's 207 body says about the move.
+/// What the 207 body establishes about the mutation.
 #[derive(Debug, PartialEq, Eq)]
-enum MoveVerdict {
-    /// A member refused: the move did not happen as asked.
+enum MutationVerdict {
+    /// A member refused the mutation.
     Failed(StatusCode),
-    /// Every member reports a completed move.
-    Moved,
+    /// Every member reports completion.
+    Completed,
     /// The body proves neither; the reason is for diagnostics.
     Unreadable(&'static str),
 }
 
-/// Read a MOVE's 207 body for a verdict.
+/// Read a MOVE or DELETE 207 using response-level statuses. Propstats
+/// describe properties and carry no evidence of mutation completion.
 ///
-/// Only a member's RESPONSE-level `<status>` speaks for the move. A propstat
-/// status describes one property lookup, so the listing reading
-/// (`member_status_code`, which falls back to failed propstats) would turn a
-/// property miss beside a garbled response status into a refusal.
-///
-/// A member is a `DAV:response` that is a direct child of the root, carries an
-/// href and exactly one response-level status (an empty `<status/>` counts).
-/// A body with any member breaking that shape is `Unreadable` whatever else it
-/// says, since a refusal read from a malformed member is not evidence either.
-/// Otherwise `Failed` is the first member with a readable final non-2xx code
-/// (300 to 599), even before a malformed tail: a closed, well-shaped refusal is
-/// evidence the move was declined. `Moved` needs the whole document to parse,
-/// at least one member, and every member to carry a completion code (200, 201
-/// or 204; 202 is not completion, 206 and an inner 207 prove nothing, a 1xx is
-/// no final outcome). Everything else - truncation, malformed XML or text after
-/// the root, an empty multistatus, an unreadable status - is `Unreadable`: the
-/// server answered, but not with an outcome.
-///
-/// The href is required but not matched against the source or destination:
-/// the MOVE names one resource, and matching would have to normalise relative
-/// and absolute forms, percent-encoding and redirect rebasing, turning honest
-/// answers into probes. A server reporting an unrelated member is trusted to
-/// be reporting this MOVE.
-fn move_multistatus_verdict(body: &str) -> MoveVerdict {
+/// Each member must be a direct child of the root with an href and exactly
+/// one response-level status. A well-shaped refusal (300 to 599) counts
+/// even before a malformed tail. Completion requires a well-formed document
+/// with at least one member and a terminal success (200, 201 or 204) for
+/// each member. The request identifies the operation, so hrefs need no
+/// source or destination matching.
+fn mutation_multistatus_verdict(body: &str) -> MutationVerdict {
+    read_mutation_multistatus(body, false)
+}
+
+fn read_mutation_multistatus(body: &str, single_target: bool) -> MutationVerdict {
     use crate::multistatus::{MultiStatusSink, PropSet, ResponseParts};
     use crate::xml::{DAV_NAMESPACE, XmlName};
     #[derive(Default)]
@@ -1224,6 +1304,11 @@ fn move_multistatus_verdict(body: &str) -> MoveVerdict {
         }
         fn finish_response(&mut self, parts: &ResponseParts<NoProps>) {
             self.members += 1;
+            if parts.response_status_has_child() {
+                self.malformed
+                    .get_or_insert("a member status with child markup");
+                return;
+            }
             if parts.response_status_count() != 1 {
                 self.malformed
                     .get_or_insert("a member without exactly one status");
@@ -1252,26 +1337,29 @@ fn move_multistatus_verdict(body: &str) -> MoveVerdict {
     let mut reader = Reader::default();
     let parsed = crate::multistatus::parse_multistatus(body, &mut reader);
     if let Some(why) = reader.malformed {
-        return MoveVerdict::Unreadable(why);
+        return MutationVerdict::Unreadable(why);
+    }
+    // A PUT writes one resource. Multiple member outcomes cannot establish
+    // what happened to that resource, even if some members report refusal.
+    if single_target && (parsed.is_err() || reader.members != 1) {
+        return MutationVerdict::Unreadable("expected a complete document with one PUT member");
     }
     if let Some(status) = reader
         .failure
         .and_then(|code| StatusCode::from_u16(code).ok())
     {
-        return MoveVerdict::Failed(status);
+        return MutationVerdict::Failed(status);
     }
-    // The shared parser accepts character data after the root closes; a body
-    // that does not end at a closing tag is not a whole document here.
-    if parsed.is_err() || !body.trim_end().ends_with('>') {
-        return MoveVerdict::Unreadable("a malformed or truncated body");
+    if parsed.is_err() {
+        return MutationVerdict::Unreadable("a malformed or truncated body");
     }
     if let Some(why) = reader.incomplete {
-        return MoveVerdict::Unreadable(why);
+        return MutationVerdict::Unreadable(why);
     }
     if reader.members == 0 {
-        return MoveVerdict::Unreadable("no member");
+        return MutationVerdict::Unreadable("no member");
     }
-    MoveVerdict::Moved
+    MutationVerdict::Completed
 }
 
 /// Re-express `destination` against the URL the source was redirected to.
@@ -1847,10 +1935,18 @@ mod tests {
             "not xml at all".to_string(),
             document(String::new()),
             document(member("garbage")),
+            document(member("bad<d:x/>HTTP/1.1 204 No Content")),
+            document(member("bad<d:x></d:x>HTTP/1.1 423 Locked")),
+            document(format!(
+                "{}{}",
+                member("HTTP/1.1 423 Locked"),
+                member("bad<d:x/>HTTP/1.1 204 No Content")
+            )),
             document("<d:response><d:href>/cal/a/one.ics</d:href><d:status/></d:response>".to_string()),
             document(member("HTTP/1.1 202 Accepted")),
             document(member("HTTP/1.1 207 Multi-Status")),
             document("<d:response><d:status>HTTP/1.1 201 Created</d:status></d:response>".to_string()),
+            document("<d:response><d:href>/intended<d:x/>/other</d:href><d:status>HTTP/1.1 201 Created</d:status></d:response>".to_string()),
             // A garbled response status beside a failed propstat: the
             // propstat describes a property, not the move.
             document("<d:response><d:href>/cal/a/one.ics</d:href><d:status>garbage</d:status><d:propstat><d:prop/><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>".to_string()),
@@ -1895,16 +1991,16 @@ mod tests {
         }
         // A refusal closed before a malformed tail still refuses.
         assert_eq!(
-            move_multistatus_verdict(&format!(
+            mutation_multistatus_verdict(&format!(
                 r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">{}<d:resp"#,
                 member("HTTP/1.1 423 Locked")
             )),
-            MoveVerdict::Failed(StatusCode::LOCKED)
+            MutationVerdict::Failed(StatusCode::LOCKED)
         );
         for code in ["200 OK", "201 Created", "204 No Content"] {
             assert_eq!(
-                move_multistatus_verdict(&document(member(&format!("HTTP/1.1 {code}")))),
-                MoveVerdict::Moved,
+                mutation_multistatus_verdict(&document(member(&format!("HTTP/1.1 {code}")))),
+                MutationVerdict::Completed,
                 "{code}"
             );
         }
@@ -2150,6 +2246,115 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{label}: {error:?}"));
             assert_eq!(transcripts(&script).len(), requests, "{label}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_put_answered_207_checks_the_write_outcome() {
+        let member = |status: &str| {
+            format!(
+                "<d:response><d:href>/item.ics</d:href><d:status>{status}</d:status></d:response>"
+            )
+        };
+        let response = |members: &str| {
+            replay_dav_response(
+                StatusCode::MULTI_STATUS,
+                &format!(r#"<d:multistatus xmlns:d="DAV:">{members}</d:multistatus>"#),
+            )
+        };
+        let completed = member("HTTP/1.1 201 Created");
+        let refused = member("HTTP/1.1 423 Locked");
+        let script = dav_script([
+            response(&refused),
+            response(&completed),
+            response(""),
+            response(&format!("{completed}{refused}")),
+            response(&member("bad<d:x/>HTTP/1.1 204 No Content")),
+            dav_dropped_after_send(),
+            response(&refused),
+        ]);
+        let dispatch = scripted_dispatch(scripted_dav_net(&script));
+        let put = |operation, replay| {
+            dispatch.send_put_request(
+                DavRequest::new(Method::PUT, format!("{BASE}/item.ics")).replay(replay),
+                operation,
+            )
+        };
+        let never = bifrost_net::ReplayPolicy::Never;
+        let error = put(AccountOperation::EventUpdate, never)
+            .await
+            .expect_err("a refused member prevents the write");
+        assert_eq!(error.diagnostics().status, Some(423));
+        let evidence = put(AccountOperation::EventCreate, never)
+            .await
+            .expect("a completed member confirms the write");
+        assert_eq!(evidence.response.url.as_str(), format!("{BASE}/item.ics"));
+        for (operation, replay) in [
+            (AccountOperation::EventCreate, never),
+            (AccountOperation::EventUpdate, never),
+            (AccountOperation::EventUpdate, never),
+            (
+                AccountOperation::ContactUpdate,
+                bifrost_net::ReplayPolicy::IdempotentUnlessConditional,
+            ),
+        ] {
+            let error = put(operation, replay)
+                .await
+                .expect_err("the PUT outcome is uncertain");
+            assert!(acknowledged(&error));
+            assert!(reconciles(&error));
+        }
+        assert_eq!(transcripts(&script).len(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_delete_answered_207_checks_member_outcomes() {
+        let member = |status: &str| {
+            format!(
+                "<d:response><d:href>/item.ics</d:href><d:status>HTTP/1.1 {status}</d:status></d:response>"
+            )
+        };
+        let response = |members: &str, tail: &str| {
+            replay_dav_response(
+                StatusCode::MULTI_STATUS,
+                &format!(r#"<d:multistatus xmlns:d="DAV:">{members}</d:multistatus>{tail}"#),
+            )
+        };
+        let completed = member("204 No Content");
+        let refused = member("423 Locked");
+        let script = dav_script([
+            response(&format!("{completed}{refused}"), ""),
+            response(&completed, ""),
+            response(&completed, "garbage>"),
+            response("", ""),
+            response(&member("404 Not Found"), ""),
+            dav_dropped_after_send(),
+            response(&refused, ""),
+            response(&refused, ""),
+        ]);
+        let dispatch = scripted_dispatch(scripted_dav_net(&script));
+        let url = format!("{BASE}/item.ics");
+        let delete = || dispatch.delete_resource(&url, AccountOperation::EventDelete);
+        let error = delete()
+            .await
+            .expect_err("a refused member prevents deletion");
+        assert_eq!(error.diagnostics().status, Some(423));
+        delete()
+            .await
+            .expect("a completed member confirms deletion");
+        for _ in 0..4 {
+            let error = delete().await.expect_err("the DELETE outcome is uncertain");
+            assert!(acknowledged(&error));
+            assert!(reconciles(&error));
+        }
+        let conditional = DavRequest::new(Method::DELETE, &url)
+            .header("If-Match", r#""v1""#)
+            .replay(bifrost_net::ReplayPolicy::Never);
+        let error = dispatch
+            .send_item_status_request(conditional, AccountOperation::EventDelete)
+            .await
+            .expect_err("a conditional DELETE also reads member refusals");
+        assert_eq!(error.diagnostics().status, Some(423));
+        assert_eq!(transcripts(&script).len(), 8);
     }
 
     fn replay_dav_response(status: StatusCode, body: &str) -> Canned {

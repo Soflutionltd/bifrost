@@ -387,7 +387,8 @@ its scope and action.
   the only one whose provider exposes no per-occurrence resource: Graph syncs
   through `calendarView`, whose occurrences carry genuine Graph ids; JMAP keeps
   overrides inside the master object, projects each edited one under the same
-  `{native}#{key}` id shape, and refuses writes to that id before I/O; Google's `{calendar}::{event}` ids wrap the provider's own instance
+  `{native}#{key}` id shape, and writes one through its `recurrenceOverrides`
+  entry on the master (a delete excludes the key); Google's `{calendar}::{event}` ids wrap the provider's own instance
   ids. None can inherit this shape, so fixing it here buys them nothing.
 
   A nested component this projection does not model - a vendor X-component, a
@@ -1706,9 +1707,8 @@ identities across this representation change. `DavHref::key` uses the existing
 identity, rather than changing the saved spelling to a comparison key.
 
 `status_error` and `parse_error` stamp an `Attempt(Acknowledged)`. Every status
-the ladder classifies is one the server sent - on the response line, or as the
-member status of a 207 whose every response failed - and a body can fail to
-parse only because the server answered one. It is the same transmission
+the ladder classifies comes from the response line or a member status in a
+207. A parse failure also means the server answered. It is the same transmission
 evidence `bifrost-net` stamps on the status-bearing failures it classifies
 itself. On the status ladder it moves no recovery class (`derive` treats an
 acknowledged attempt like an unsent one on every kind that ladder mints); its
@@ -1825,6 +1825,23 @@ retry is a new request with no history of the earlier one, so its 404 is
 in both crates and `a_delete_replays_and_reads_a_gone_target_as_success` in
 dav-core.
 
+Both DAV clients inspect the body of a DELETE answered with 207 Multi-Status,
+including conditional deletes and relocation cleanup. A readable member
+refusal supplies the error status when the attempt history confirms it.
+An unreadable outcome requires `Reconcile(CheckTarget)`. This includes a
+member 404 or 410 and a refusal after a possibly committed attempt. Success
+requires a complete document with at least one member and a completion status
+for each. Users can then distinguish a confirmed deletion from an item the
+server may have left in place.
+
+Both DAV clients inspect a PUT answered with 207 Multi-Status. A complete
+document with one member and a response-level 200, 201 or 204 confirms the
+write. A final member refusal supplies the error status if the attempt
+history rules out an earlier commit. Multiple members, an unreadable outcome
+or a refusal after a possible commit require reconciliation. Read back the
+target before retrying so an uncertain create or scheduling update cannot
+trigger another write blindly.
+
 The declaration gates wire replay on transport drops and ambiguous retryable
 statuses. Net also narrows classification on possible-commit failures.
 `dispatch_once` stamps all wire failures of an unreplayable request as well,
@@ -1886,6 +1903,20 @@ defects lived in those hand-mirrored lines. It is now
 `bifrost_dav_core::ResponseParts<P: PropSet>`, driven by
 `parse_multistatus(xml, &mut sink)` against a `MultiStatusSink`.
 
+The parser rejects character data outside the root except literal XML
+whitespace. It accepts comments and processing instructions in the epilog.
+A malformed listing cannot become an authoritative sync frontier.
+
+The three shared DAV XML readers decode predefined entities and numeric
+character references into property and href values. Unknown or malformed
+references fail the parse so the client cannot use a corrupted resource URL
+or sync token. A DAV status or href with child elements is unreadable.
+An unreadable propstat status refuses its staged properties, so an
+unconfirmed value cannot advance sync or direct discovery. Readers discard
+unreadable hrefs so a listing or discovery cannot target a URL taken from
+partial text. A mutation member with an unreadable href requires
+reconciliation.
+
 `ResponseParts<P>` owns everything that is not a property name: whether a
 `<response>` is open, the `<href>`, the response-level `<status>`, which
 propstats succeeded and which failed with what code, the staged-versus-committed
@@ -1895,14 +1926,7 @@ rules are where every one of the drift defects lived:
 - `staged_mut` / `marker_mut` plus `commit_propstat` - a property is read into
   the STAGED bag and promoted only when its own propstat answered 2xx. An absent
   status is success; a status that is PRESENT and unparseable is a refusal.
-  An empty-element `<status/>` inside a propstat counts as PRESENT. It never
-  reaches the `End` arm that reads status text, so left to the sink it looked
-  ABSENT and committed the propstat as a success - the exact inverse of the
-  rule, and enough to publish properties the server had refused.
-  `parse_multistatus`, `extract_href_properties` and
-  `parse_collection_property` each refuse the propstat on it. An empty
-  `<status/>` directly under `<response>` is unchanged: it leaves the
-  response-level status unset and the propstat ladder decides the member.
+  An empty `<status/>` counts as present and unreadable in either position.
 - `entry_href` / `failed_href` - a response whose ONLY propstat failed is a
   failed href, not an entry; a response with NO propstat at all commits as an
   entry, because dropping a resource the server named out of both lanes makes

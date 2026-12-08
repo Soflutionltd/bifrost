@@ -409,10 +409,7 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             response,
             earlier_may_have_committed,
             ..
-        } = self
-            .dispatch
-            .send_evidenced_request(request, operation)
-            .await?;
+        } = self.dispatch.send_put_request(request, operation).await?;
         if response.status.is_success() {
             Ok((
                 response.url.as_str().to_owned(),
@@ -484,7 +481,7 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             ..
         } = self
             .dispatch
-            .send_evidenced_request(request, operation)
+            .send_delete_request(request, operation)
             .await?;
         if crate::delete_target_already_gone(response.status) {
             return Ok(if earlier_may_have_committed {

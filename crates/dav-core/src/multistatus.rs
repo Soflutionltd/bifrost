@@ -29,13 +29,30 @@
 //!   it out of both lanes makes the snapshot diff destroy a resource that
 //!   exists.
 
-use bifrost_net::{status_line_code, status_line_is_success};
-use quick_xml::events::Event;
+use bifrost_net::status_line_code;
+use quick_xml::events::{BytesRef, Event};
 use quick_xml::reader::NsReader;
 
 use crate::xml::{
     DAV_NAMESPACE, XmlName, property_namespace, push_text, resolved_xml_name, trimmed,
 };
+
+// quick-xml emits references independently of text and CDATA. Decode each
+// reference once and fail on unknown entities instead of corrupting a value.
+fn push_reference(text: &mut String, reference: &BytesRef<'_>) -> Result<(), MultistatusError> {
+    if let Some(character) = reference
+        .resolve_char_ref()
+        .map_err(MultistatusError::Xml)?
+    {
+        text.push(character);
+    } else {
+        let name = reference.as_ref();
+        let value = quick_xml::escape::resolve_predefined_entity(name)
+            .ok_or_else(|| MultistatusError::Text(format!("unknown XML entity: {name}")))?;
+        text.push_str(value);
+    }
+    Ok(())
+}
 
 /// XML syntax and escaped-text failures remain distinguishable until mapping
 /// into the account error contract at the protocol boundary.
@@ -193,8 +210,13 @@ enum MemberStatus {
 }
 
 impl MemberStatus {
-    fn parse(line: &str) -> Self {
-        status_line_code(line)
+    fn parse_text(text: &str, has_child: bool) -> Self {
+        // A child resets the buffer. A trailing status line cannot confirm
+        // the resource outcome or authorize properties for sync.
+        if has_child {
+            return Self::Unreadable;
+        }
+        status_line_code(text)
             .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
             .map_or(Self::Unreadable, Self::Http)
     }
@@ -224,6 +246,7 @@ pub struct ResponseParts<P> {
     /// empty ones included. More than one makes `response_status` the last
     /// of several, which a reader that needs one verdict must not trust.
     response_status_count: usize,
+    response_status_has_child: bool,
     /// Status codes of every non-2xx propstat in this response, in document
     /// order. Drives failure classification.
     failed_statuses: Vec<u16>,
@@ -342,6 +365,10 @@ impl<P: PropSet> ResponseParts<P> {
     /// How many response-level `<status>` elements the response carried.
     pub fn response_status_count(&self) -> usize {
         self.response_status_count
+    }
+
+    pub(crate) fn response_status_has_child(&self) -> bool {
+        self.response_status_has_child
     }
 
     /// The status a `sync-collection` member should report.
@@ -541,6 +568,54 @@ pub trait MultiStatusSink {
     fn finish_response(&mut self, parts: &ResponseParts<Self::Props>);
 }
 
+/// Keep markup inside DAV scalar elements out of the surrounding state
+/// machine. Decode character events as usual so invalid references still fail.
+#[derive(Default)]
+struct ScalarElement {
+    depth: Option<usize>,
+}
+
+impl ScalarElement {
+    fn skip_markup(
+        &mut self,
+        event: &Event<'_>,
+        name: Option<&XmlName>,
+        stack: &mut Vec<XmlName>,
+        text_depth: &mut usize,
+        text: &mut String,
+    ) -> bool {
+        let depth = stack.len();
+        if self.depth.is_some() {
+            match event {
+                Event::Start(_) => {
+                    stack.push(name.expect("start event has a resolved name").clone());
+                    *text_depth = depth + 1;
+                }
+                Event::Empty(_) => *text_depth = depth + 1,
+                Event::End(_) if self.depth == Some(depth) => {
+                    self.depth = None;
+                    return false;
+                }
+                Event::End(_) => {
+                    stack.pop();
+                    *text_depth = depth;
+                }
+                _ => return false,
+            }
+            text.clear();
+            return true;
+        }
+        if matches!(event, Event::Start(_))
+            && name.is_some_and(|name| {
+                name.is(DAV_NAMESPACE, "href") || name.is(DAV_NAMESPACE, "status")
+            })
+        {
+            self.depth = Some(depth + 1);
+        }
+        false
+    }
+}
+
 /// Drive a 207 Multi-Status document through `sink`.
 ///
 /// `Err` is reserved for a malformed document. A well-formed body whose
@@ -554,12 +629,31 @@ pub fn parse_multistatus<S: MultiStatusSink>(
     let mut parts: ResponseParts<S::Props> = ResponseParts::default();
     let mut stack: Vec<XmlName> = Vec::new();
     let mut text = String::new();
+    let mut text_depth = 0;
+    let mut scalar = ScalarElement::default();
     let mut saw_root = false;
 
     loop {
         let (resolved, event) = reader
             .read_resolved_event()
             .map_err(MultistatusError::Xml)?;
+        if stack.is_empty() {
+            // Only XML whitespace can occur as character data outside the
+            // root. A malformed listing cannot establish a sync frontier.
+            let outside_text = match &event {
+                Event::Text(value) => !value
+                    .as_ref()
+                    .chars()
+                    .all(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n')),
+                Event::CData(_) | Event::GeneralRef(_) => true,
+                _ => false,
+            };
+            if outside_text {
+                return Err(MultistatusError::Document(
+                    "character data outside the DAV multistatus root",
+                ));
+            }
+        }
         let name = match &event {
             Event::Start(element) | Event::Empty(element) => {
                 Some(resolved_xml_name(resolved, element.name().as_ref()))
@@ -579,6 +673,15 @@ pub fn parse_multistatus<S: MultiStatusSink>(
             }
             saw_root = true;
         }
+        if scalar.skip_markup(
+            &event,
+            name.as_ref(),
+            &mut stack,
+            &mut text_depth,
+            &mut text,
+        ) {
+            continue;
+        }
         match event {
             Event::Start(_) => {
                 let name = name.as_ref().expect("element event has a resolved name");
@@ -592,6 +695,7 @@ pub fn parse_multistatus<S: MultiStatusSink>(
                     sink.element(name, &stack, &mut parts);
                 }
                 stack.push(name.clone());
+                text_depth = stack.len();
                 text.clear();
             }
             Event::Empty(_) => {
@@ -639,29 +743,33 @@ pub fn parse_multistatus<S: MultiStatusSink>(
                 // calendar-data, address-data); the structured ones
                 // (`resourcetype`, `privilege`, home sets) are read through
                 // `element` and hrefs, never through accumulated text.
+                text_depth = stack.len() + 1;
                 text.clear();
             }
             Event::Text(value) => {
                 push_text(&mut text, value.as_ref()).map_err(MultistatusError::Text)?;
             }
             Event::CData(value) => text.push_str(&value),
+            Event::GeneralRef(reference) => push_reference(&mut text, &reference)?,
             Event::End(_) => {
                 let name = name.as_ref().expect("element event has a resolved name");
                 let parent = stack.iter().rev().nth(1);
+                let has_child = text_depth != stack.len();
                 if parts.in_response() {
                     if parent.is_some_and(|parent| parent.is(DAV_NAMESPACE, "response"))
                         && name.is(DAV_NAMESPACE, "href")
                     {
-                        parts.href = trimmed(&text);
+                        parts.href = href_text(&text, has_child);
                     } else if parent.is_some_and(|parent| parent.is(DAV_NAMESPACE, "response"))
                         && name.is(DAV_NAMESPACE, "status")
                     {
-                        parts.response_status = Some(MemberStatus::parse(&text));
+                        parts.response_status_has_child |= has_child;
+                        parts.response_status = Some(MemberStatus::parse_text(&text, has_child));
                         parts.response_status_count += 1;
                     } else if parent.is_some_and(|parent| parent.is(DAV_NAMESPACE, "propstat"))
                         && name.is(DAV_NAMESPACE, "status")
                     {
-                        parts.staged_status = Some(MemberStatus::parse(&text));
+                        parts.staged_status = Some(MemberStatus::parse_text(&text, has_child));
                     } else {
                         sink.property(parent, name, &text, &mut parts);
                     }
@@ -675,6 +783,7 @@ pub fn parse_multistatus<S: MultiStatusSink>(
                     parts.end_response();
                     sink.finish_response(&parts);
                 }
+                text_depth = stack.len();
                 stack.pop();
                 text.clear();
             }
@@ -689,6 +798,14 @@ pub fn parse_multistatus<S: MultiStatusSink>(
         ));
     }
     Ok(())
+}
+
+fn href_text(text: &str, has_child: bool) -> Option<String> {
+    // A text suffix is not the resource URL the server named.
+    if has_child {
+        return None;
+    }
+    trimmed(text)
 }
 
 /// Extract every `<href>` nested inside `property_name`, honouring propstat
@@ -718,6 +835,8 @@ pub fn extract_href_properties_in_namespace(
     let mut reader = NsReader::from_str(xml);
     let mut stack: Vec<XmlName> = Vec::new();
     let mut text = String::new();
+    let mut text_depth = 0;
+    let mut scalar = ScalarElement::default();
     let mut hrefs = Vec::new();
     let mut propstat_hrefs = Vec::new();
     let mut propstat_success = None;
@@ -733,9 +852,19 @@ pub fn extract_href_properties_in_namespace(
             Event::End(element) => Some(resolved_xml_name(resolved, element.name().as_ref())),
             _ => None,
         };
+        if scalar.skip_markup(
+            &event,
+            name.as_ref(),
+            &mut stack,
+            &mut text_depth,
+            &mut text,
+        ) {
+            continue;
+        }
         match event {
             Event::Start(_) => {
                 stack.push(name.expect("element event has a resolved name"));
+                text_depth = stack.len();
                 text.clear();
             }
             // An empty `<status/>` is present and unparseable, so it refuses
@@ -751,24 +880,21 @@ pub fn extract_href_properties_in_namespace(
                 {
                     propstat_success = Some(false);
                 }
-                // Same reset the `Start` arm does. An empty child element opens
-                // and closes a nested element, so text accumulated before it
-                // belongs to that child's parent and not to the property being
-                // read - without this, `<href>abc<x/>def</href>` reads `abcdef`
-                // where the paired spelling of the same child reads `def`.
+                text_depth = stack.len() + 1;
                 text.clear();
             }
             Event::Text(value) => {
                 push_text(&mut text, value.as_ref()).map_err(MultistatusError::Text)?;
             }
             Event::CData(value) => text.push_str(&value),
+            Event::GeneralRef(reference) => push_reference(&mut text, &reference)?,
             Event::End(_) => {
                 let name = name.as_ref().expect("element event has a resolved name");
                 if name.is(DAV_NAMESPACE, "href")
                     && stack
                         .iter()
                         .any(|tag| tag.is(target_namespace, property_name))
-                    && let Some(href) = trimmed(&text)
+                    && let Some(href) = href_text(&text, text_depth != stack.len())
                 {
                     if stack.iter().any(|tag| tag.is(DAV_NAMESPACE, "propstat")) {
                         propstat_hrefs.push(href);
@@ -781,9 +907,7 @@ pub fn extract_href_properties_in_namespace(
                     && parent.is_some_and(|parent| parent.is(DAV_NAMESPACE, "propstat"))
                 {
                     propstat_success = Some(
-                        trimmed(&text)
-                            .as_deref()
-                            .is_some_and(status_line_is_success),
+                        MemberStatus::parse_text(&text, text_depth != stack.len()).is_success(),
                     );
                 }
                 if name.is(DAV_NAMESPACE, "propstat") {
@@ -794,6 +918,7 @@ pub fn extract_href_properties_in_namespace(
                     }
                     propstat_success = None;
                 }
+                text_depth = stack.len();
                 stack.pop();
                 text.clear();
             }
@@ -855,6 +980,8 @@ pub fn parse_collection_property_in_namespace(
     let mut reader = NsReader::from_str(xml);
     let mut stack: Vec<XmlName> = Vec::new();
     let mut text = String::new();
+    let mut text_depth = 0;
+    let mut scalar = ScalarElement::default();
     let mut staged = None;
     let mut staged_success = None;
     let mut committed = None;
@@ -871,6 +998,15 @@ pub fn parse_collection_property_in_namespace(
             Event::End(element) => Some(resolved_xml_name(resolved, element.name().as_ref())),
             _ => None,
         };
+        if scalar.skip_markup(
+            &event,
+            name.as_ref(),
+            &mut stack,
+            &mut text_depth,
+            &mut text,
+        ) {
+            continue;
+        }
         match event {
             Event::Start(_) => {
                 let name = name.as_ref().expect("element event has a resolved name");
@@ -879,6 +1015,7 @@ pub fn parse_collection_property_in_namespace(
                     staged_success = None;
                 }
                 stack.push(name.clone());
+                text_depth = stack.len();
                 text.clear();
             }
             // Same rule as the driver: an empty `<status/>` is a present,
@@ -893,15 +1030,14 @@ pub fn parse_collection_property_in_namespace(
                 {
                     staged_success = Some(false);
                 }
-                // Same reset the `Start` arm does; see `extract_href_properties`
-                // for why an empty child element must not leave its parent's
-                // text glued to the text that follows it.
+                text_depth = stack.len() + 1;
                 text.clear();
             }
             Event::Text(value) => {
                 push_text(&mut text, value.as_ref()).map_err(MultistatusError::Text)?;
             }
             Event::CData(value) => text.push_str(&value),
+            Event::GeneralRef(reference) => push_reference(&mut text, &reference)?,
             Event::End(_) => {
                 let name = name.as_ref().expect("element event has a resolved name");
                 let parent = stack.iter().rev().nth(1);
@@ -912,7 +1048,9 @@ pub fn parse_collection_property_in_namespace(
                 } else if parent.is_some_and(|parent| parent.is(DAV_NAMESPACE, "propstat"))
                     && name.is(DAV_NAMESPACE, "status")
                 {
-                    staged_success = Some(status_line_is_success(&text));
+                    staged_success = Some(
+                        MemberStatus::parse_text(&text, text_depth != stack.len()).is_success(),
+                    );
                 }
                 if name.is(DAV_NAMESPACE, "propstat") {
                     if staged_success.unwrap_or(true)
@@ -923,6 +1061,7 @@ pub fn parse_collection_property_in_namespace(
                     staged = None;
                     staged_success = None;
                 }
+                text_depth = stack.len();
                 stack.pop();
                 text.clear();
             }
@@ -964,6 +1103,58 @@ mod tests {
         fn resource_data(&self) -> Option<&str> {
             self.data.as_deref()
         }
+    }
+
+    #[test]
+    fn xml_readers_preserve_entity_references_in_values() {
+        let document = |reference: &str| {
+            format!(
+                r#"<D:multistatus xmlns:D="DAV:"><D:response>
+                    <D:href>/item?a=1{reference}b=2</D:href>
+                    <D:propstat><D:prop>
+                        <D:owner><D:href>/owner?a=1{reference}b=2</D:href></D:owner>
+                        <D:data>one{reference}two&#33;&#x21;<![CDATA[&amp;]]></D:data>
+                    </D:prop></D:propstat>
+                </D:response></D:multistatus>"#
+            )
+        };
+        let xml = document("&amp;");
+        let sink = run(&xml);
+        assert_eq!(
+            sink.fetched,
+            [("/item?a=1&b=2".into(), "one&two!!&amp;".into())]
+        );
+        assert_eq!(
+            extract_href_properties(&xml, "owner").unwrap(),
+            ["/owner?a=1&b=2"]
+        );
+        assert_eq!(
+            parse_collection_property(&xml, "data").unwrap().as_deref(),
+            Some("one&two!!&amp;")
+        );
+        for reference in ["&unknown;", "&#x110000;"] {
+            let xml = document(reference);
+            assert!(parse_multistatus(&xml, &mut MemberSink::default()).is_err());
+            assert!(extract_href_properties(&xml, "owner").is_err());
+            assert!(parse_collection_property(&xml, "data").is_err());
+        }
+    }
+
+    #[test]
+    fn multistatus_rejects_character_data_outside_the_root() {
+        let root = r#"<D:multistatus xmlns:D="DAV:"></D:multistatus>"#;
+        for tail in ["garbage", "garbage>", "<![CDATA[ ]]>", "&#32;", "\u{a0}"] {
+            let xml = format!("{root}{tail}");
+            assert!(
+                matches!(
+                    parse_multistatus(&xml, &mut MemberSink::default()),
+                    Err(MultistatusError::Document(_))
+                ),
+                "{xml}"
+            );
+        }
+        let xml = format!(" \t{root}\r\n<!-- comment --><?trail ok?>");
+        parse_multistatus(&xml, &mut MemberSink::default()).expect("valid XML epilog");
     }
 
     #[test]
@@ -1591,24 +1782,61 @@ mod tests {
         );
     }
 
-    /// The same reset, in the two functions that keep their own accumulator.
-    ///
-    /// `parse_multistatus` is pinned above; these two were the sibling arms
-    /// that had the identical hole, which is the drift shape a fix to one
-    /// reader and not its neighbours leaves behind.
     #[test]
-    fn an_empty_child_element_resets_the_text_of_the_standalone_readers() {
-        let href = r#"<D:multistatus xmlns:D="DAV:"><D:response>
-          <D:propstat><D:prop><D:owner><D:href>/p/<D:x/>real</D:href></D:owner></D:prop>
-          <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
-          </D:response></D:multistatus>"#;
+    fn propstat_status_with_child_markup_refuses_properties() {
+        for child in [
+            "<D:x/>",
+            "<D:x></D:x>",
+            "<D:propstat><D:status>200 OK</D:status></D:propstat>",
+        ] {
+            let xml = format!(
+                r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/item</D:href>
+                <D:propstat><D:prop><D:data>body</D:data><D:sync-token>stale</D:sync-token>
+                <D:owner><D:href>/owner</D:href></D:owner></D:prop>
+                <D:status>bad{child}HTTP/1.1 200 OK</D:status></D:propstat>
+                </D:response></D:multistatus>"#
+            );
+            let sink = run(&xml);
+            assert!(sink.fetched.is_empty());
+            assert_eq!(sink.failed_hrefs, ["/item"]);
+            assert!(
+                extract_href_properties(&xml, "owner")
+                    .expect("valid XML")
+                    .is_empty()
+            );
+            assert_eq!(
+                parse_collection_property(&xml, "sync-token").expect("valid XML"),
+                None
+            );
+        }
+    }
 
-        assert_eq!(
-            extract_href_properties_in_namespace(href, DAV_NAMESPACE, "owner").expect("valid XML"),
-            vec!["real".to_string()],
-            "the empty child resets the accumulator, as a non-empty one does"
-        );
+    #[test]
+    fn href_with_child_markup_cannot_name_a_resource() {
+        for child in [
+            "<D:x/>",
+            "<D:x></D:x>",
+            "<D:href>/nested</D:href>",
+            "<D:response><D:href>/nested</D:href></D:response>",
+        ] {
+            let xml = format!(
+                r#"<D:multistatus xmlns:D="DAV:"><D:response>
+                <D:href>/intended{child}/other</D:href>
+                <D:propstat><D:prop><D:owner><D:href>/intended{child}/other</D:href>
+                <D:href>/valid</D:href></D:owner></D:prop></D:propstat>
+                </D:response></D:multistatus>"#
+            );
+            let sink = run(&xml);
+            assert!(sink.entries.is_empty());
+            assert_eq!(
+                extract_href_properties(&xml, "owner").expect("valid XML"),
+                ["/valid"]
+            );
+        }
+    }
 
+    #[test]
+    fn an_empty_child_element_resets_collection_property_text() {
         let ctag = r#"<D:multistatus xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/">
           <D:response><D:href>/c/</D:href>
           <D:propstat><D:prop><CS:getctag>stale<D:x/>fresh</CS:getctag></D:prop>
@@ -1622,8 +1850,7 @@ mod tests {
                 "getctag"
             )
             .expect("valid XML"),
-            Some("fresh".to_string()),
-            "and the collection reader agrees with both of its siblings"
+            Some("fresh".to_string())
         );
     }
 
