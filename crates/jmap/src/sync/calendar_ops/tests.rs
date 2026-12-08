@@ -849,15 +849,28 @@ fn create_and_patch_refuse_unparseable_times() {
 
 #[test]
 fn week_durations_preserve_timed_and_all_day_event_ends() {
-    for (start, all_day, expected) in [
-        ("2026-06-02T12:00:00", false, "2026-06-09T12:00:00"),
-        ("2026-06-02T00:00:00", true, "2026-06-09"),
+    for (start, duration, all_day, expected) in [
+        ("2026-06-02T12:00:00", "P1W", false, "2026-06-09T12:00:00"),
+        ("2026-06-02T00:00:00", "P1W1D", true, "2026-06-10"),
+        (
+            "2026-06-02T12:00:00",
+            "P1WT1H",
+            false,
+            "2026-06-09T13:00:00",
+        ),
+        (
+            "2026-03-01T12:00:00",
+            "P1W1DT1H",
+            false,
+            "2026-03-09T13:00:00",
+        ),
     ] {
         let event = JmapCalendarEvent {
             properties: serde_json::from_value(json!({
                 "id": "weekly",
                 "start": start,
-                "duration": "P1W",
+                "duration": duration,
+                "timeZone": "America/New_York",
                 "showWithoutTime": all_day
             }))
             .expect("event properties"),

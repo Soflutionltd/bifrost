@@ -84,8 +84,8 @@ impl LocalDateTime {
     }
 }
 
-/// Unsigned duration in RFC 8984: ordered days and time units, or weeks
-/// alone. Seconds can carry up to nine fractional decimal places.
+/// Unsigned duration with ordered weeks, days and time units.
+/// Seconds can carry up to nine fractional decimal places.
 fn duration_nanos(value: &str) -> Option<u128> {
     let (days, time) = duration_parts(value)?;
     days.checked_mul(86_400_000_000_000)?.checked_add(time)
@@ -122,7 +122,7 @@ fn duration_parts(value: &str) -> Option<(u128, u128)> {
         rest = &rest[end + 1..];
         let (next, multiplier) = match (unit, in_time) {
             (b'W', false) | (b'D', false) => {
-                if unit == b'W' && !(fields == 0 && rest.is_empty()) || number.contains('.') {
+                if number.contains('.') {
                     return None;
                 }
                 let next = if unit == b'W' { 1 } else { 2 };
@@ -131,7 +131,10 @@ fn duration_parts(value: &str) -> Option<(u128, u128)> {
                 }
                 rank = next;
                 let count = number.parse::<u128>().ok()?;
-                days = count.checked_mul(if unit == b'W' { 7 } else { 1 })?;
+                // RFC 8984 permits weeks followed by days and/or time.
+                // Keep the calendar units together for zoned event ends.
+                let nominal_days = count.checked_mul(if unit == b'W' { 7 } else { 1 })?;
+                days = days.checked_add(nominal_days)?;
                 fields += 1;
                 continue;
             }
@@ -210,11 +213,12 @@ mod tests {
         assert!("2026-06-02T12:00:00Z".parse::<UtcDateTime>().is_ok());
         assert!("2026-06-02T12:00:00".parse::<UtcDateTime>().is_err());
         for value in [
-            "P", "PT", "PT1H2H", "PT1M1H", "P1W1D", "PT1D", "P1DT", "PT.5S", "PT1.S",
+            "P", "PT", "PT1H2H", "PT1M1H", "P1W2W", "P1D1W", "P1W1D2D", "P1.5W", "PT1D", "P1DT",
+            "PT.5S", "PT1.S",
         ] {
             assert!(value.parse::<Duration>().is_err(), "{value}");
         }
-        for value in ["PT0S", "P1D", "P2W", "P1DT2H3M4.123S"] {
+        for value in ["PT0S", "P1D", "P2W", "P1W1D", "P1WT1H", "P1W1DT2H3M4.123S"] {
             assert!(value.parse::<Duration>().is_ok(), "{value}");
         }
     }
