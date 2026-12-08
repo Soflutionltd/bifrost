@@ -687,6 +687,15 @@ fn classify(error: &Error, ctx: &ImapErrorContext) -> Translation {
                 },
             })
         }
+        Error::Provider(kind @ crate::error::ProviderFailure::MessageViewChanged) => {
+            Translation::new(PrimaryCause::Protocol {
+                kind: ProtocolErrorKind::ContractViolation,
+                wire: WireCause::MalformedResponse {
+                    protocol: ctx.protocol,
+                    detail: Some(DiagnosticText::support_only(kind.to_string())),
+                },
+            })
+        }
         // Same recovery class as `Protocol` (`ProviderContractViolation`);
         // the kind only records that the server omitted something mandatory.
         Error::Provider(crate::error::ProviderFailure::Missing(msg)) => {

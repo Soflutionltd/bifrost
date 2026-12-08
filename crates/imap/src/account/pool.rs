@@ -10,7 +10,7 @@ use tracing::Instrument;
 use crate::connection::evidence::EvidenceSink;
 use crate::connection::{DriverTask, ImapConnection};
 use crate::error::Error;
-use crate::types::MailboxName;
+use crate::types::{MailboxName, profile::Utf8View};
 
 use super::factory::{ImapAccountConfig, PoolIncarnations};
 
@@ -287,7 +287,7 @@ impl Pool {
         incarnations: Arc<PoolIncarnations>,
     ) -> Self {
         let long_lived = incarnations.long_lived_slots(&sessions);
-        let utf8_view = Utf8View::of(&primed.server_profile());
+        let utf8_view = primed.pin_message_view();
         let primed = Arc::new(primed);
         // The primed session is registered below without `register`, so it
         // gets the account's evidence sink here.
@@ -409,7 +409,7 @@ impl Pool {
     async fn checkout(&self, affinity: Option<&MailboxName>) -> Result<PooledConn, Error> {
         loop {
             let member = self.inner.acquire_member(affinity).await?;
-            if Utf8View::of(&member.conn.server_profile()) == self.inner.utf8_view {
+            if member.conn.server_profile().utf8_view() == self.inner.utf8_view {
                 return Ok(PooledConn {
                     member: Some(member),
                     pool: Arc::clone(&self.inner),
@@ -1232,7 +1232,7 @@ impl PoolInner {
             if qresync_enabled {
                 enable_qresync(&conn, self.config.imap.command_timeout).await?;
             }
-            let view = Utf8View::of(&conn.server_profile());
+            let view = conn.pin_message_view();
             if view != self.utf8_view {
                 return Err(Error::Provider(crate::error::ProviderFailure::Protocol(
                     format!(
@@ -1317,20 +1317,7 @@ pub(crate) async fn enable_qresync(
 /// user's mailbox. A dial that cannot reach the account's view is therefore
 /// retired rather than handed out, and a legacy account never sends
 /// `ENABLE UTF8=ACCEPT` on a later dial even where it would succeed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Utf8View {
-    mode: crate::types::wire::WireMode,
-    accept: bool,
-}
-
 impl Utf8View {
-    pub(crate) fn of(profile: &crate::types::ServerProfile) -> Self {
-        Self {
-            mode: profile.utf8_mode(),
-            accept: profile.utf8_accept_enabled(),
-        }
-    }
-
     /// The persisted name of this view. `accept` implies UTF-8 mode on the
     /// wire, so the fourth combination cannot occur; it is read as `Accept`.
     pub(crate) fn wire_view(self) -> super::envelope::WireView {
@@ -2052,7 +2039,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checkout_retires_a_member_whose_view_changed_after_admission() {
+    async fn active_checkout_retires_on_message_view_change() {
         let (primed, mut server) = driver_pair(&preauth_greeting("IMAP4rev2")).await;
         let (healthy, _healthy_server) = driver_pair(&preauth_greeting("IMAP4rev2 ACL")).await;
         let pool = pool_of(primed, 2);
@@ -2073,7 +2060,16 @@ mod tests {
             .await;
         };
         let (result, ()) = tokio::join!(drifted.noop(Duration::from_secs(1)), script);
-        result.unwrap();
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Provider(crate::error::ProviderFailure::MessageViewChanged)
+        ));
+        assert_eq!(
+            error.attempt(),
+            Some(bifrost_types::TransmissionState::InFlight)
+        );
+        assert!(!drifted.is_alive());
         drop(checkout);
         park(&pool, healthy, None);
 

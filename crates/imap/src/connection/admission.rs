@@ -975,6 +975,7 @@ mod tests {
                 capabilities,
                 enabled.iter().map(|value| (*value).to_owned()).collect(),
             ),
+            pinned_view: Default::default(),
             mailbox_selected: true,
             selected: None,
             selected_uidvalidity: None,

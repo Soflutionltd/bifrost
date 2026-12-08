@@ -337,6 +337,7 @@ pub(crate) fn admit_for_encoding(
             capabilities,
             enabled: opts.enabled.clone(),
         }),
+        pinned_view: Default::default(),
         mailbox_selected: false,
         selected: None,
         selected_uidvalidity: None,

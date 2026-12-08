@@ -47,6 +47,7 @@ pub(crate) struct ProtocolState {
     pub(in crate::connection) framing: super::driver::read_loop::Framing,
     /// Cached server capabilities (RFC 3501 Section7.2.1).
     pub(crate) session: std::sync::Arc<crate::types::profile::SessionCapabilities>,
+    pub(super) pinned_view: std::sync::Arc<std::sync::OnceLock<crate::types::profile::Utf8View>>,
     /// Per-type NOTIFY registration flags (RFC 5465 Section5.1-5.8).
     notify: NotifyFlags,
     /// Currently selected mailbox, if any (RFC 3501 Section3.3).
@@ -271,6 +272,7 @@ impl ProtocolState {
             tls_active: false,
             framing: super::driver::read_loop::Framing::Untouched,
             session: Default::default(),
+            pinned_view: Default::default(),
             notify: NotifyFlags::default(),
             selected: None,
             mailbox_selected: false,
@@ -528,6 +530,7 @@ impl ProtocolState {
         super::driver::ConnectionStateSnapshot {
             session_state: self.state,
             session: std::sync::Arc::clone(&self.session),
+            pinned_view: std::sync::Arc::clone(&self.pinned_view),
             mailbox_selected: self.mailbox_selected,
             selected: self.selected.clone(),
             selected_uidvalidity: self.selection_uidvalidity(),

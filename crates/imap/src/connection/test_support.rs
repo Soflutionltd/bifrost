@@ -115,6 +115,7 @@ pub(crate) fn detached(
             capabilities,
             enabled.iter().map(|e| (*e).to_owned()).collect(),
         ),
+        pinned_view: Default::default(),
         mailbox_selected: session_state == SessionState::Selected,
         selected: None,
         selected_uidvalidity: None,

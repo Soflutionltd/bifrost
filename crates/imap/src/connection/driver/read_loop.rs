@@ -79,7 +79,24 @@ impl ReadLoop {
         // the command ran in. The opening's finalize events are stamped
         // explicitly by the driver.
         let before = state.current_provenance();
+        let admitted = state
+            .pinned_view
+            .get()
+            .map(|view| (*view, std::sync::Arc::clone(&state.session)));
         let digest = state.apply_side_effects(&response);
+        if let Some((view, previous)) = admitted
+            && !std::sync::Arc::ptr_eq(&state.session, &previous)
+            && state.session.utf8_view() != view
+        {
+            // Under RFC 6855, another view can hide mail the user still
+            // expects to see. Stop before routing this frame or reading any
+            // buffered frames in the new view.
+            state.session = previous;
+            state.apply_infrastructure_failure();
+            return Err(Error::Provider(
+                crate::error::ProviderFailure::MessageViewChanged,
+            ));
+        }
         match &response {
             Response::Untagged(u) => {
                 let frame = state.frame_attribution().clone();

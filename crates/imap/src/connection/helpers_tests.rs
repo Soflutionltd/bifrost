@@ -255,6 +255,7 @@ fn snapshot_supports_matches_the_authority() {
                 capabilities.clone(),
                 enabled.clone(),
             ),
+            pinned_view: Default::default(),
             mailbox_selected: false,
             selected: None,
             selected_uidvalidity: None,

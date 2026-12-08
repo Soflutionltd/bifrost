@@ -68,7 +68,22 @@ pub struct SessionCapabilities {
     pub(crate) enabled: EnabledSet,
 }
 
+/// The session's message identity view. Rev2 and UTF8=ACCEPT can use
+/// the same encoding while exposing different messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Utf8View {
+    pub(crate) mode: crate::types::wire::WireMode,
+    pub(crate) accept: bool,
+}
+
 impl SessionCapabilities {
+    pub(crate) fn utf8_view(&self) -> Utf8View {
+        Utf8View {
+            mode: self.utf8_mode(),
+            accept: self.utf8_accept_enabled(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn empty() -> &'static Self {
         static EMPTY: std::sync::LazyLock<SessionCapabilities> =

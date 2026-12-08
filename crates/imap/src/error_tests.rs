@@ -463,6 +463,7 @@ fn all_variants_are_distinguishable() {
             Error::ServerStatus(crate::error::ServerStatus::Bad { .. }) => "bad",
             Error::Bye { .. } => "bye",
             Error::Provider(crate::error::ProviderFailure::Protocol(_)) => "protocol",
+            Error::Provider(crate::error::ProviderFailure::MessageViewChanged) => "viewchanged",
             Error::Provider(crate::error::ProviderFailure::Missing(_)) => "protocolmissing",
             Error::Provider(crate::error::ProviderFailure::Parse(_)) => "parse",
             Error::LocalRefusal(crate::error::LocalRefusal::StaleSelection(_)) => "staleselection",

@@ -495,7 +495,7 @@ impl ImapAccountFactory {
             }
 
             // Before discovery, so folders are listed in the view every later
-            // member of the pool must share (`pool::Utf8View`).
+            // member of the pool must share.
             super::pool::enable_utf8_accept(&conn, cfg.imap.command_timeout)
                 .await
                 .map_err(discover_err)?;
@@ -507,6 +507,7 @@ impl ImapAccountFactory {
                 .await
                 .map_err(discover_err)?;
             profile = conn.server_profile();
+            conn.pin_message_view();
 
             let folders = list_folders(&conn, &cfg, &profile)
                 .await

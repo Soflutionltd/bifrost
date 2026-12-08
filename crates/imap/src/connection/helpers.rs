@@ -36,6 +36,13 @@ impl ImapConnection {
         crate::types::ServerProfile::from_session(std::sync::Arc::clone(&snap.session))
     }
 
+    /// Pin an exclusively owned connection after negotiation and before any
+    /// account work. Repeated calls return the original admission view.
+    pub(crate) fn pin_message_view(&self) -> crate::types::profile::Utf8View {
+        let snapshot = self.state_rx.borrow();
+        *snapshot.pinned_view.get_or_init(|| snapshot.utf8_view())
+    }
+
     /// Whether the current transport is encrypted.
     pub fn is_encrypted(&self) -> bool {
         self.tls_active.load(std::sync::atomic::Ordering::Acquire)

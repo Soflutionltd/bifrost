@@ -371,6 +371,7 @@ pub(super) struct ConnectionStateSnapshot {
     pub session_state: super::SessionState,
     /// Cached server capabilities (RFC 3501 Section7.2.1).
     pub(crate) session: std::sync::Arc<crate::types::profile::SessionCapabilities>,
+    pub(super) pinned_view: std::sync::Arc<std::sync::OnceLock<crate::types::profile::Utf8View>>,
     /// Whether any mailbox has been selected in this session, even if it
     /// has since been closed (RFC 5161 Section 3.1).
     pub mailbox_selected: bool,
@@ -396,6 +397,7 @@ impl Default for ConnectionStateSnapshot {
         Self {
             session_state: super::SessionState::NotAuthenticated,
             session: crate::types::profile::SessionCapabilities::new(Vec::new(), Vec::new()),
+            pinned_view: Default::default(),
             mailbox_selected: false,
             selected: None,
             selected_uidvalidity: None,

@@ -236,6 +236,8 @@ pub(crate) enum ProviderFailure {
     /// Malformed or out-of-sequence server data. Never a local refusal.
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("server changed the admitted message view")]
+    MessageViewChanged,
     /// A required field missing AFTER completion: framing remains reusable.
     /// An omission noticed during an open exchange is Protocol instead.
     #[error("protocol error: {0}")]
@@ -408,7 +410,9 @@ impl Error {
             Self::MoveFallbackIncomplete { source, .. } => source.attempt(),
             Self::ServerStatus(_) => Some(TransmissionState::Acknowledged),
             Self::OperationNotSent(_) => Some(TransmissionState::Unsent),
-            Self::OperationUnverified(_) => Some(TransmissionState::InFlight),
+            Self::OperationUnverified(_) | Self::Provider(ProviderFailure::MessageViewChanged) => {
+                Some(TransmissionState::InFlight)
+            }
             Self::Transport { attempt, .. } | Self::Bye { attempt, .. } => *attempt,
             Self::Internal { mid_exchange, .. } => *mid_exchange,
             Self::LocalRefusal(
