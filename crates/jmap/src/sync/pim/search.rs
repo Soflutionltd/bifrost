@@ -471,7 +471,7 @@ pub(super) async fn search_email_ids(
     // caller asked for no mail, so none is searched. The pinned `queryState`
     // is not compared, so the page makes no claim about whether the cursor
     // would still resume. Same rule on every provider's search surfaces
-    // (reference/types.md, "Paginated results").
+    // (reference/types/mail.md, "Zero-limit search").
     if declined {
         return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
     }

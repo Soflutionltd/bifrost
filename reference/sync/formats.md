@@ -186,8 +186,7 @@ so a token never answers `LedgerUnreadable`.
 
 ### Ledger versions
 
-The readable window is 3 through 32 (`MIN_MIGRATABLE_LEDGER` through
-`LEDGER_ENVELOPE_VERSION`); the codec lists each version's change beside
+The codec lists each readable version's change beside
 `LEDGER_ENVELOPE_VERSION`. A new tag in any vocabulary the ledger encodes is a
 version bump, because an older decoder would refuse it. A row of a version
 older than a tag's introduction that carries the tag is corrupt, since no

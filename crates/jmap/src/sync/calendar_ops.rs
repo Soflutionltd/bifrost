@@ -870,7 +870,7 @@ pub(crate) fn search(
         )?;
         // A zero limit: the empty terminal page after the cursor checks and
         // before any request (the pinned `queryState` is not compared), as on
-        // every search surface (reference/types.md, "Paginated results").
+        // every search surface (reference/types/mail.md, "Zero-limit search").
         if request.limit == Some(0) {
             return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
         }

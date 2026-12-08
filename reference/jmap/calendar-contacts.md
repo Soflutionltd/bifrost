@@ -164,7 +164,7 @@ correlates the requested id like a contact read, with `NotFound(Event)`.
 
 `events_in_range` resolves each window bound in its named zone once (when the
 tz database knows it), plans the window on the viewer's clock
-(`EventRange::window`, see [types.md](../types.md)), and sends
+(`EventRange::window`, see [Event ranges](../types/calendar.md#event-ranges)), and sends
 `CalendarEvent/query` with `timeZone` set to the viewer's zone and an
 `AND(inCalendar, after, before)` filter whose LocalDateTimes are
 `RangeWindow::label_cover()`: the viewer-clock labels of the window, widened
@@ -443,9 +443,9 @@ Outlook user expects cancelled occurrences to stay excluded.
 ### Override keys
 
 An override key is a LocalDateTime on the series `timeZone` clock, the shared
-key's clock (see [types.md](../types.md), "Recurrence date keys"). On read it
-becomes the typed key (a midnight key of a `showWithoutTime` series is the
-bare date), `excludedDates` keys join `exdate` once each, and a key that is no
+key's clock (see [Recurrence date keys](../types/calendar.md#recurrence-date-keys)).
+On read it becomes the typed key (a midnight key of a `showWithoutTime` series
+is the bare date), `excludedDates` keys join `exdate` once each, and a key that is no
 LocalDateTime is dropped and marks the recurrence `incomplete`, as do two keys
 naming one instant. A non-null, non-object `excludedDates` marks it
 `incomplete` too, and updates refuse to overwrite that container or move the
@@ -462,12 +462,13 @@ read folded those into `exdate`. A stored split-off's midnight
 1.4.1 lets same-`uid` objects share an account only with distinct non-null
 `recurrenceId`s, so no base is there to consult, and an instance that changed
 all-day mode gets a different key type from its series slot (an accepted limit
-in [types.md](../types.md)). Patched overrides use the base's mode.
+in [Occurrence identity](../types/calendar.md#occurrence-identity)). Patched
+overrides use the base's mode.
 
 ### Recurrence edits
 
 A patch's recurrence is read through `EventPatch::recurrence_write` (see
-[types.md](../types.md)):
+[Recurrence patches](../types/calendar.md#recurrence-patches)):
 
 | Edit | Write |
 |---|---|
@@ -478,7 +479,8 @@ A patch's recurrence is read through `EventPatch::recurrence_write` (see
 | `End` | Requires one stored rule and replaces its `count` and `until`, keeping every other native member |
 
 `create` refuses a recurrence marked `incomplete` the same way, even one with
-no rule and no dates (see [types.md](../types.md), "Recurrence on create").
+no rule and no dates (see
+[Recurrence on create](../types/calendar.md#recurrence-on-create)).
 `Rule` and `End` keep individually added and cancelled meetings even when
 their stored keys are unreadable. Both refuse multiple rules, excluded rules
 and malformed recurrence containers. A `Rule` edit with `start` or

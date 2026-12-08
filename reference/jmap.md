@@ -70,7 +70,7 @@ helpers. Consumers construct the factory, open an `Arc<dyn Account>`, and call
 
 Factory-returned accounts have `bifrost_types::ClosingAccount` as their
 outermost boundary, under the shared `Account::close` contract (see
-[types.md "Closed-account stream policy"](types.md#closed-account-stream-policy)).
+[Closed-account stream policy](types/account.md#closed-account-stream-policy)).
 Calling close shuts admission synchronously: work first polled afterward
 refuses with `AccountClosed`, terminal `Cancelled`, including inherited
 unsupported methods, new streams and push subscription, the last with account

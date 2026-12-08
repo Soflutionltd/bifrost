@@ -870,8 +870,9 @@ pub(super) fn recurrence_from_jmap(
     // all-day). The row's mode is the fallback: an all-day instance split off
     // and still all-day is the common case, and dropping every midnight key
     // would leave that row unmatched and the day shown twice. Accepted limit,
-    // recorded in reference/types.md: a split-off whose all-day mode differs
-    // from its series' and whose key is midnight gets the other key type.
+    // recorded in reference/types/calendar.md, "Occurrence identity": a
+    // split-off whose all-day mode differs from its series' and whose key is
+    // midnight gets the other key type.
     let recurrence_id = event
         .recurrence_id()
         .and_then(|key| shared_key(key, is_all_day));

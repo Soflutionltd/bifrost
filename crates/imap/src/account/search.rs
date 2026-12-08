@@ -1136,8 +1136,8 @@ impl<T> SearchPager<T> {
     /// cursor because a zero-item page has no last item to mint one from.
     /// Live state (the cursor folder's UIDVALIDITY) is not consulted, so the
     /// page makes no claim about whether the cursor would still resume. Same
-    /// rule on every provider's search surfaces (reference/types.md,
-    /// "Paginated results").
+    /// rule on every provider's search surfaces (reference/types/mail.md,
+    /// "Zero-limit search").
     fn declined(&self) -> Option<Page<T>> {
         (self.limit == 0).then(|| Page::single(Vec::new(), Vec::new(), Vec::new()))
     }

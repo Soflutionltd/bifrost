@@ -1160,8 +1160,8 @@ as a contract violation, like a provider-authored `MembershipGeneration`:
 an entry outside a walk would be a baseline observation no walk vouches
 for. A live `Change::Observed` is not refused: it is a comparison hint for
 ids the consumer already holds and confers no row, edge or sweep authority
-(`reference/types.md`, "Stream vocabulary"), so the live driver forwards it
-under the cycle's own fences like an `ObjectChange`.
+(see [Observations](../types/sync-vocabulary.md#observations)), so the live
+driver forwards it under the cycle's own fences like an `ObjectChange`.
 
 The entry is an observation at walk time, and the engine makes no
 freshness claim about it: publication order cannot prove read order. A

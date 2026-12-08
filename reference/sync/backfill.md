@@ -236,7 +236,8 @@ cursor. A silent end is a producer breaking the `InventoryEvent` contract,
 and the user sees a scope that never finishes, so the reason travels on the
 change stream rather than in a log. Producers that emit `SyncEvent`
 streams get the declaration from `lift_complete_walk`, the one place that
-still infers it (see `reference/types.md`).
+still infers it (see
+[Inventory ranges and completeness](../types/sync-vocabulary.md#inventory-ranges-and-completeness)).
 
 Resume: the `BackfillRegistry` (`BackfillState`)
 is an engine-wide read-only projection of each account's `BackfillScan`.
