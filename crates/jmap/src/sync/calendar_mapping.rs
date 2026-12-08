@@ -1487,11 +1487,25 @@ pub(super) fn same_calendar_address(a: &str, b: &str) -> bool {
     if !scheme_a.eq_ignore_ascii_case("mailto") {
         return same_non_mailto_uri(&rest_a, &rest_b);
     }
-    match (rest_a.rsplit_once('@'), rest_b.rsplit_once('@')) {
+    let (recipients_a, headers_a) = rest_a.split_once('?').unzip();
+    let (recipients_b, headers_b) = rest_b.split_once('?').unzip();
+    // Header values keep their case, and an @ in a header is outside the
+    // recipient list. Split only at literal delimiters, leaving escapes intact.
+    let recipients_a = recipients_a.unwrap_or(&rest_a).split(',');
+    let recipients_b = recipients_b.unwrap_or(&rest_b).split(',');
+    headers_a == headers_b
+        && recipients_a.clone().count() == recipients_b.clone().count()
+        && recipients_a
+            .zip(recipients_b)
+            .all(|(a, b)| same_mailto_recipient(a, b))
+}
+
+fn same_mailto_recipient(a: &str, b: &str) -> bool {
+    match (a.rsplit_once('@'), b.rsplit_once('@')) {
         (Some((local_a, domain_a)), Some((local_b, domain_b))) => {
             local_a == local_b && domain_a.eq_ignore_ascii_case(domain_b)
         }
-        _ => rest_a == rest_b,
+        _ => a == b,
     }
 }
 
@@ -2509,6 +2523,20 @@ fn attendee_calendar_address(address: &CalendarAddress) -> Result<String, &'stat
         CalendarAddress::Uri(uri) if bifrost_types::is_scheduling_uri(uri) => Ok(uri.clone()),
         _ => Err("JMAP attendee scheduling address is not a valid URI"),
     }
+}
+
+pub(super) fn same_attendee_echo(a: &EventAttendee, b: &EventAttendee) -> bool {
+    a.name == b.name
+        && a.role == b.role
+        && a.status == b.status
+        && (a.address == b.address
+            || match (
+                attendee_calendar_address(&a.address),
+                attendee_calendar_address(&b.address),
+            ) {
+                (Ok(a), Ok(b)) => same_calendar_address(&a, &b),
+                _ => false,
+            })
 }
 
 /// Whether a stored participant is the calendar user `address` names: by its

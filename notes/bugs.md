@@ -397,31 +397,6 @@ Also: the `ScriptedQueryTransport` double acknowledges `/set` only for id
 result; they cannot catch a write that is encoded right but always reports
 failure.
 
-## BUG-1095 - CalDAV mailto attendees are not decoded or encoded as RFC 6068 URIs
-
-**Reported by:** codex review of the shared CalendarAddress change, pre-existing.
-
-`crates/caldav/src/ical.rs` `mailto` strips the scheme and keeps the rest
-verbatim, and `push_cal_address` writes `mailto:` plus the raw mailbox. So
-`mailto:ops%3Fwest@example.test` projects as `Email("ops%3Fwest@...")` (a
-copy to JMAP encodes the `%` again and invites a different mailbox), a
-mailbox holding `?` is written as a URI query, and a comma-separated
-recipient list projects as one mailbox. JMAP's `mailto_email` /
-`mailto_calendar_address` already do this right; CalDAV should share one
-decode and encode rule.
-
-## BUG-1097 - CalDAV RSVP cannot answer as or to a non-mailto calendar user
-
-**Reported by:** codex review of the shared CalendarAddress change, pre-existing limit.
-
-Discovery (`crates/caldav/src/client.rs`) keeps only the first `mailto:` of
-`calendar-user-address-set`, the reply finds the answering attendee by
-mailbox only, and an organizer whose address is a URI is now refused
-`Unsupported` before posting. RFC 6638 allows principal URIs as calendar
-user addresses, so an invitation using one is visible but cannot be
-answered. Needs the principal's full address set, a unique match on any of
-them, and outbox `Originator` / `Recipient` built from the real addresses.
-
 ## BUG-869 - Deleting a JMAP event or occurrence sends no scheduling message
 
 **Reported by:** codex spar of BUG-657, product gap.
@@ -529,18 +504,6 @@ display is affected. A fix would need a contact-email slot on the shared
 attendee, which the landed ruling deliberately left out; decide whether the
 display loss is worth that.
 
-## BUG-1110 - CalDAV RSVP ignores the organizer's outbox delivery status
-
-**Reported by:** CalDAV RSVP HTTP completion audit (lateral, source-traced).
-
-The explicit scheduling POST used by `CalDavClient::post_schedule_reply`
-uses the outbox `Originator` and `Recipient` headers from
-draft-desruisseaux-caldav-sched-04 section 6.1. The same draft's section
-6.1.4 defines per-recipient outcomes in `CALDAV:schedule-response`. An HTTP
-200 can carry an organizer refusal in its `request-status`, but the client
-ignores the body and proceeds to update the local event. Check the addressed
-organizer's delivery outcome before recording a submitted reply.
-
 ## BUG-1120 - Copying a JMAP informational recipient requests a reply
 
 **Reported by:** JMAP scheduling identity and organizer work (lateral).
@@ -552,23 +515,35 @@ projection writes `optional` with `expectReply: true`. An exact copy
 would need the shared model to distinguish informational recipients from
 optional attendees.
 
-## BUG-1121 - JMAP occurrence edits reject equivalent attendee URI echoes
+## BUG-1135 - CalDAV RSVP can submit twice on an auto-scheduling server
 
-**Reported by:** JMAP scheduling identity and organizer work (lateral).
+**Reported by:** CalDAV RSVP outbox audit (lateral, source-traced).
 
-`update_occurrence` drops an echoed attendee list by exact shared value
-equality. A list differing only in spelling of an equivalent scheduling URI
-(for example, host case or a removed dot segment) is refused as a changed
-list. Apply scheduling identity comparison when detecting an attendee echo,
-while still refusing real edits to an occurrence's attendee list.
+`event_rsvp` explicitly submits an iTIP REPLY, then issues a PUT changing
+the attendee's PARTSTAT. On an RFC 6638 auto-scheduling server, that PUT can
+itself send a REPLY when the organizer's SCHEDULE-AGENT defaults to SERVER
+(section 3.2.2.3). The organizer can receive two answers to one action.
+Choose the submission path using the server scheduling mode and the
+event's scheduling agent.
 
-## BUG-1122 - JMAP mailto comparison can fold header value case
+## BUG-1136 - CalDAV RSVP compares alternate principal URI spellings literally
 
-**Reported by:** JMAP scheduling identity and organizer work (lateral).
+**Reported by:** CalDAV RSVP identity audit (lateral, source-traced).
 
-`same_calendar_address` folds the part after the last literal `@` as the
-mailbox domain without separating the URI's header query. For instance,
-`mailto:ada@example.test?subject=FOO` matches the same URI with
-`subject=foo`, even though RFC 3986 syntax normalization preserves query
-case. An `@` in the header query can also prevent domain folding on the
-actual mailbox. Parse the mailto recipient and headers separately.
+`same_cal_address` folds the scheme but compares the rest of a non-mailto
+URI literally. A discovered `https://DAV.example.test/principals/ada`
+does not match an invitation for `https://dav.example.test/principals/ada`.
+The same mismatch can make an organizer's successful outbox result
+inconclusive. Compare URI spellings under RFC 3986 section 6.2.2 while
+keeping the event's original address for routing.
+
+## BUG-1140 - Copying a JMAP mailto scheduling address drops URI headers
+
+**Reported by:** JMAP scheduling address comparison work (lateral).
+
+`scheduling_address` uses `mailto_email` to project a single-mailbox URI
+as `CalendarAddress::Email`, discarding its header query. A subsequent
+create from the read projection serializes
+`mailto:ada@example.test?subject=Planning` as `mailto:ada@example.test`.
+The shared URI variant can represent the complete address. Check the
+attendee-edit matching contract before changing that projection.

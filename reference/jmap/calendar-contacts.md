@@ -550,8 +550,11 @@ ignored stored pointers and refuses edits at ignored pointers.
   encoder would pin a participant map on the occurrence and stop later series
   answers reaching it). Each of those equal to the occurrence's own is an
   echo and dropped, as are a location equal to the projected one and an
-  unrequested `showWithoutTime` equal to the effective one. An edit with
-  nothing left writes nothing.
+  unrequested `showWithoutTime` equal to the effective one. An attendee echo
+  compares addresses by the RSVP identity rules and requires the same order,
+  names, roles and statuses. Saving an occurrence with equivalent address
+  spellings keeps its attendees following the series, as an Outlook user
+  expects. An edit with nothing left writes nothing.
 - **Delete** writes `{"excluded": true}`: RFC 8984 section 4.3.5 removes an
   excluded override whether the rule generates its key or the override added
   it. Like a series delete it sends no scheduling message.
@@ -644,7 +647,8 @@ path. The participant is the one whose `calendarAddress` equals one of the
 account's `ParticipantIdentity` addresses, compared with RFC 3986 section
 6.2.2 normalization as draft-26 asks. Comparison folds scheme and authority
 host case, normalizes percent escapes and removes path dot segments. For
-`mailto`, comparison folds domain case and keeps the local part exact.
+`mailto`, comparison folds each recipient domain's case and keeps local
+parts and header queries case-sensitive after percent normalization.
 Draft-26 scopes `mayRSVP` to exactly those identities. The same
 lookup runs on the user's own calendar and on a colleague's, where RSVP
 answers for the calendar owner, as an Outlook delegate answers on a manager's

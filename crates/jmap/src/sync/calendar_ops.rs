@@ -615,7 +615,16 @@ async fn update_occurrence(
     if patch.location.as_ref() == Some(&occurrence.projected.location) {
         patch.location = None;
     }
-    if patch.attendees.as_ref() == Some(&occurrence.projected.attendees) {
+    // Saving an occurrence with equivalent address spellings should leave
+    // its attendees following the series, as an Outlook user expects.
+    let stored_attendees = &occurrence.projected.attendees;
+    if patch.attendees.as_ref().is_some_and(|attendees| {
+        attendees.len() == stored_attendees.len()
+            && attendees
+                .iter()
+                .zip(stored_attendees)
+                .all(|(a, b)| same_attendee_echo(a, b))
+    }) {
         patch.attendees = None;
     }
     if patch.attendees.is_some() {

@@ -3403,6 +3403,52 @@ async fn an_occurrence_echo_writes_nothing_it_did_not_change() {
     assert!(sent_set(&transport).is_none());
 }
 
+#[tokio::test]
+async fn scheduling_identity_occurrence_echo() {
+    let mut transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
+    transport.event_properties.insert(
+        "participants".into(),
+        json!({"p1": {
+            "calendarAddress": "https://CAL.example.test/a/../ada",
+            "roles": {"required": true}
+        }}),
+    );
+    let id = EventId("e1#2026-06-08T09:00:00".into());
+    let mut attendees = get(transport.account(), id.clone())
+        .await
+        .expect("occurrence reads")
+        .attendees;
+    attendees[0].address = CalendarAddress::Uri("https://cal.example.test/ada".into());
+    update(
+        transport.account(),
+        id.clone(),
+        EventPatch {
+            attendees: Some(attendees.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("equivalent address is an echo");
+
+    attendees[0].name = Some("Edited name".into());
+    let error = update(
+        transport.account(),
+        id,
+        EventPatch {
+            attendees: Some(attendees),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("real attendee edit is refused");
+    assert_eq!(
+        *error.kind(),
+        AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+    );
+    assert!(sent_set(&transport).is_none());
+}
+
 /// Deleting an occurrence excludes its key on the master; answering one
 /// writes the status inside its entry and replies.
 #[tokio::test]
@@ -4836,6 +4882,26 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
     }))
     .expect("participants");
     assert!(jmap_rsvp_patch_from_participants(Some(&sole), &[], RsvpStatus::Accepted).is_err());
+}
+
+#[test]
+fn scheduling_identity_mailto_headers() {
+    assert!(!same_calendar_address(
+        "mailto:ada@example.test?subject=FOO",
+        "mailto:ada@example.test?subject=foo"
+    ));
+    assert!(same_calendar_address(
+        "mailto:ada@EXAMPLE.test?subject=Meet%40Noon",
+        "MAILTO:ada@example.test?subject=Meet%40Noon"
+    ));
+    assert!(same_calendar_address(
+        "mailto:ada@EXAMPLE.test,bea@EXAMPLE.test?cc=copy@other.test",
+        "mailto:ada@example.test,bea@example.test?cc=copy@other.test"
+    ));
+    assert!(!same_calendar_address(
+        "mailto:ada@example.test,Bea@example.test",
+        "mailto:ada@example.test,bea@example.test"
+    ));
 }
 
 #[test]
