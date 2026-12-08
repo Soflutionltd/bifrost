@@ -199,7 +199,7 @@ body that is replaced.
 case-insensitive `mailto:` in the principal's `calendar-user-address-set`
 (every href is examined). With a `schedule-outbox-URL`, it posts an iTIP
 `METHOD:REPLY` ([icalendar.md](icalendar.md#replies)) to the outbox with the
-RFC 6638 `Originator` (the user's address) and `Recipient` (the organizer's),
+`Originator` (the user's address) and `Recipient` (the organizer's),
 each normalized to a `mailto:` URI, then rewrites the local resource through
 the splice. Without an identifiable attendee, organizer or outbox it returns
 `Unsupported`.
@@ -210,8 +210,12 @@ and a calendar-user address (discovered or configured). A plain RFC 4791
 store advertises `false`, so a consumer's gate refuses before an iTIP POST
 fails on the wire.
 
-The POST and the PUT are two server operations, not atomic. Every failure
-after the POST succeeds records a committed `Blocking` `Submitted` effect
+The POST and the PUT are separate server operations. At the HTTP status
+layer, the PUT requires a 200, 201 or 204 from the outbox POST. A 202 or other inconclusive success
+status requires reconciliation scoped to the event. The user expects the
+organizer to have been told before the local event shows their answer.
+
+Every failure after a confirmed POST records a committed `Blocking` `Submitted` effect
 scoped to the event; the PUT primary is `Repeatable` `Updated`, and local
 patch or encoding failures are effectless. A local refusal stays terminal
 with its record; a retryable PUT projects `PartialCommit` with `CheckTarget`,

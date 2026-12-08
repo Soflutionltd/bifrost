@@ -894,9 +894,12 @@ async fn directory_review_redirected_writes_check_every_source_and_rebased_desti
                     .map(|_| ()),
             }
             .expect_err("refuse before the gateway hop");
+            // A redirected DELETE has already acted on an earlier URL, so the
+            // refusal at a later hop leaves that target unresolved: it
+            // reconciles like the other writes instead of ending terminal.
             let unreplayable = matches!(
                 door,
-                "create-put" | "update-put" | "move-source" | "move-destination"
+                "create-put" | "update-put" | "delete" | "move-source" | "move-destination"
             );
             if unreplayable {
                 assert!(
@@ -988,12 +991,10 @@ async fn directory_review_admits_redirected_writes_to_siblings() {
         let requests = transcripts(&script);
         assert_eq!(requests.len(), 5);
         assert_eq!(requests[4].url, format!("{BASE}/protected-other/a/one.vcf"));
-        if door == "delete" {
-            result.expect("safe redirected delete");
-            continue;
-        }
         let error = result.expect_err("the earlier write target is unresolved");
         assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+        // A redirected DELETE that succeeds at the final hop still leaves the
+        // earlier URL unresolved, so it reconciles like the other writes.
         let effective = if door == "move" {
             let rebased = format!("{BASE}/protected-other/b/one.vcf");
             assert_eq!(requests[4].headers["destination"], rebased);
@@ -1224,7 +1225,8 @@ async fn directory_round_two_late_markers_reach_the_redirect_guard() {
         };
         let error = result.expect_err("later marker is shared with every redirect guard");
         // "put" is an If-Match update: conditional, so unreplayable like MOVE.
-        if door.starts_with("move") || door == "put" {
+        // "delete" joins them: a redirected DELETE leaves the earlier URL unresolved.
+        if door.starts_with("move") || door == "put" || door == "delete" {
             assert!(matches!(
                 error.kind(),
                 AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::PartialResponse)

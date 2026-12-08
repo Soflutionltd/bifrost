@@ -969,7 +969,14 @@ impl Account for CalDavAccount {
                 .ok_or_else(|| unsupported_error(AccountOperation::EventRsvp))?;
             client
                 .post_schedule_reply(&schedule_outbox_url, &rsvp_email, &organizer_email, reply)
-                .await?;
+                .await
+                .map_err(|error| {
+                    error
+                        .into_builder()
+                        .scope(event_scope(event.0.clone()))
+                        .try_build()
+                        .expect("valid RSVP event scope")
+                })?;
             // Everything from here on runs after the organizer has already
             // been told. Every failure from here on carries the committed
             // reply: a local encoding failure as an effectless leg, a failed
@@ -1938,6 +1945,10 @@ mod tests {
             record.primary().targets.refs[0].scope.object_id(),
             Some(effective_source)
         );
+        assert_eq!(
+            record.primary().targets.refs[1].scope.object_id(),
+            Some(source)
+        );
         let requests = transcripts(&script);
         assert_eq!(requests.len(), 5);
         assert_eq!(requests[3].method, reqwest::Method::DELETE);
@@ -1987,6 +1998,54 @@ mod tests {
         assert!(second.next().await.is_none());
         assert!(account.scope_lifecycle_stream().next().await.is_none());
         account.close().await.expect("repeated close succeeds");
+    }
+
+    #[tokio::test]
+    async fn accepted_schedule_reply_stops_before_editing_the_event() {
+        let base = "https://dav.example.test";
+        let url = "https://dav.example.test/cal/event.ics";
+        let response = |status, body: &str| DavResponse {
+            retry_after: None,
+            status,
+            headers: HeaderMap::new(),
+            body: body.to_owned(),
+            url: bifrost_dav_core::DavHref::parse(url).unwrap(),
+        };
+        let script = dav_script([
+            response(
+                StatusCode::OK,
+                concat!(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n",
+                    "UID:reply-test\r\nDTSTART:20260601T120000Z\r\n",
+                    "ORGANIZER:mailto:organizer@example.test\r\n",
+                    "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.test\r\n",
+                    "END:VEVENT\r\nEND:VCALENDAR\r\n",
+                ),
+            ),
+            response(StatusCode::ACCEPTED, ""),
+            response(StatusCode::NO_CONTENT, ""),
+        ]);
+        let client = CalDavClient::with_account_net(base, scripted_dav_net(&script));
+        let mut account =
+            CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+        account.rsvp_email = Some("me@example.test".to_owned());
+        account.schedule_outbox_url = Some("https://dav.example.test/outbox/".to_owned());
+
+        let result = account
+            .event_rsvp(EventId(url.to_owned()), RsvpStatus::Accepted)
+            .await;
+        let methods: Vec<_> = transcripts(&script)
+            .into_iter()
+            .map(|request| request.method)
+            .collect();
+        assert_eq!(methods, [reqwest::Method::GET, reqwest::Method::POST]);
+        let error = result.expect_err("an acknowledgement leaves the RSVP unresolved");
+        assert!(error.partial_commit().is_none());
+        assert_eq!(error.scope().and_then(ErrorScope::object_id), Some(url));
+        assert!(matches!(
+            error.recovery(),
+            bifrost_types::RecoveryClass::Reconcile(_)
+        ));
     }
 
     #[tokio::test]

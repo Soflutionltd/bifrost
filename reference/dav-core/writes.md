@@ -72,8 +72,8 @@ success. A drop before the server saw the request replays and deletes; a
 drop after it deleted replays to a 404 that reads as done; neither costs a
 probe. Declaring it unreplayable instead would send every drop to the consumer
 as `Reconcile(CheckTarget)`. `DavDispatch::delete_resource` and the
-relocation cleanup absorb every 404 or 410 (`delete_target_already_gone`) as
-their end state.
+relocation cleanup absorb a conclusive 404 or 410
+(`delete_target_already_gone`) as their end state.
 
 `collection::DeleteOutcome` keeps the "never existed" signal for the account
 doors by reading the request's attempt evidence:
@@ -101,6 +101,11 @@ a member 404 or 410, or a refusal after a possibly committed attempt requires
 `Reconcile(CheckTarget)`, so a user can tell a confirmed deletion from an item
 the server may have left in place. For an inconclusive 2xx, including a
 202, the error scope names the effective DELETE URL.
+
+A redirect can leave removal possible at an earlier URL. A final completion
+or absence settles only that hop, so distinct earlier targets require
+reconciliation. The user can check each candidate before treating the item
+as gone. Equivalent DAV URLs identify one target.
 
 ## MOVE
 
@@ -227,8 +232,9 @@ restating an idempotency override:
 | Content PUT after a MOVE | committed `Moved` (original source, confirmed destination), `Repeatable` `Updated` primary scoped to the destination |
 
 When the cleanup DELETE requires reconciliation, the `Deleted` primary
-names the effective DELETE URL when the leaf identifies it. The confirmed
+keeps the unresolved redirect targets from the dispatcher. The confirmed
 destination stays recorded as `Copied` while the user checks the source.
+A multi-target primary keeps the dispatcher's `Blocking` replay policy.
 
 When the post-MOVE edit requires reconciliation, the effective edit subject
 stays in the error scope and the `Updated` primary keeps every candidate

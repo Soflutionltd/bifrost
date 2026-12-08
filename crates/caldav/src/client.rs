@@ -503,7 +503,7 @@ impl CalDavClient {
         recipient: &str,
         body: String,
     ) -> Result<(), AccountError> {
-        // RFC 6638 outbox POSTs route iTIP via the `Originator` (the
+        // Explicit scheduling outbox POSTs route iTIP via the `Originator` (the
         // replying calendar user) and `Recipient` (the organizer) headers;
         // servers reject the POST without them.
         //
@@ -524,9 +524,33 @@ impl CalDavClient {
             .header("Originator", schedule_address(originator).as_str())
             .header("Recipient", schedule_address(recipient).as_str())
             .body(body);
-        self.dav
-            .send_status_request(request, AccountOperation::EventRsvp)
-            .await
+        let operation = AccountOperation::EventRsvp;
+        let response = self.dav.send_raw_request(request, operation).await?;
+        match response.status {
+            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(()),
+            status if status.is_success() => {
+                // The user expects the organizer to have been told before
+                // the local copy shows an answer. Preserve the acknowledgement
+                // and reconcile before editing the event or sending again.
+                Err(bifrost_dav_core::response_read_error(
+                    operation,
+                    format!(
+                        "CalDAV scheduling POST answered {status} without confirming completion"
+                    ),
+                    DAV,
+                )
+                .into_builder()
+                .idempotency_override(false)
+                .try_build()
+                .expect("valid unconfirmed scheduling reply classification"))
+            }
+            status => Err(status_error(
+                response.retry_after,
+                operation,
+                status,
+                response.body,
+            )),
+        }
     }
 }
 

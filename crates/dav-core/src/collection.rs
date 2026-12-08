@@ -4,7 +4,9 @@
 use std::marker::PhantomData;
 
 use bifrost_net::ReplayPolicy;
-use bifrost_types::{AccountError, AccountOperation, ErrorScope, ObjectType, ProtocolKind};
+use bifrost_types::{
+    AccountError, AccountOperation, ErrorScope, ObjectType, ProtocolKind, StepTargets,
+};
 use futures::{StreamExt, stream};
 use reqwest::{Method, StatusCode, header::CONTENT_TYPE};
 
@@ -462,6 +464,17 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         etag: &str,
         operation: AccountOperation,
     ) -> Result<(), AccountError> {
+        self.delete_if_match_after_copy(url, etag, operation, None)
+            .await
+    }
+
+    pub(crate) async fn delete_if_match_after_copy(
+        &self,
+        url: &str,
+        etag: &str,
+        operation: AccountOperation,
+        copied: Option<&StepTargets>,
+    ) -> Result<(), AccountError> {
         let version = bifrost_types::ServerVersion::etag(D::DAV.protocol(), D::OBJECT_TYPE, etag);
         let etag = version.expected_etag(D::DAV.protocol(), operation, true)?;
         let etag = prepare_if_match(etag).expect("validated strong entity tag");
@@ -470,9 +483,22 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             .request(Method::DELETE, url)
             .replay(ReplayPolicy::Never)
             .header("If-Match", etag);
-        self.dispatch
-            .send_item_status_request(request, operation)
-            .await
+        let response = self
+            .dispatch
+            .send_delete_request(request, operation, copied)
+            .await?
+            .response;
+        if response.status.is_success() {
+            Ok(())
+        } else {
+            Err(item_status_error(
+                response.retry_after,
+                operation,
+                response.status,
+                response.body,
+                D::DAV,
+            ))
+        }
     }
 
     /// Unconditional DELETE. It stays replayable, so a 404 or 410 has two
@@ -486,6 +512,15 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         url: &str,
         operation: AccountOperation,
     ) -> Result<DeleteOutcome, AccountError> {
+        self.delete_after_copy(url, operation, None).await
+    }
+
+    pub(crate) async fn delete_after_copy(
+        &self,
+        url: &str,
+        operation: AccountOperation,
+        copied: Option<&StepTargets>,
+    ) -> Result<DeleteOutcome, AccountError> {
         let request = self
             .dispatch
             .request(Method::DELETE, url)
@@ -496,7 +531,7 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             ..
         } = self
             .dispatch
-            .send_delete_request(request, operation)
+            .send_delete_request(request, operation, copied)
             .await?;
         if crate::delete_target_already_gone(response.status) {
             return Ok(if earlier_may_have_committed {

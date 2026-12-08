@@ -523,7 +523,7 @@ impl DavDispatch {
         request: &DavRequest,
         operation: AccountOperation,
         timeout: std::time::Duration,
-        committed_move: Option<&StepTargets>,
+        committed: Option<(StepEffect, &StepTargets)>,
     ) -> Result<Evidenced, AccountError> {
         // A header the record could not carry, and a header value the transport
         // cannot express as text, are the same failure seen one layer apart:
@@ -564,7 +564,7 @@ impl DavDispatch {
             sent_destination: std::sync::Mutex::new(None),
             redirected_targets: std::sync::Mutex::new(Vec::new()),
             tracks_destination: request.method == *crate::MOVE,
-            tracks_put_target: tracks_put_target(&request.method, &request.headers),
+            tracks_request_url: tracks_request_url(&request.method, &request.headers),
         });
         let mut builder = self
             .net
@@ -642,6 +642,8 @@ impl DavDispatch {
         );
         let effect = if request.method == *crate::MOVE {
             StepEffect::Moved
+        } else if request.method == Method::DELETE {
+            StepEffect::Deleted
         } else {
             put_effect(operation, &request.headers)
         };
@@ -660,6 +662,7 @@ impl DavDispatch {
                 candidates.push(target.to_owned());
             }
         }
+        let delete_redirect = request.method == Method::DELETE && !redirected_targets.is_empty();
         candidates.append(&mut redirected_targets);
         match self.wire_outcome(&effective_request, operation, outcome) {
             Ok(mut evidenced) => {
@@ -668,7 +671,7 @@ impl DavDispatch {
                 Ok(evidenced)
             }
             Err(error) => {
-                let error = if request.replayable() {
+                let error = if request.replayable() && !delete_redirect {
                     error
                 } else {
                     error
@@ -677,7 +680,26 @@ impl DavDispatch {
                         .try_build()
                         .expect("declaring a DAV failure unreplayable cannot invalidate it")
                 };
-                Err(self.scope_uncertain_write(error, effect, candidates, committed_move))
+                if delete_redirect && !checks_target(&error) {
+                    let unresolved = response_read_error(
+                        operation,
+                        "DAV DELETE ended with an earlier target unresolved".to_owned(),
+                        self.protocol,
+                    )
+                    .into_builder()
+                    .idempotency_override(false);
+                    let unresolved = error
+                        .chain()
+                        .iter()
+                        .cloned()
+                        .fold(unresolved, bifrost_types::AccountErrorBuilder::push_cause)
+                        .try_build()
+                        .expect("valid redirected DELETE reconciliation");
+                    return Err(
+                        self.scope_uncertain_write(unresolved, effect, candidates, committed)
+                    );
+                }
+                Err(self.scope_uncertain_write(error, effect, candidates, committed))
             }
         }
     }
@@ -687,15 +709,9 @@ impl DavDispatch {
         error: AccountError,
         effect: StepEffect,
         candidates: Vec<String>,
-        committed_move: Option<&StepTargets>,
+        committed: Option<(StepEffect, &StepTargets)>,
     ) -> AccountError {
-        if candidates.is_empty()
-            || !matches!(
-                error.recovery(),
-                RecoveryClass::Reconcile(advice)
-                    if advice.guidance.actions.contains(&ReconcileAction::CheckTarget)
-            )
-        {
+        if candidates.is_empty() || !checks_target(&error) {
             return error;
         }
 
@@ -718,8 +734,12 @@ impl DavDispatch {
             scopes.push(scope);
         }
         let mut builder = error.into_builder().scope(scopes[0].clone());
-        if scopes.len() > 1 || committed_move.is_some() {
-            let role = if effect == StepEffect::Updated {
+        // With one cleanup target, the relocation caller can attach the copy
+        // using its ordinary replay policy. Several targets need one record here.
+        let committed =
+            committed.filter(|(effect, _)| *effect != StepEffect::Copied || scopes.len() > 1);
+        if scopes.len() > 1 || committed.is_some() {
+            let role = if matches!(effect, StepEffect::Updated | StepEffect::Deleted) {
                 TargetRole::Subject
             } else {
                 TargetRole::Destination
@@ -735,8 +755,8 @@ impl DavDispatch {
                 StepReplay::Blocking,
                 Application::Uncertain,
             ));
-            if let Some(targets) = committed_move {
-                record.committed(StepEffect::Moved, targets.clone(), StepReplay::Blocking);
+            if let Some((effect, targets)) = committed {
+                record.committed(effect, targets.clone(), StepReplay::Blocking);
             }
             builder = builder.partial_commit(record);
         }
@@ -750,7 +770,7 @@ impl DavDispatch {
         operation: AccountOperation,
         effect: StepEffect,
         candidates: &[String],
-        committed_move: Option<&StepTargets>,
+        committed: Option<(StepEffect, &StepTargets)>,
     ) -> Result<(), AccountError> {
         // For a completed hop, dispatch_evidenced puts its target first.
         if let Some((final_target, earlier_targets)) = candidates.split_first()
@@ -759,14 +779,14 @@ impl DavDispatch {
                 .any(|target| !crate::same_dav_url(target, final_target))
         {
             // A successful final hop confirms only its own target. The user
-            // needs to check whether another resource was created or edited
-            // before treating the operation as complete.
+            // needs to check the result at other URLs before treating the
+            // operation as complete.
             return Err(self.uncertain_write_response(
                 operation,
                 effect,
                 "DAV write succeeded at the final hop with an earlier target unresolved".to_owned(),
                 candidates.to_vec(),
-                committed_move,
+                committed,
             ));
         }
         Ok(())
@@ -778,7 +798,7 @@ impl DavDispatch {
         effect: StepEffect,
         message: String,
         candidates: Vec<String>,
-        committed_move: Option<&StepTargets>,
+        committed: Option<(StepEffect, &StepTargets)>,
     ) -> AccountError {
         // The operation table calls EventUpdate and ContactUpdate idempotent.
         // Replaying an uncertain write can revisit a changed source or validator.
@@ -787,7 +807,7 @@ impl DavDispatch {
             .idempotency_override(false)
             .try_build()
             .expect("valid uncertain DAV write classification");
-        self.scope_uncertain_write(error, effect, candidates, committed_move)
+        self.scope_uncertain_write(error, effect, candidates, committed)
     }
 
     /// Turn one `bifrost-net` outcome into a `DavResponse` or a classified
@@ -825,7 +845,7 @@ impl DavDispatch {
                     && !response.status.is_success()
                     && (!method_refused
                         || request.method == *crate::MOVE
-                        || tracks_put_target(&request.method, &request.headers))
+                        || tracks_request_url(&request.method, &request.headers))
                     && earlier_may_have_committed
                 {
                     return Err(into_account_error(
@@ -923,7 +943,9 @@ impl DavDispatch {
         operation: AccountOperation,
     ) -> Result<(), AccountError> {
         let response = if request.method == Method::DELETE {
-            self.send_delete_request(request, operation).await?.response
+            self.send_delete_request(request, operation, None)
+                .await?
+                .response
         } else {
             self.send_raw_request(request, operation).await?
         };
@@ -999,6 +1021,7 @@ impl DavDispatch {
         committed_move: Option<&StepTargets>,
     ) -> Result<Evidenced, AccountError> {
         let effect = put_effect(operation, &request.headers);
+        let committed_move = committed_move.map(|targets| (StepEffect::Moved, targets));
         let mut evidence = self
             .dispatch_evidenced(&request, operation, DAV_CLIENT_TIMEOUT, committed_move)
             .await?;
@@ -1053,10 +1076,30 @@ impl DavDispatch {
         &self,
         request: DavRequest,
         operation: AccountOperation,
+        committed_copy: Option<&StepTargets>,
     ) -> Result<Evidenced, AccountError> {
-        let evidence = self.send_evidenced_request(request, operation).await?;
+        let committed = committed_copy.map(|targets| (StepEffect::Copied, targets));
+        let mut evidence = self
+            .dispatch_evidenced(&request, operation, DAV_CLIENT_TIMEOUT, committed)
+            .await?;
         let response = &evidence.response;
+        let candidates = &mut evidence.reconciliation_targets;
         if !response.status.is_success() {
+            // The final answer speaks for its URL. A user deleting an item
+            // still needs to know the result at any distinct earlier URL.
+            candidates.retain(|target| !crate::same_dav_url(target, response.url.as_str()));
+            if !candidates.is_empty() {
+                return Err(self.uncertain_write_response(
+                    operation,
+                    StepEffect::Deleted,
+                    format!(
+                        "DAV DELETE answered {} with an earlier target unresolved",
+                        response.status
+                    ),
+                    std::mem::take(candidates),
+                    committed,
+                ));
+            }
             return Ok(evidence);
         }
 
@@ -1064,7 +1107,10 @@ impl DavDispatch {
         // request, and a 207 member refusal can leave the target in place
         // (RFC 4918 section 9.6.1).
         let why = match successful_mutation_verdict(response, false) {
-            MutationVerdict::Completed => return Ok(evidence),
+            MutationVerdict::Completed => {
+                self.confirm_write_target(operation, StepEffect::Deleted, candidates, committed)?;
+                return Ok(evidence);
+            }
             MutationVerdict::Failed(_) if evidence.earlier_may_have_committed => {
                 "a member refusal after an earlier attempt that may have committed"
             }
@@ -1091,8 +1137,8 @@ impl DavDispatch {
                 "DAV DELETE answered {} with an uncertain outcome: {why}",
                 response.status
             ),
-            vec![response.url.as_str().to_owned()],
-            None,
+            std::mem::take(candidates),
+            committed,
         ))
     }
 
@@ -1119,7 +1165,10 @@ impl DavDispatch {
     ) -> Result<(), AccountError> {
         let request = DavRequest::new(Method::DELETE, url)
             .replay(bifrost_net::ReplayPolicy::IdempotentUnlessConditional);
-        let response = self.send_delete_request(request, operation).await?.response;
+        let response = self
+            .send_delete_request(request, operation, None)
+            .await?
+            .response;
         if response.status.is_success() || delete_target_already_gone(response.status) {
             Ok(())
         } else {
@@ -1294,7 +1343,7 @@ struct DavHopPolicy {
     sent_destination: std::sync::Mutex<Option<String>>,
     redirected_targets: std::sync::Mutex<Vec<String>>,
     tracks_destination: bool,
-    tracks_put_target: bool,
+    tracks_request_url: bool,
 }
 
 impl DavHopPolicy {
@@ -1366,7 +1415,7 @@ impl HopPolicy for DavHopPolicy {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
         } else {
-            self.tracks_put_target.then(|| {
+            self.tracks_request_url.then(|| {
                 self.effective_url
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1614,6 +1663,14 @@ pub struct Evidenced {
     reconciliation_targets: Vec<String>,
 }
 
+fn checks_target(error: &AccountError) -> bool {
+    matches!(
+        error.recovery(),
+        RecoveryClass::Reconcile(advice)
+            if advice.guidance.actions.contains(&ReconcileAction::CheckTarget)
+    )
+}
+
 fn current_hop_may_have_committed(error: &NetError, followed_redirects: usize) -> bool {
     if matches!(
         error.terminal(),
@@ -1667,9 +1724,10 @@ fn creates_with_put(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value == "*")
 }
 
-fn tracks_put_target(method: &Method, headers: &HeaderMap) -> bool {
-    *method == Method::PUT
-        && (creates_with_put(headers) || headers.contains_key(reqwest::header::IF_MATCH))
+fn tracks_request_url(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::DELETE
+        || (*method == Method::PUT
+            && (creates_with_put(headers) || headers.contains_key(reqwest::header::IF_MATCH)))
 }
 
 fn reconciliation_target<'a>(
@@ -1681,7 +1739,7 @@ fn reconciliation_target<'a>(
     if method == *crate::MOVE {
         destination
     } else {
-        tracks_put_target(method, headers).then_some(url)
+        tracks_request_url(method, headers).then_some(url)
     }
 }
 
@@ -2016,7 +2074,7 @@ mod tests {
             );
             let dispatch = protocol_dispatch(scripted_dav_net(&script), protocol);
             dispatch
-                .delete_resource(BASE, AccountOperation::SyncInventory)
+                .delete_resource(&format!("{BASE}/next"), AccountOperation::SyncInventory)
                 .await
                 .unwrap();
             assert_eq!(transcripts(&script).len(), max_hops + 1);
@@ -3325,6 +3383,59 @@ mod tests {
                 assert_eq!(scope, Some(effective.as_str()));
                 let primary = error.partial_commit().expect("two edit subjects").primary();
                 assert_eq!(primary.effect, Some(StepEffect::Updated));
+                let targets: Vec<_> = primary
+                    .targets
+                    .refs
+                    .iter()
+                    .map(|target| {
+                        assert_eq!(target.role, TargetRole::Subject);
+                        target.scope.object_id().unwrap()
+                    })
+                    .collect();
+                assert_eq!(targets, [effective.as_str(), original.as_str()]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirected_delete_reconciles_earlier_removal_candidates() {
+        for (protocol, operation) in [
+            (DavProtocol::CalDav, AccountOperation::EventDelete),
+            (DavProtocol::CardDav, AccountOperation::ContactDelete),
+        ] {
+            let original = format!("{BASE}/one");
+            let effective = format!("{BASE}/other");
+            for (target, final_status) in [
+                ("/%6Fne", StatusCode::NO_CONTENT),
+                ("/other", StatusCode::NO_CONTENT),
+                ("/other", StatusCode::ACCEPTED),
+                ("/other", StatusCode::NOT_FOUND),
+                ("/other", StatusCode::METHOD_NOT_ALLOWED),
+            ] {
+                let script = dav_script([
+                    dav_redirect(StatusCode::TEMPORARY_REDIRECT, target),
+                    answer(final_status),
+                ]);
+                let dispatch = protocol_dispatch(scripted_dav_net(&script), protocol);
+                let result = dispatch.delete_resource(&original, operation).await;
+                assert_eq!(transcripts(&script).len(), 2);
+                if target == "/%6Fne" {
+                    result.expect("equivalent URLs identify one DELETE target");
+                    continue;
+                }
+                let error = result.expect_err("the earlier DELETE needs read-back");
+                assert!(reconciles(&error));
+                let scope = error.scope().and_then(ErrorScope::object_id);
+                if !final_status.is_success() {
+                    assert_eq!(scope, Some(original.as_str()));
+                    continue;
+                }
+                assert_eq!(scope, Some(effective.as_str()));
+                let primary = error
+                    .partial_commit()
+                    .expect("two DELETE targets")
+                    .primary();
+                assert_eq!(primary.effect, Some(StepEffect::Deleted));
                 let targets: Vec<_> = primary
                     .targets
                     .refs

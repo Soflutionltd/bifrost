@@ -653,7 +653,8 @@ impl<D: Dialect> DavCollectionAccount<D> {
             .put_at(&destination, copy, PutCondition::IfNoneMatch, operation)
             .await
             .map_err(RelocateFailure::Before)?;
-        Self::clean_up_source(&client, &source, operation)
+        let copied = Self::relocation_targets(source.url, &destination);
+        Self::clean_up_source(&client, &source, operation, &copied)
             .await
             .map_err(|error| RelocateFailure::CopiedThenDelete {
                 destination: destination.clone(),
@@ -675,6 +676,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
         client: &crate::collection::DavCollectionClient<'_, D>,
         source: &RelocationSource<'_>,
         operation: AccountOperation,
+        copied: &StepTargets,
     ) -> Result<(), AccountError> {
         let served = match client.get_current(source.url, operation).await? {
             crate::collection::Current::Absent(_) => return Ok(()),
@@ -686,13 +688,21 @@ impl<D: Dialect> DavCollectionAccount<D> {
         let deleted = match served.etag.as_deref().map(EntityTag::parse) {
             Some(EntityTag::Strong(tag)) => {
                 client
-                    .delete_if_match(&served.uri, &tag.to_header(), operation)
+                    .delete_if_match_after_copy(
+                        &served.uri,
+                        &tag.to_header(),
+                        operation,
+                        Some(copied),
+                    )
                     .await
             }
-            _ => client.delete(&served.uri, operation).await.map(|_| ()),
+            _ => client
+                .delete_after_copy(&served.uri, operation, Some(copied))
+                .await
+                .map(|_| ()),
         };
-        // The conditional DELETE is unreplayable, so its 404 is never the echo
-        // of an earlier landed attempt: the source is gone, the end state.
+        // An item NotFound confirms the cleanup end state. The dispatcher
+        // reports unresolved redirect targets as reconciliation errors.
         match deleted {
             Err(error) if matches!(error.kind(), AccountErrorKind::NotFound(_)) => Ok(()),
             other => other,
@@ -723,7 +733,11 @@ impl<D: Dialect> DavCollectionAccount<D> {
                 source,
                 error,
             } => {
-                // Reconcile the URL that actually answered the cleanup DELETE.
+                // The dispatcher attaches the committed copy alongside
+                // unresolved cleanup targets when it can identify them.
+                if error.partial_commit().is_some() {
+                    return error;
+                }
                 // Keep the original source in the committed copy record.
                 let subject = error
                     .scope()
