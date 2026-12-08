@@ -372,6 +372,24 @@ impl InventoryFusion {
         Some(FusionOutcome::Terminated(error))
     }
 
+    /// Keep repair debt, barriers, and completion proof attributable to the
+    /// inventory the user requested. A checkpoint can name the right scope
+    /// while its coverage would change another scope's ledger state.
+    fn foreign_coverage(
+        &self,
+        scope: &CursorScope,
+        domain: &bifrost_types::CoverageDomain,
+    ) -> Option<FusionOutcome> {
+        if &domain.scope == scope {
+            return None;
+        }
+        let error = crate::engine_errors::inventory_coverage_scope_contract_failure(scope);
+        self.publisher
+            .delivery
+            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
+        Some(FusionOutcome::Terminated(error))
+    }
+
     #[cfg(test)]
     async fn run_stream_with(
         &self,
@@ -465,6 +483,11 @@ impl InventoryFusion {
                     }
                     if let Some(outcome) =
                         self.foreign_scope(&scope, completion.checkpoint.offered())
+                    {
+                        return Ok(outcome);
+                    }
+                    if let Some(outcome) =
+                        self.foreign_coverage(&scope, &completion.coverage.domain)
                     {
                         return Ok(outcome);
                     }
@@ -750,6 +773,9 @@ impl InventoryFusion {
                         return Ok(FusionOutcome::Terminated(error));
                     }
                     if let Some(outcome) = self.foreign_scope(&scope, batch.checkpoint.offered()) {
+                        return Ok(outcome);
+                    }
+                    if let Some(outcome) = self.foreign_coverage(&scope, &batch.coverage.domain) {
                         return Ok(outcome);
                     }
                     if decided.is_none() {
@@ -1345,6 +1371,52 @@ mod tests {
                 "Done must not reach the receiver that missed nothing but stands in for one that did"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fusion_rejects_foreign_coverage_on_batch() {
+        let bifrost_types::InventoryEvent::Batch(mut batch) = page(true, true) else {
+            panic!("expected inventory batch");
+        };
+        batch.coverage.domain.scope =
+            CursorScope::Folder(bifrost_types::FolderId("foreign".into()));
+        assert_foreign_coverage_refused(bifrost_types::InventoryEvent::Batch(batch)).await;
+    }
+
+    #[tokio::test]
+    async fn fusion_rejects_foreign_coverage_on_completion() {
+        let bifrost_types::InventoryEvent::Done(mut completion) = clean_done() else {
+            panic!("expected inventory completion");
+        };
+        completion.coverage.domain.scope =
+            CursorScope::Folder(bifrost_types::FolderId("foreign".into()));
+        assert_foreign_coverage_refused(bifrost_types::InventoryEvent::Done(completion)).await;
+    }
+
+    async fn assert_foreign_coverage_refused(event: bifrost_types::InventoryEvent) {
+        use bifrost_types::{AccountErrorKind, ErrorScope, InternalErrorKind};
+
+        let scope = CursorScope::Account;
+        let (fusion, delivery, mut observer, _views) = guarded_fusion();
+        let _receiver = delivery.subscribe(fusion.publisher.control.clone());
+        let outcome = fusion
+            .run_stream(scope.clone(), Box::pin(futures::stream::iter([event])))
+            .await
+            .expect("account contract termination");
+        let FusionOutcome::Terminated(error) = outcome else {
+            panic!("expected termination, got {outcome:?}");
+        };
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Internal(InternalErrorKind::AccountContract)
+        );
+        assert_eq!(error.scope(), Some(&ErrorScope::Cursor(scope.clone())));
+        let event = observer.try_recv().expect("scoped termination");
+        assert_eq!(event.scope, EventScope::Cursor(scope.clone()));
+        assert!(matches!(event.event.as_ref(), SyncEvent::Terminated(_)));
+        assert!(observer.try_recv().is_err());
+        assert_eq!(fusion.publisher.coverage.pending_checkpoints(), 0);
+        assert!(fusion.cursors.snapshot(&scope).is_none());
     }
 
     fn clean_done() -> bifrost_types::InventoryEvent {

@@ -67,6 +67,11 @@ hot-path history without forgetting a partial union still in progress.
 Between passes a dead proof can stay retained; see Ledger compaction for why
 repair does not prune.
 
+Fusion checks the coverage scope on each inventory batch and completion
+before judging the report or publishing the event. A different scope
+terminates the walk with a scoped `Internal(AccountContract)` error.
+Acknowledging one folder must only raise or discharge debt in that folder.
+
 ### Proof and policy are separate axes
 
 `ProofStatus` is what the system knows (`Unresolved` / `Discharged`).

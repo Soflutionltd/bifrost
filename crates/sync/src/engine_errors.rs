@@ -121,6 +121,12 @@ pub(crate) fn inventory_completion_extent_contract_failure(scope: &CursorScope) 
     )
 }
 
+/// Fused inventory reported coverage outside the requested scope.
+#[must_use]
+pub(crate) fn inventory_coverage_scope_contract_failure(scope: &CursorScope) -> AccountError {
+    inventory_extent_contract_failure(scope, "inventory coverage names a different cursor scope")
+}
+
 fn inventory_extent_contract_failure(scope: &CursorScope, detail: &'static str) -> AccountError {
     let kind = bifrost_types::InternalErrorKind::AccountContract;
     bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Internal(

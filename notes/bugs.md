@@ -521,15 +521,3 @@ treat a redirect as possibly committed. A later DELETE response confirms
 only the final URL, and an inconclusive result names only that URL. Track
 distinct earlier DELETE targets where removal remains possible, and
 reconcile them even when the final hop confirms completion.
-
-## BUG-1075 - Fused inventory can persist coverage for another scope
-
-**Reported by:** backfill partition extent audit (lateral, source-traced).
-
-`InventoryFusion` checks the scope of an offered checkpoint but does not
-check the scope of the coverage beside it. A degraded batch can forward
-foreign-scope debt through `PageClaim::Debt`. A fresh completion can also
-attach foreign-scope proof to a valid checkpoint for the requested scope.
-The acknowledgement writer applies each report to its named domain, so
-acknowledging one folder can introduce or discharge debt in another. Check
-coverage scope on both fused inventory events before judgment or publication.
