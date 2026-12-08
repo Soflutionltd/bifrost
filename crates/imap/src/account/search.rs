@@ -39,11 +39,15 @@ pub(crate) fn search(
             // Checkout can authenticate a fresh session: its failures are
             // account-level even when a provider reports permission denial.
             let checkout = checkout_for_search(&account, &walk).await.map_err(err)?;
+            let (conn, epoch) = match open_for_search(&account, &walk, checkout).await {
+                Ok(opened) => opened,
+                Err(error) => {
+                    pager.skip_or_fail(&folder, err(error), SearchPhase::Selection)?;
+                    continue;
+                }
+            };
+            pager.check_epoch(&folder, epoch)?;
             let outcome = async {
-                let (conn, epoch) = open_for_search(&account, &walk, checkout)
-                    .await
-                    .map_err(err)?;
-                pager.check_epoch(&folder, epoch)?;
                 let uidvalidity = epoch.uidvalidity;
                 let timeout = account.command_timeout();
                 let (roots, matching) = match &plan.query {
@@ -120,7 +124,7 @@ pub(crate) fn search(
             }
             .await;
             if let Err(error) = outcome {
-                pager.skip_or_fail(&folder, error)?;
+                pager.skip_or_fail(&folder, error, SearchPhase::Execution)?;
             }
         }
         Ok(pager.finish())
@@ -165,11 +169,15 @@ pub(crate) fn search_messages(
             // Checkout can authenticate a fresh session: its failures are
             // account-level even when a provider reports permission denial.
             let checkout = checkout_for_search(&account, &walk).await.map_err(err)?;
+            let (conn, epoch) = match open_for_search(&account, &walk, checkout).await {
+                Ok(opened) => opened,
+                Err(error) => {
+                    pager.skip_or_fail(&folder, err(error), SearchPhase::Selection)?;
+                    continue;
+                }
+            };
+            pager.check_epoch(&folder, epoch)?;
             let outcome = async {
-                let (conn, epoch) = open_for_search(&account, &walk, checkout)
-                    .await
-                    .map_err(err)?;
-                pager.check_epoch(&folder, epoch)?;
                 let ids: Vec<u32> = match &plan.query {
                     SearchQuery::Server(criteria) => conn
                         .connection()
@@ -203,7 +211,7 @@ pub(crate) fn search_messages(
             }
             .await;
             if let Err(error) = outcome {
-                pager.skip_or_fail(&folder, error)?;
+                pager.skip_or_fail(&folder, error, SearchPhase::Execution)?;
             }
         }
         Ok(pager.finish())
@@ -916,7 +924,7 @@ fn decode_bound_position(
             SearchPosition::decode(take_cursor_field(&mut rest).ok_or_else(invalid)?, op)?.folder;
         let kind = *rest
             .first()
-            .filter(|kind| **kind <= 2)
+            .filter(|kind| **kind <= 3)
             .ok_or_else(invalid)?;
         rest = &rest[1..];
         if !skips.iter().any(|(known, _)| known == &folder) {
@@ -928,7 +936,8 @@ fn decode_bound_position(
 
 fn restored_runtime_skip(folder: &MailboxName, kind: u8, op: AccountOperation) -> SkippedScope {
     use bifrost_types::{
-        AccessCause, AccountErrorBuilder, PrimaryCause, RequestCause, ResourceKind, StateCause,
+        AccessCause, AccountErrorBuilder, PrimaryCause, ProtocolErrorKind, RequestCause,
+        ResourceKind, StateCause, WireCause,
     };
     let scope = super::folder_scope(folder);
     let cause = match kind {
@@ -939,9 +948,17 @@ fn restored_runtime_skip(folder: &MailboxName, kind: u8, op: AccountOperation) -
             // Rebuilt from a cursor byte: no server answered this page.
             evidence: bifrost_types::AbsenceEvidence::Local,
         }),
-        _ => PrimaryCause::State(StateCause::ScopeRevoked {
+        2 => PrimaryCause::State(StateCause::ScopeRevoked {
             scope: scope.clone(),
         }),
+        3 => PrimaryCause::Protocol {
+            kind: ProtocolErrorKind::MissingField,
+            wire: WireCause::MalformedResponse {
+                protocol: Protocol::Imap,
+                detail: None,
+            },
+        },
+        _ => unreachable!("validated search skip kind"),
     };
     SkippedScope {
         scope: bifrost_types::ErrorScope::Cursor(scope.clone()),
@@ -963,6 +980,12 @@ fn has_recipient_filter(filter: &SearchFilter) -> bool {
         SearchFilter::Not(inner) => has_recipient_filter(inner),
         _ => false,
     }
+}
+
+#[derive(Clone, Copy)]
+enum SearchPhase {
+    Selection,
+    Execution,
 }
 
 /// Pages a multi-folder search by position, not by offset.
@@ -1185,26 +1208,28 @@ impl<T> SearchPager<T> {
         &mut self,
         folder: &MailboxName,
         error: AccountError,
+        phase: SearchPhase,
     ) -> Result<(), AccountError> {
-        use bifrost_types::{AccessErrorKind, AccountErrorKind, ResourceKind, SyncStateErrorKind};
-        // A revoked or vanished folder must not hide healthy mail from an
-        // enterprise user. Account-wide and ambiguous failures still abort so
-        // loss of connectivity never appears as an empty search result.
-        if !matches!(
-            error.kind(),
-            AccountErrorKind::Authorization(AccessErrorKind::PermissionDenied)
-                | AccountErrorKind::NotFound(ResourceKind::Mailbox)
-                | AccountErrorKind::SyncState(SyncStateErrorKind::ScopeRevoked)
-        ) {
-            return Err(error);
-        }
+        use bifrost_types::{
+            AccessErrorKind, AccountErrorKind, ProtocolErrorKind, ResourceKind, SyncStateErrorKind,
+        };
+        // Enterprise users expect to find healthy mail when a folder is
+        // inaccessible or its search response omits data needed for a result.
+        // Selection, framing and transport can fail before a search reply
+        // exists. Preserve those failures so users can see why the call stopped.
+        let kind = match error.kind() {
+            AccountErrorKind::Authorization(AccessErrorKind::PermissionDenied) => 0,
+            AccountErrorKind::NotFound(ResourceKind::Mailbox) => 1,
+            AccountErrorKind::SyncState(SyncStateErrorKind::ScopeRevoked) => 2,
+            AccountErrorKind::Protocol(ProtocolErrorKind::MissingField)
+                if matches!(phase, SearchPhase::Execution) =>
+            {
+                3
+            }
+            _ => return Err(error),
+        };
         // A later page may resume beyond this folder. Enterprise users reading
         // only that page must still see that the walk omitted some mail.
-        let kind = match error.kind() {
-            AccountErrorKind::Authorization(_) => 0,
-            AccountErrorKind::NotFound(_) => 1,
-            _ => 2,
-        };
         if !self.runtime_skips.iter().any(|(known, _)| known == folder) {
             self.runtime_skips.push((folder.clone(), kind));
         }

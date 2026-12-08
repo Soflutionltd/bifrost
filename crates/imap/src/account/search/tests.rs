@@ -884,7 +884,9 @@ fn search_quarantines_folder_failures_without_claiming_a_complete_total() {
             AccountOperation::SearchMessages,
         )
         .unwrap();
-        pager.skip_or_fail(&folder, error.clone()).unwrap();
+        pager
+            .skip_or_fail(&folder, error.clone(), SearchPhase::Execution)
+            .unwrap();
         pager
             .accept(
                 &MailboxName::new("Z").unwrap(),
@@ -922,7 +924,11 @@ fn search_does_not_quarantine_account_or_query_failures() {
             AccountOperation::SearchMessages,
         )
         .unwrap();
-        assert!(pager.skip_or_fail(&folder, error).is_err());
+        assert!(
+            pager
+                .skip_or_fail(&folder, error, SearchPhase::Execution)
+                .is_err()
+        );
     }
 }
 
@@ -951,7 +957,9 @@ fn discovery_gaps_join_folder_failures_once_and_respect_mail_restrictions() {
         let mut pager = SearchPager::<u32>::new(&SearchRequest::default(), None, op).unwrap();
         pager.include_discovery_skips(&skips, None);
         pager.include_discovery_skips(&skips, None);
-        pager.skip_or_fail(&folder, error.clone()).unwrap();
+        pager
+            .skip_or_fail(&folder, error.clone(), SearchPhase::Execution)
+            .unwrap();
         let page = pager.finish();
         assert_eq!(page.skipped_scopes.len(), 2);
         assert_eq!(page.estimated_total, None);
@@ -989,14 +997,16 @@ async fn search_pages_expose_open_discovery_gaps_on_both_surfaces() {
 #[test]
 fn runtime_search_skips_survive_every_continuation_and_deduplicate_discovery() {
     for op in [AccountOperation::Search, AccountOperation::SearchMessages] {
-        for kind in 0..=2 {
+        for kind in 0..=3 {
             let folder = MailboxName::new("A/shared").unwrap();
             let healthy = MailboxName::new("Z").unwrap();
             let skip = restored_runtime_skip(&folder, kind, op);
             let mut request = SearchRequest::default();
             request.limit = Some(1);
             let mut pager = SearchPager::new(&request, None, op).unwrap();
-            pager.skip_or_fail(&folder, skip.error.clone()).unwrap();
+            pager
+                .skip_or_fail(&folder, skip.error.clone(), SearchPhase::Execution)
+                .unwrap();
             let epoch = crate::types::UidValidity::new(7).unwrap();
             pager
                 .accept(&healthy, epoch, vec![(1, 1), (2, 2), (3, 3)], |uid| uid)
