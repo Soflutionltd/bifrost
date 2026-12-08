@@ -1208,6 +1208,13 @@ pub(crate) struct BackfillDiscard {
     pub(crate) scope: CursorScope,
     segment: u64,
     fence: ScopeFence,
+    /// A copy of a recorded loss's request (what `detach` sends), as opposed
+    /// to a walk's own discard decision. A recorded copy is current only while
+    /// the request map still holds an equal entry: once a successful discard
+    /// settled it or a reset took it, the copy has nothing left to answer for,
+    /// and acting on it again would delete progress made since under the same
+    /// scope fence.
+    recorded: bool,
 }
 
 /// The incarnation an inventory walk started under: its scope and the scope
@@ -1283,6 +1290,7 @@ impl LossLedger {
                     scope: scope.clone(),
                     segment,
                     fence,
+                    recorded: true,
                 },
             );
     }
@@ -3094,14 +3102,16 @@ impl PendingCoverage {
     /// The request is stamped with this attachment's segment and the scope's
     /// fence at recording time. It is settled in exactly one place: the
     /// writer's successful unbounded discard of a CURRENT request
-    /// (`take_backfill_discard`). Whatever is left at teardown is drained by
-    /// `detach` (`take_backfill_discards`) and sent before the writer goes.
+    /// (`take_backfill_discard`). Whatever is left at teardown is copied by
+    /// `detach` (`outstanding_backfill_discards`) and sent before the writer
+    /// goes; the map keeps each entry until the writer settles or takes it.
     /// A reset or account clear that outdates a request does not leave it
     /// behind: a row-preserving reset takes it after each fence raise and owes
-    /// a durable backfill purge mark in its place (`carry_backfill_loss`), and
-    /// the account clear takes every request and owes the mark only while its
-    /// clear failed. A stale request that still reaches the writer (one the
-    /// detach drain took before such a reset's turn) is refused by its stamp.
+    /// a durable backfill purge mark in its place (`carry_backfill_loss`), a
+    /// deletion settles it in the same cut as each fence raise (it owes its
+    /// own backfill purge), and the account clear takes every request and owes
+    /// the mark only while its clear failed. A detach copy that reaches the
+    /// writer after such a reset is refused, the reset having taken the entry.
     pub(crate) fn note_undelivered_publication(&self, id: &AckToken) {
         let Some(Checkpoint::Backfill(checkpoint)) = id.1.checkpoint.as_ref() else {
             return;
@@ -3199,10 +3209,31 @@ impl PendingCoverage {
         outstanding
     }
 
-    /// Take every outstanding request. For teardown only: `detach` drains these
-    /// while no walk is left to answer for its own scope. Stale entries among
-    /// them are refused by the writer's stamp check, so nothing else needs to
-    /// prune them.
+    /// Copy every outstanding request, leaving the map as it is. For teardown:
+    /// `detach` sends these while no walk is left to answer for its own scope.
+    ///
+    /// A copy, not a drain, because `detach` runs outside writer order. A
+    /// reset or account clear queued ahead of the copy must still find the
+    /// request in its own turn and carry the loss as a durable purge mark; a
+    /// drained request was invisible to it, reached the writer stale after it
+    /// and was refused, and the next attachment resumed past the lost page. A
+    /// consumer permit issued in that window likewise must still see the loss.
+    /// The writer accepts a copy only while an equal entry stands
+    /// (`backfill_discard_is_current`), so a copy whose request was settled or
+    /// taken first is refused rather than deleting again.
+    #[must_use]
+    pub(crate) fn outstanding_backfill_discards(&self) -> Vec<BackfillDiscard> {
+        self.loss
+            .discard_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Take every outstanding request. For the account clear, inside its
+    /// writer turn, which owes a purge for what it takes.
     #[must_use]
     pub(crate) fn take_backfill_discards(&self) -> Vec<BackfillDiscard> {
         self.loss
@@ -3225,13 +3256,35 @@ impl PendingCoverage {
             scope: scope.clone(),
             segment: self.segment,
             fence,
+            recorded: false,
         }
     }
 
     /// Check before any writer mutation or await. The writer serializes resets
     /// with deletion, and the segment also rejects a different attachment.
+    ///
+    /// A recorded copy must also still be in the request map. The fence and
+    /// the entry are read under the primary ledger lock, the order loss
+    /// recording takes them in, so a fence raised outside the writer turn
+    /// cannot fall between the two reads.
     pub(crate) fn backfill_discard_is_current(&self, request: &BackfillDiscard) -> bool {
-        self.segment == request.segment && self.scope_fence(&request.scope) == request.fence
+        if self.segment != request.segment {
+            return false;
+        }
+        let ledger = self.guard();
+        if ledger.fences.scope_fence(&request.scope) != request.fence {
+            return false;
+        }
+        let current = !request.recorded
+            || self
+                .loss
+                .discard_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&request.scope)
+                == Some(request);
+        drop(ledger);
+        current
     }
 
     /// Whether no scope or account reset has closed since the walk stamped
@@ -3699,6 +3752,17 @@ impl PendingCoverage {
     /// and no window between retiring a publication and releasing its capacity.
     pub(crate) fn invalidate_scope(&self, scope: &CursorScope) -> CoverageClaim {
         self.invalidate_in(scope, None, None, false)
+    }
+
+    /// [`Self::invalidate_scope`] for a scope deletion, which also settles the
+    /// scope's discard request under the same lock that raises the fence. The
+    /// deletion owes its own backfill purge, so the request has nothing left
+    /// to ask; left in the map it would be stale but still taken, by scope, by
+    /// a later restart or failed account clear, which would then owe a purge
+    /// against the replacement walk's rows. A loss recorded after the raise is
+    /// current and stays.
+    pub(crate) fn invalidate_scope_deleting(&self, scope: &CursorScope) -> CoverageClaim {
+        self.invalidate_in(scope, None, None, true)
     }
 
     /// The BACKFILL half of the same operation: retire and fence only this

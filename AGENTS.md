@@ -222,6 +222,7 @@ Per-crate architecture and conventions. Single source of truth for current code 
 - `reference/mime.md` - bifrost-mime: placement above bifrost-types, address-list parsing, header decoding bounds, Message-ID extraction, the submission-envelope resolver, the renderer and its current header-writer limits.
 - `reference/net.md` - bifrost-net shared HTTP transport: retry, rate-limiting, observability; and bifrost-net-core, the HTTP-free account plumbing beneath it.
 - `reference/sasl.md` - bifrost-sasl published shared SASL crate: `Secret`, `SaslError`, `ScramHash`, the pure SCRAM/CRAM functions, and the error-mapping contract with the protocol crates.
+- `reference/how-to-write-docs.md` - house rules for prose in `docs/` and `reference/`: page kinds, the page-size cap and index-plus-subpages split, voice, say-each-fact-once, no history in durable docs, heading citations. Read it before editing either tree.
 - `reference/brokkr-check.md` - where `brokkr check`'s wall time goes, why the test profile and sweeps are shaped as they are, and the rules that keep the check fast.
 - `reference/sync.md` - bifrost-sync engine: scheduler, multiplexer, partitioned backfill, push reconciler, mutation pipeline, checkpoint envelope versioning, scope lifecycle.
 

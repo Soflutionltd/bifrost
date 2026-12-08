@@ -58,50 +58,17 @@ constraints are listed at `run_subscribe`. No test scripts a create 409 yet;
 the useful one (an unresolved duplicate fails the whole request, rolls back
 this request's created rows, keeps earlier leases) belongs with the build.
 
-## BUG-191 - A Graph claims challenge's `claims` value never reaches sign-in
+## BUG-855 - IMAP attachment-name matching misses across a final sigma
 
-**Reported by:** the Graph claims-challenge classification fix (spar review).
+**Reported by:** the JMAP client-verified attachment-name search (spar lateral).
 
-Graph now classifies a Bearer `WWW-Authenticate` challenge with
-`error="insufficient_claims"` as `Authentication(ReauthorizationRequired)`
-(`is_claims_challenge` in `crates/graph/src/account/graph_error.rs`). That is
-the right kind, but recovery is incomplete: Microsoft requires the challenge's
-`claims` value to be passed into the authorization request, and for an
-authentication-context (`acrs`) step-up an ordinary sign-in can succeed without
-the required claim, so the resource challenges again - a reauth loop. Nothing
-carries the value: `AccountError` has no consumer-readable slot for it,
-`TokenSource` has no refresh-with-claims, and on a 401 bifrost-net spends its
-forced refresh without claims and builds `AuthLost` without reading the
-header (the 401 header survives only as response evidence). A fix needs a
-contract across bifrost-types (structured payload and its export tier),
-bifrost-net (do not silent-refresh a claims 401; keep the claims), the token
-source, and ratatoskr's MSAL call. Covers both the 401 and 403 paths.
-Not probe-blocked: buildable hermetically, left unbuilt for size. The nearest
-precedent is `access_needed` in `crates/types/src/error/recovery.rs`, which
-fills `RemediationAction` from a chain cause; claims differ in being an owned,
-tenant-policy-revealing string, so the new cause needs a wire-ledger encoding
-and an export-tier ruling (internal only is the likely answer), and
-`Reauthorize` gains a payload (its only production match is in
-`crates/types/src/error/recovery.rs`; the jmap match is a test assertion).
-A Graph-plus-types slice alone cannot fix recovery, because bifrost-net may
-spend the first 401 on an ordinary token refresh before Graph sees the claims
-challenge.
-
-## BUG-200 - JMAP attachment-name search on servers without the Cyrus extension
-
-**Reported by:** the attachment-search contract fix (spar, lateral).
-
-`SearchFilter::Attachment(Name)` now sends Cyrus' `attachmentName` when the
-session advertises `https://cyrusimap.org/ns/jmap/mail`. Every other JMAP
-server (Stalwart has no such condition) still refuses it `Unsupported`, so an
-Outlook user there cannot search attachments by name. The remaining candidate
-is client verification against `bodyStructure` names, which needs its own
-paging contract: the search cursor is a bare server position pinned to
-`queryState` and `total` is the server's, so local filtering cannot reuse
-either. A local evaluator can stay exact under `Or` and `Not` only by
-enumerating a safe superset (`hasAttachment` is not a proven one; a message
-with no attachment satisfies `Not(Name)`), and thread collapse must follow
-matching.
+IMAP's local `Attachment(Name)` evaluator (`crates/imap/src/account/search/`)
+compares lowercased strings. `str::to_lowercase` applies the final-sigma rule,
+so a filename "ΟΣ.pdf" folds to "ος.pdf" while the term "Σ.pdf" folds to
+"σ.pdf": the literal substring misses, and `Not(Name)` shows that message as
+a false hit. The JMAP verifier folds per character (`char::to_lowercase`) for
+this reason; IMAP should use the same context-free fold on both operands.
+Not verified by running code on the IMAP side.
 
 ## BUG-209 - A Graph card cannot open while its photo is unreadable
 
@@ -199,35 +166,6 @@ unprobed. Microsoft does document a shared-calendar `ErrorItemNotFound` caused
 by connection-specific ids, which is a routing hazard rather than denial. If a
 probe shows REST masks denial, the REST 404 for a non-primary mailbox should
 be `Ambiguous` at the Graph classifier.
-
-## BUG-429 - IMAP PIM hydration publishes a body-less row as a complete message
-
-**Reported by:** cold review of the UID-less FETCH probe (codex; read from
-source, not reproduced).
-
-`fetch_to_message_in` in `crates/imap/src/account/message.rs` builds a
-`Message` from whatever the merged FETCH row carries: a row with the UID but
-no requested body section (for example a lone unsolicited `FETCH (UID 3 FLAGS
-(\Seen))` while the body arrived in a row without a UID) hydrates as a
-successful message with no body or attachments. The batch lane refuses the
-same shape (`hydrate_planned` fails with Protocol MissingField). The PIM
-lane's tolerance of missing FLAGS is a recorded choice; whether a missing
-requested body should fail `message_hydrate` / `thread_hydrate` the same way
-needs its own ruling.
-
-## BUG-456 - IMAP multi-folder search aborts on one folder's provider malfunction
-
-**Reported by:** the attachment-search NOT change (lateral, codex spar; read
-from source, not reproduced).
-
-The search pager's `skip_or_fail` in `crates/imap/src/account/search.rs`
-records a skip only for PermissionDenied, a vanished mailbox or a revoked
-scope; every other error aborts the whole `search_messages` request. A
-`ProviderFailure::Missing` from one folder (a FETCH answering a UID without
-BODYSTRUCTURE, or a negated attachment-search leaf answered with an
-unmodelled ESEARCH option) therefore hides the healthy folders' results too.
-Needs a ruling: whether a per-folder provider malfunction should be a
-visible recorded skip, as a revoked folder is, rather than a request abort.
 
 ## BUG-262 - Graph reschedule writes the deferred stamp without queue evidence
 
@@ -341,22 +279,6 @@ the hit as a lone message. Neither provider has been observed sending such a
 hit.
 
 
-## BUG-519 - Raw send bytes are classified by declaration, never checked against the wire
-
-**Reported by:** the binary-over-BDAT and SMTPUTF8 fix (codex spar
-01a23e44, lateral; traced from source, not reproduced).
-
-`EnvelopeBuilder::mail_options` (`crates/smtp/src/transport/smtp/client/envelope.rs`)
-now reads SMTPUTF8 and BINARYMIME needs off the bytes through
-`bifrost_mime::scan_wire_requirements`, but it never checks the physical
-octets against what they declare. Caller-supplied raw bytes with an
-undeclared NUL, a bare CR or an over-998-octet line in a nominally 7bit body
-pass `is_ascii()` and go over DATA; a non-ASCII header octet that is not
-valid UTF-8 (raw Latin-1) gets SMTPUTF8, which does not legalize it (RFC 6532
-section 3.1). The typed builders never produce these. Fix would refuse such
-bytes as `invalid_input` before MAIL FROM; that is a new refusal on the raw
-path and wants its own ruling.
-
 ## BUG-544 - Opaque composite attachments and signed entities are not checked against their container
 
 **Reported by:** the owned outbound Content-Type grammar (cold reviews and
@@ -407,17 +329,6 @@ engine can act on. That is a cursor format change and wants its own ruling.
 Failing the open when advertised `UTF8=ACCEPT` is refused was considered and
 rejected: it would make every server that advertises but refuses unusable.
 
-## BUG-554 - The renderer does not check Content-ID syntax
-
-**Reported by:** codex spar of T-mime5, lateral (source-traced; pre-existing).
-
-`attachment_entity` (`crates/mime/src/render.rs`) writes any sanitized
-Content-ID as `<id>` through `HeaderValue::MessageIds`, which refuses only
-controls and overlong lines, not the `id-left@id-right` shape (RFC 2045
-section 7, RFC 5322 msg-id). `content_id = "logo"` goes out as `<logo>`.
-Refusing it would break forwarding real mail whose inline parts carry such
-ids, so the right answer (refuse, repair, or keep as received) wants a ruling.
-
 ## BUG-687 - Graph `$search` escaping is unprobed
 
 **Reported by:** codex spar of T-rawq (source-traced; pre-existing).
@@ -449,46 +360,17 @@ Gmail ever returns such a criterion, and what it matches, needs a live probe;
 the probe's answer decides between canonicalizing on read and keeping it as a
 native-field-only value.
 
-## BUG-749 - An IMAP send whose Message-ID fields compete reports the first
+## BUG-810 - JMAP draft send selects an author from only the last From field
 
-**Reported by:** codex spar of T-receipt, lateral (source-traced;
-pre-existing).
-
-`HeaderMap::submission_message_id` (`crates/mime/src/header.rs`) takes the
-first structural angle-bracketed id across every Message-ID field, so a raw or
-draft message carrying two different ids goes out with both and reports
-`imapmsgid1:` of the first, while another reader may select the second and
-split the conversation. `draft_send` finalization keeps such a draft as
-written, since it only rewrites when no structural id exists. Refusing
-competing ids as `Request(Malformed)` on both lanes would be a new refusal
-(the raw lane included) and needs a ruling. Related reading question: a raw
-message whose only Message-ID is a bare (non-angle) value is sent as given
-and correlates by an `imaplocal1:` token, though the bytes do carry an id
-other readers accept.
-
-## BUG-761 - A JMAP draft replacement mints under the last of several raw From fields
-
-**Reported by:** codex spar of T-mime3, lateral (source-traced, not tested).
-
-`mint_message_id` (`crates/jmap/src/sync/pim/draft_update.rs`) takes the
-author from `Email.from`, which RFC 8621 defines as the LAST From header
-field. A stored draft with two From fields (`a@one.test`, then `b@two.test`)
-reads as a single author, so the replacement's id is minted under
-`two.test`, while both writers carry every raw From field (the splice keeps
-them; `write_rebuilt` copies them through `carried_top_level_headers`). The
-single-author rule should judge the From fields the replacement will emit,
-e.g. through `header:From:all` or the blob the splice already downloads.
-
-## BUG-641 - JMAP duration grammar refuses week combinations RFC 8984 may allow
-
-**Reported by:** codex spar of T-jcal, lateral (unverified against the ABNF).
-
-`duration_parts` (`crates/jmap/src/calendar_event/value.rs`) accepts a week
-only alone (`P2W`), refusing `P1W1D` and `P1WT1H`, and the scalar test pins
-`P1W1D` as invalid; `reference/jmap.md` states week-only as enforced. Codex
-reads RFC 8984 section 1.4.6 as allowing weeks with days and time. A server
-sending such a duration fails the event's hydration. Check the ABNF; if it
-allows them, accept and split them like any other days-plus-time duration.
+`draft_send` in `crates/jmap/src/sync/pim/submission.rs` treats a singleton
+`Email.from` as proof that the saved draft has one author. RFC 8621 projects
+only the last From field into that property. A stored draft with multiple raw
+From fields can pass this check, select the last author's submission
+identity, and use that author for a scheduled send's envelope. When a send
+requests an origination stamp, `restamp_draft` also uses that author to mint a
+Message-ID even though the splice carries the other From fields. Check the
+full set of fields before selecting the author or staging the send. This is
+source-traced.
 
 ## BUG-642 - A Graph reply threads for its recipients but not in the sender's own conversation
 
@@ -521,16 +403,6 @@ old query shape are live questions. (2) Live confirmation that Graph accepts
 the hydration follow-up's query shape (a refusal fails every draft reopen),
 and that Graph omits the expansion only when nothing matched rather than
 ever dropping it silently, since an omission reads as a clear.
-
-## BUG-684 - Graph public-folder messages never report reply threading
-
-**Reported by:** scout of T-gthread, lateral.
-
-The EWS public-item projections (`message_from_ews_item` in
-`crates/graph/src/account/pim/hydrate.rs`, and `public_folder.rs`) set
-`in_reply_to: None` and `references` empty unconditionally; the `GetItem`
-shape asks for neither `InReplyTo` nor `References`. Asking for them would
-let a public-folder discussion thread.
 
 ## BUG-645 - A Graph series start moved via a UTC round-trip may rezone the series to UTC
 
@@ -593,29 +465,33 @@ treatment. Until it is settled a patch carrying one all-day bound is refused
 established, such a patch could be written in the untouched bound's zone and
 ordered against it.
 
-## BUG-666 - A loss drained at detach before a queued reset is refused stale after it
+## BUG-820 - Account clear pass 2 takes discard requests recorded after its own fence raise
 
-**Reported by:** spar on T-discard (codex), lateral; narrowed by T-sync666,
-whose spar found the residue. Read from source, not run.
+**Reported by:** BUG-666 spar (codex), lateral. Read from source, not run.
 
-A row-preserving reset (and an account clear) now takes the scope's
-outstanding discard request after each fence raise and owes a durable
-backfill purge mark in its place (`carry_backfill_loss` in
-`crates/sync/src/engine/writer/reset.rs`). What it cannot see is a request
-already out of the map: detach (`crates/sync/src/engine/mod.rs`, the
-`take_backfill_discards` loop) drains requests outside writer order, so when a
-Restart, Disable or account clear is queued ahead of the drained discard, the
-reset finds nothing, raises the fence, keeps the rows, and the discard then
-arrives stale and is refused. The next attachment has neither the request nor
-a mark and resumes past the hole (or a `Fixed` plan skips). Fix: detach peeks
-instead of draining (a non-destructive read in `cursor/coverage.rs`), so a
-reset ordered first converts the map entry and the copy arrives stale
-harmlessly, while a discard ordered first is current and settles it; or a
-writer-turn drain message. Both were outside T-sync666's files. The same
-drain opens a window for consumer backfill permits: `issue_backfill_permit`
-refuses while a current request stands, but a request detach already drained
-is invisible to it, so a permit issued in that window is handed the row past
-the hole (the drained discard revokes it only when it later deletes).
+`reset_account_for_schema_recovery` (`crates/sync/src/engine/writer/reset.rs`)
+raises the pass-2 fence with `invalidate_account`, then awaits
+`reconcile_checkpoint_write`, and only then calls `take_backfill_discards`, so
+it can take a request recorded after the pass-2 raise - current, and about a
+walk the clear did not outdate. After a committed clear it is dropped without a
+purge; after a failed one it becomes a purge mark (conservative). The comment
+"A request recorded after pass 2 is current and stays outstanding" is not what
+the code guarantees. Shape: take the requests in the same coverage cut as each
+fence raise (as a scope deletion now does with `invalidate_scope_deleting`).
+
+## BUG-821 - A refused-publication loss recorded after detach's copy is never sent
+
+**Reported by:** BUG-666 spar (codex), lateral. Read from source, not run.
+
+Teardown makes the receiver-departure sweep inert, but
+`PendingCoverage::note_undelivered_publication`
+(`crates/sync/src/cursor/coverage.rs`) has no teardown check, and timed-out
+workers are aborted without joining. A worker can record a scope's first loss
+after `detach` took its one-shot `outstanding_backfill_discards` snapshot, so
+that scope is absent from the worklist, the request dies with the attachment,
+and the rows past the hole survive into the next one. Pre-existing (the old
+drain had the same one-shot cut). Covering it needs a cutoff that synchronizes
+with every loss producer, or a re-snapshot after the workers are gone.
 
 ## BUG-736 - An outstanding backfill discard request can outlive every owner in its attachment
 
@@ -654,19 +530,38 @@ request under the same reset fence after an earlier discard settled it.
 Separately, a loss recorded while a consumer persist's store write is in
 flight is not seen by that persist's watermark check.
 
-## BUG-731 - A DAV MOVE answered 207 Multi-Status with an unreadable body is taken as a committed move
+## BUG-850 - A MOVE whose outcome is unknown does not say where to check
 
-**Reported by:** codex spar of T-caldav2, lateral; narrowed by T-calzone.
+**Reported by:** codex spar of BUG-731, lateral.
 
-`DavDispatch::move_resource` (`crates/dav-core/src/dispatch.rs`) now reads a
-207 body and refuses the move with a failed member's own status
-(`move_member_failure`). What remains: a 207 whose body is empty of failures
-only because it could not be read (truncated before `</response>`, malformed,
-or a member status line with no readable code) still counts as moved, and a
-move-only update then reports success without a destination. The honest
-answer is "outcome unknown": a `Reconcile(CheckTarget)` error the way a MOVE
-dropped mid-flight already classifies, which needs an AccountError built with
-acknowledged-but-unreadable transmission evidence, not a status error.
+`DavDispatch::move_resource` (`crates/dav-core/src/dispatch.rs`) answers a
+MOVE dropped mid-flight, and a 207 it cannot read, with
+`Reconcile(CheckTarget)`, but the error carries no structured target: the
+`Destination` the answered hop actually sent (rebased across redirects, see
+`Evidenced::sent_destination`) is dropped. Absence at the source alone cannot
+tell a landed move from a delete elsewhere, so a consumer reconciling has to
+reconstruct the destination itself, wrongly after a redirect.
+
+## BUG-852 - The shared Multi-Status parser accepts text after the root closes
+
+**Reported by:** cold review of BUG-731, lateral. Read from source, not run.
+
+`parse_multistatus` (`crates/dav-core/src/multistatus.rs`) accumulates
+character data with an empty element stack and returns `Ok` at EOF, since it
+checks only that a root was seen and the stack is empty. A body such as
+`...</d:multistatus>garbage` is not well-formed XML yet parses as complete for
+every listing lane. The MOVE verdict guards itself (the body must end at a
+closing tag); the parser does not.
+
+## BUG-851 - A DAV DELETE answered 207 Multi-Status is taken as done without reading the body
+
+**Reported by:** scout of BUG-731, lateral. Read from source, not run.
+
+`DavDispatch::delete_resource` (`crates/dav-core/src/dispatch.rs`) treats any
+2xx as success, so a 207 whose body names a failed member (RFC 4918 section
+9.6.1: a DELETE that failed for some member answers 207, for example 423
+Locked) reports a delete that did not happen. MOVE reads its 207
+(`move_multistatus_verdict`); DELETE and the PUT paths do not.
 
 ## BUG-657 - JMAP cannot update, delete or answer a single edited occurrence
 
@@ -698,3 +593,118 @@ later occurrences follow DST instead of elapsed time. Fixing it means carrying
 extent intent on `CalendarEvent` / `EventPatch` / `EventCreate` (for example a
 `Duration { days, exact }` beside or instead of `end`), projected by every
 provider. A shared-model product decision; nobody has ruled on it.
+
+
+## BUG-800 - JMAP duration time validation accepts noncanonical RFC 8984 forms
+
+**Reported by:** codex link of BUG-641, lateral.
+
+The time branch of `duration_parts` in
+`crates/jmap/src/calendar_event/value.rs` only checks unit order and a
+nine-digit fraction limit. This accepts `PT1H1S` even though the ABNF in
+RFC 8984 section 1.4.6 requires a minute component between hours and
+seconds. It also accepts `PT1.0S` and `PT1.10S`, which the same section
+excludes through its fractional-second canonicalization requirements.
+Determine where tolerant inbound parsing is appropriate and enforce the
+canonical form when constructing outbound wire values.
+
+## BUG-805 - Verify EWS FindItem threading for long public-folder References
+
+**Reported by:** codex link of BUG-684, lateral. Suspected, unverified
+against Exchange.
+
+Microsoft's FindItem documentation limits streamable properties to the first
+512 bytes (255 characters for Unicode). Public-folder inventory projects
+`PidTagInternetReferences` from the FindItem response. If Exchange applies
+the limit to this extended string property, the inventory chain can lose
+recent ancestors or end in a partial Message-ID while GetItem carries the
+full value. Verify whether this applies to the extended property and, if so,
+decide how to recover complete threading without point-reading every listed
+post.
+
+[FindItem operation](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/finditem-operation)
+
+
+## BUG-815 - SMTP wire preflight does not verify each entity's transfer encoding
+
+The raw SMTP preflight checks transport framing and exposed headers, but
+the BODY parameter applies to the transaction as a whole. For example,
+`Content-Transfer-Encoding: 7bit\r\n\r\ncaf\xe9` is eligible for
+BODY=8BITMIME even though the MIME entity explicitly promises ASCII. A
+binary sibling also allows the transaction to carry NUL in a part
+explicitly declared 7bit. Per-entity encoding validation needs to account
+for a multipart container's declared encoding and its children's
+encodings. Source-traced while adding SMTP wire preflight.
+
+## BUG-830 - IMAP draft submission attributes an omitted FETCH body to the caller
+
+**Reported by:** review of the shared IMAP hydration body selector (read from
+source).
+
+In `crates/imap/src/account/compose/mod.rs`, draft submission folds the FETCH
+rows for the requested UID and decodes the whole body. If the tagged OK
+includes a UID-bearing row without the requested body bytes, the code stops
+before SMTP but uses `pim_malformed`, reporting `Request(Malformed)` with
+`ClientBug` recovery. A live draft with an omitted payload should report the
+provider omission as `Protocol(MissingField)` under `DraftSend` and retain
+evidence that submission was unsent. The no-row case needs its own absence
+classification.
+
+## BUG-825 - A claims challenge on an anonymous Graph request is offered as the account's sign-in
+
+**Reported by:** the claims-challenge delivery fix (spar review, lateral).
+
+`execute_aux` in `crates/graph/src/client.rs` sends `AuxTarget::Anonymous`
+requests (pre-authenticated upload-session URLs) with no account bearer, but
+their failures enter the same Graph error funnel. A 401, or a 403 carrying a
+Bearer `insufficient_claims` challenge, from such an endpoint therefore
+classifies as the account's `ReauthorizationRequired` and its claims ride
+`RemediationAction::Reauthorize`, although the endpoint never saw the token a
+sign-in would replace. The 401-as-reauthorization half predates the claims
+payload. A fix needs credential provenance on the error context (did this
+request carry the account's token?) so only an authenticated request's
+challenge drives account recovery; what an unauthenticated upload's refusal
+should be instead (likely a restart of the upload session) is part of it.
+
+## BUG-826 - No in-request claims-aware token refresh
+
+**Reported by:** the claims-challenge delivery fix (spar, lateral; a proposal,
+not a defect).
+
+On a 401 claims challenge bifrost-net calls the ordinary
+`TokenSource::refresh_if_unchanged`, so a source that could satisfy the claims
+silently (MSAL silent acquisition with `claims`, which covers many Continuous
+Access Evaluation events) never learns them in-request; the request ends in
+`AuthLost` carrying the challenge and the consumer recovers out of band. A
+`refresh_with_claims(used, &ClaimsChallenge)` hook, defaulting to the ordinary
+refresh and threaded through `OAuthRefresher`'s single flight, would turn
+those into a transparent retry. It needs a ruling on flight keying (waiters
+with different claims) and does not cover 403 or `$batch` challenges, which
+have no refresh path.
+
+## BUG-827 - A stalled error body discards a 401 or 403's classification
+
+**Reported by:** the claims-challenge delivery fix (spar review, lateral).
+
+In `crates/net/src/request.rs` the error-status branch drains the capped body
+(`read_capped_response_body(...).await?`) before the 401 refresh arm and before
+any status evidence is built. A response whose headers arrived (a 401 or 403
+with a claims challenge, or any refusal) but whose body stalls returns the
+deadline error instead, so the classification the headers already proved is
+lost. Pre-existing for every status refinement; the claims challenge is one
+more header-borne answer it drops.
+
+## BUG-828 - Graph envelope refinement is skipped under attempt history
+
+**Reported by:** the claims-challenge delivery fix (spar review, lateral).
+
+`graph_envelope_evidence` in `crates/graph/src/account/graph_error.rs` reads
+`Status`, `RateLimited` and `RetryBudgetExhausted` but not
+`bifrost_net::Error::AttemptHistory`, so a Graph refusal that ends a retried
+request (a 403 `AdminConsentRequired` after a 503, a 400 `InvalidDeltaToken`
+after a timeout) falls to bifrost-net's status table and loses its typed
+Graph classification. The claims challenge no longer depends on it (bifrost-net
+reads it under `StatusPolicy::claims_challenge_on_403`), but every other
+`GraphSignal` does. A fix must keep the attempt history's commit evidence,
+which `net_to_account_error` currently gets only from bifrost-net's own
+projection.

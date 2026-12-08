@@ -130,6 +130,101 @@ async fn a_row_preserving_reset_carries_a_recorded_loss_as_a_purge() {
     }
 }
 
+/// `detach` sends the outstanding requests outside writer order. A restart
+/// queued ahead of the sent copy must still find the loss and carry it, and
+/// the copy must then be refused rather than act.
+///
+/// Ablation: making `outstanding_backfill_discards` drain the map leaves the
+/// restart nothing to carry, so no purge is owed and the resume read answers
+/// the seeded row.
+#[tokio::test]
+async fn a_reset_ahead_of_a_detach_copy_still_carries_the_loss() {
+    let scope = folder("inbox");
+    let h = harness(Some(backfill_row(&scope, b"past-the-hole"))).await;
+    h.coverage.note_undelivered(&scope, 1);
+    let copies = h.coverage.outstanding_backfill_discards();
+    assert_eq!(copies.len(), 1);
+
+    h.writer
+        .reset_scope_for_restart(scope.clone())
+        .await
+        .expect("restart");
+    let reply = h
+        .writer
+        .discard_backfill_progress(copies[0].clone())
+        .await
+        .expect("writer alive")
+        .expect("discard answered");
+    assert!(
+        matches!(reply, crate::engine::writer::DiscardReply::Stale(_)),
+        "the copy arrives after the reset took its request: {reply:?}"
+    );
+
+    let durable = h.store.get_ledger(&h.account).await.expect("ledger");
+    assert!(durable.purge_owed(&scope, PurgeLane::Backfill));
+    let (_, resume) = h
+        .writer
+        .issue_backfill_permit(scope)
+        .await
+        .expect("resume read");
+    assert_eq!(resume, None, "the next walk must replay the lost page");
+}
+
+/// A detach copy of a request the writer already settled must not delete
+/// again: under the same scope fence it would remove progress made since.
+///
+/// Ablation: dropping the map-membership check from
+/// `backfill_discard_is_current` answers the second copy `Deleted`.
+#[tokio::test]
+async fn a_settled_request_refuses_its_detach_copy() {
+    let scope = folder("inbox");
+    let h = harness(Some(backfill_row(&scope, b"past-the-hole"))).await;
+    h.coverage.note_undelivered(&scope, 1);
+    let copy = h.coverage.outstanding_backfill_discards().remove(0);
+    let first = h
+        .writer
+        .discard_backfill_progress(copy.clone())
+        .await
+        .expect("writer alive")
+        .expect("discard answered");
+    assert!(matches!(
+        first,
+        crate::engine::writer::DiscardReply::Deleted(_)
+    ));
+    assert!(!h.coverage.backfill_loss_outstanding(&scope));
+    let second = h
+        .writer
+        .discard_backfill_progress(copy)
+        .await
+        .expect("writer alive")
+        .expect("discard answered");
+    assert!(
+        matches!(second, crate::engine::writer::DiscardReply::Stale(_)),
+        "a settled request's copy must not act again: {second:?}"
+    );
+}
+
+/// A deletion settles the scope's request in the cut that raises its fence:
+/// left in the map, a later restart would take it by scope and owe a purge
+/// against the replacement walk's rows.
+///
+/// Ablation: `reset_scope` calling plain `invalidate_scope` for a deletion
+/// leaves the entry for the restart to take.
+#[tokio::test]
+async fn a_deletion_settles_the_request_it_outdates() {
+    let scope = folder("inbox");
+    let h = harness(None).await;
+    h.coverage.note_undelivered(&scope, 1);
+    h.writer
+        .reset_scope_for_deletion(scope.clone())
+        .await
+        .expect("deletion");
+    assert!(
+        !h.coverage.take_backfill_discard(&scope),
+        "the deletion owes its own purge; the request must not outlive it"
+    );
+}
+
 /// Without a recorded loss the same resets keep the rows, which the next
 /// incarnation is entitled to resume from.
 #[tokio::test]

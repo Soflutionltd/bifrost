@@ -566,7 +566,12 @@ impl DetachingAccount {
         // have left.
         let writer_deadline = tokio::time::Instant::now() + timeout;
         if let Some(writer) = teardown_writer {
-            for request in slot.coverage.take_backfill_discards() {
+            // Copies, not a drain: the map keeps each request until the writer
+            // settles it, so a reset queued ahead of a copy still carries the
+            // loss, and the copy then arrives refused. A user whose folder
+            // restarted after a page was lost expects the missing mail
+            // replayed, whichever reached the writer first.
+            for request in slot.coverage.outstanding_backfill_discards() {
                 let scope = request.scope.clone();
                 let recv =
                     match tokio::time::timeout_at(writer_deadline, writer.enqueue_discard(request))

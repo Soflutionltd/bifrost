@@ -5293,7 +5293,7 @@ async fn drained_discards_cannot_delete_post_reset_backfill() {
             // An unrelated reset must not suppress a current loss on this scope.
             coverage.note_undelivered(&scope, 1);
             let request = coverage
-                .take_backfill_discards()
+                .outstanding_backfill_discards()
                 .pop()
                 .expect("current loss");
             writer

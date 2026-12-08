@@ -79,9 +79,8 @@ impl Writer {
     /// watermark, so the resume read is refused (`Superseded`, retry) and a
     /// persist under the permit is too.
     ///
-    /// Not covered: a request `detach` drained before this turn (its discard
-    /// reaches the writer after the read, and revokes the permit when it
-    /// deletes, but the attempt has been handed the position), and a loss
+    /// A request `detach` has already sent still counts: detach sends copies
+    /// and the entry stands until the writer settles it. Not covered: a loss
     /// recorded while a persist's store write is in flight.
     pub(super) async fn issue_backfill_permit(
         &mut self,
@@ -482,7 +481,11 @@ impl Writer {
         // scope could register a further publication: invalidation
         // would then retire it, but its debt was never in the
         // persisted snapshot, so the obligation vanished.
-        let mut debt = coverage.invalidate_scope(&scope);
+        let mut debt = if delete_backfill {
+            coverage.invalidate_scope_deleting(&scope)
+        } else {
+            coverage.invalidate_scope(&scope)
+        };
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
             store
@@ -594,7 +597,11 @@ impl Writer {
         // moved past it - so a late acknowledgement cannot re-create
         // the cursor row this reset deleted. Ids minted after this
         // point (the re-establish) sit above the fence.
-        debt = coverage.invalidate_scope(&scope);
+        debt = if delete_backfill {
+            coverage.invalidate_scope_deleting(&scope)
+        } else {
+            coverage.invalidate_scope(&scope)
+        };
         let owes_loss = !delete_backfill
             && carry_backfill_loss(
                 &coverage,
@@ -656,8 +663,9 @@ impl Writer {
 /// check and the raise. A current request recorded after the raise is taken
 /// too; the mark is the stronger form of what it asks, so nothing is lost.
 ///
-/// Not covered: a request the detach drain took out of the map before this
-/// reset's turn reaches the writer after it, stale, and is refused.
+/// A request `detach` already sent stays in the map until the writer acts on
+/// it (detach sends copies), so a reset queued ahead of that copy still takes
+/// it here, and the copy is refused when it arrives.
 pub(super) fn carry_backfill_loss(
     coverage: &PendingCoverage,
     store: &super::FencedStore,

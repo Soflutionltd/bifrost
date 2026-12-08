@@ -1840,9 +1840,9 @@ for that generation. A watermark that moved by the end of the read answers
 `Error::Superseded` instead of the position, and a `persist` under a permit
 whose watermark has since moved answers `Error::Superseded` and writes
 nothing: a user whose backfill lost a page expects it replayed, not resumed
-past. Two windows stay open: a request `detach` drained before the issue turn
-(its discard revokes the permit when it deletes, after the position was
-handed out), and a loss recorded while a persist's store write is in flight. A
+past. A request `detach` has already sent still refuses the permit: detach
+sends copies and the entry stands until the writer settles it. One window
+stays open: a loss recorded while a persist's store write is in flight. A
 helper
 built after a reset for work begun before it is indistinguishable from fresh
 work; the method's doc makes that ordering the caller's. A completion partition
@@ -3677,12 +3677,15 @@ after the furthest acknowledged window, which sits past the hole. So
 `walk_from_scratch`; and because that note dies with the attachment while the
 rows do not, the scope's backfill rows are also dropped
 (`WriterRequest::DiscardBackfillProgress`, rows only: no cursor, no ledger).
-Detach carries each drained loss request's recording-time scope fence and
-coverage instance segment through asynchronous writer queue admission. The scope
-fence includes account-wide resets. Before changing completion state, retiring
+Detach carries a copy of each outstanding loss request, with its
+recording-time scope fence and coverage instance segment, through asynchronous
+writer queue admission, and leaves the request in the map. The scope fence
+includes account-wide resets. Before changing completion state, retiring
 publications or deleting rows, the writer drops requests superseded by a reset
-or issued by another attachment. Draining never refreshes this stamp: a reset
-between loss recording and draining must also protect the replacement walk.
+or issued by another attachment, and drops a detach copy whose request the map
+no longer holds (settled by an earlier discard, or taken by a reset). Copying
+never refreshes the stamp: a reset between loss recording and the copy's turn
+must also protect the replacement walk.
 Every orchestrator discard uses this same stamped request and writer check:
 loss noticed when resuming a parked walk, cleanup before a from-scratch retry,
 and loss detected at walk completion. At new walk entry the fence is read
@@ -3693,10 +3696,12 @@ instance segment. Queue admission never adopts a replacement fence. The private
 writer protocol requires a stamp, so no producer can opt out of the check.
 There is one settlement rule, implemented once in the writer's `discard_backfill`:
 a request is settled only when a CURRENT request's unbounded delete succeeds.
-Neither the orchestrator, nor a scope reset, nor an account clear settles; a
-reset moves the fence and so turns every earlier request stale instead. A stale
-success reply therefore cannot remove a replacement walk's newly recorded loss
-request.
+The orchestrator never settles. A reset moves the fence, turning every earlier
+request stale, and removes the scope's request in its own writer turn: a
+restart, disable or account clear takes it and owes a backfill purge mark in
+its place, and a scope deletion, which owes its own backfill purge, settles it
+under the lock that raises the fence. A stale success reply therefore cannot
+remove a replacement walk's newly recorded loss request.
 A current request still deletes resume rows; a sibling scope reset leaves it
 current. The lifecycle reservation keeps the old writer's drain, or its abort
 and observed exit, ahead of a same-account attach, and the instance check independently rejects foreign
@@ -3761,17 +3766,17 @@ settles that mark first, so the rows past the hole and a `Fixed` plan's
 completion marker are gone before anything resumes. A user whose folder
 restarted after a page was lost expects the missing mail replayed. A request
 taken in the reset's second pass whose mark cannot be written makes the reset
-answer `Err`. The gap: detach drains the request map outside writer order, so
-a request it drained before a queued reset's turn reaches the writer after it,
-stale, and is refused; nothing carries that loss.
+answer `Err`. Detach runs outside writer order, which is why it sends copies
+rather than draining the map: a reset queued ahead of a copy still finds the
+request and carries it, and the copy is refused when it arrives.
 
 **The discard is requested when the loss is recorded, and settled only by a
 delete that succeeded.** `note_undelivered` records the scope in a request
 set, because every trigger that ran at walk end lived in the attachment that
 saw the loss and the orchestrator returns on shutdown from inside its
 partition loop. The writer settles only the walk's OWN scope at walk end or
-before its retry because that delete is the whole repair asked for; `detach` drains
-what is left while the writer is still alive. A failed delete leaves the
+before its retry because that delete is the whole repair asked for; `detach` sends
+copies of what is left while the writer is still alive. A failed delete leaves the
 request outstanding, and so does the writer's `WalkNotWhole` discard, which is
 ceilinged at the refused marker and therefore not the whole repair; the
 rescan's reopen and its pre-retry discard are what settle that one.
