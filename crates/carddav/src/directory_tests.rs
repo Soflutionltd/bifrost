@@ -988,18 +988,23 @@ async fn directory_review_admits_redirected_writes_to_siblings() {
         let requests = transcripts(&script);
         assert_eq!(requests.len(), 5);
         assert_eq!(requests[4].url, format!("{BASE}/protected-other/a/one.vcf"));
-        if door == "move" {
-            let error = result.expect_err("the original MOVE destination is unresolved");
-            assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
-            let rebased = format!("{BASE}/protected-other/b/one.vcf");
-            assert_eq!(
-                error.scope().and_then(ErrorScope::object_id),
-                Some(rebased.as_str())
-            );
-            assert_eq!(requests[4].headers["destination"], rebased);
-        } else {
-            result.expect("safe redirected write");
+        if door == "delete" {
+            result.expect("safe redirected delete");
+            continue;
         }
+        let error = result.expect_err("the earlier write target is unresolved");
+        assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+        let effective = if door == "move" {
+            let rebased = format!("{BASE}/protected-other/b/one.vcf");
+            assert_eq!(requests[4].headers["destination"], rebased);
+            rebased
+        } else {
+            requests[4].url.clone()
+        };
+        assert_eq!(
+            error.scope().and_then(ErrorScope::object_id),
+            Some(effective.as_str())
+        );
     }
 }
 

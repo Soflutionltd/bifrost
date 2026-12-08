@@ -746,14 +746,12 @@ impl Account for CalDavAccount {
                     AccountOperation::EventCreate,
                 )
                 .await
-                // The URL and the UID are minted LOCALLY, so nothing else in the
-                // failure names them. A dropped create-PUT derives
-                // `Reconcile(CheckTarget)`, and a consumer told to check a
-                // target the error does not identify can only re-create - two
-                // copies of one event, which is exactly what the unreplayable
-                // declaration exists to prevent. The scope carries the minted
-                // URL (whose final segment is the UID) so the probe is possible.
+                // Keep any effective target the dispatcher found. If it
+                // supplied no scope, the minted URL identifies this create.
                 .map_err(|error| {
+                    if error.scope().is_some() {
+                        return error;
+                    }
                     error
                         .clone()
                         .into_builder()

@@ -935,16 +935,18 @@ write; the proven refusals of `bifrost_net::is_proven_refusal` (401, 429, 405,
 501) are not ambiguous. DAV selects client refusals and 501 as data, and checks
 earlier outcomes with net's ledger before consuming an unreplayable failure.
 A terminal 412 after a proven 401/429 refusal is a conflict. An earlier possible
-commit requires reconciliation for MOVE or create-PUT when the final hop
-returns 405/501. For MOVE and its fallback create-PUT, a successful final hop
-also requires reconciliation if an earlier hop may have written to a
-different destination. An uncertain relocation names a candidate contact in
-its error scope and lists multiple candidates as typed destination targets
-when needed. See `reference/caldav.md` for the shared relocation rules.
-Relocation returns
-Before, MovedThenPut or CopiedThenDelete progress. contact_update attaches once:
-committed Moved/Copied steps are Blocking, with source/destination contact
-identities; the Updated/Deleted primary is Repeatable and scoped to its target.
+commit requires reconciliation for MOVE, create-only PUT and conditional update
+PUT when the final hop returns 405/501. A final success also requires
+reconciliation if an earlier hop may have written to a distinct target. The
+scope identifies the effective candidate when that hop may have committed.
+Standalone creates use the minted URL if the dispatcher has no scope. Read
+back the candidates before retrying to check for duplicate contacts or edits
+to another contact. See [CalDAV's shared write rules](caldav.md#the-shared-layer-bifrost-dav-core).
+
+Relocation returns Before, MovedThenPut or CopiedThenDelete progress.
+Committed Moved/Copied steps are Blocking and name their source and destination.
+If the post-MOVE edit needs reconciliation, the Updated primary retains all
+candidate subjects alongside the committed MOVE.
 The unchanged leaf supplies Application::from_leaf, recovery, hints and evidence.
 Retryable leaves project CheckTarget and ObserveOnly without dedupe; terminal
 and auth/permission leaves preserve their class and historical effects.

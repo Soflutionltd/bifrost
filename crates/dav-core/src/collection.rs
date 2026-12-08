@@ -396,6 +396,18 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         condition: PutCondition,
         operation: AccountOperation,
     ) -> Result<(String, Option<String>), AccountError> {
+        self.put_at_with_move(url, body, condition, operation, None)
+            .await
+    }
+
+    pub(crate) async fn put_at_with_move(
+        &self,
+        url: &str,
+        body: String,
+        condition: PutCondition,
+        operation: AccountOperation,
+        committed_move: Option<&bifrost_types::StepTargets>,
+    ) -> Result<(String, Option<String>), AccountError> {
         let mut request = self
             .dispatch
             .request(Method::PUT, url)
@@ -409,7 +421,10 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             response,
             earlier_may_have_committed,
             ..
-        } = self.dispatch.send_put_request(request, operation).await?;
+        } = self
+            .dispatch
+            .send_put_request(request, operation, committed_move)
+            .await?;
         if response.status.is_success() {
             Ok((
                 response.url.as_str().to_owned(),

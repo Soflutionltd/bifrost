@@ -776,13 +776,12 @@ impl Account for CardDavAccount {
                     AccountOperation::ContactCreate,
                 )
                 .await
-                // The URL and the UUID are minted LOCALLY, so nothing else in
-                // the failure names them. A dropped create-PUT derives
-                // `Reconcile(CheckTarget)`, and a consumer told to check a
-                // target the error does not identify can only re-create - two
-                // copies of one contact, which is what the unreplayable
-                // declaration exists to prevent. Twin of `event_create`'s.
+                // Keep any effective target the dispatcher found. If it
+                // supplied no scope, the minted URL identifies this create.
                 .map_err(|error| {
+                    if error.scope().is_some() {
+                        return error;
+                    }
                     error
                         .clone()
                         .into_builder()

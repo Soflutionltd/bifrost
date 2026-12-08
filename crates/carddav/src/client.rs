@@ -1212,46 +1212,70 @@ mod tests {
         );
     }
 
-    /// A dropped create names the target the consumer is told to check.
-    ///
-    /// Twin of `bifrost-caldav`'s
-    /// `a_dropped_create_names_the_target_to_reconcile_against`. The URL and the
-    /// UUID are minted locally in `contact_create`, so nothing on the wire knows
-    /// them; without the scope, the `Reconcile(CheckTarget)` the unreplayable
-    /// declaration buys is unactionable and the consumer can only re-create -
-    /// the duplicate the declaration exists to prevent.
     #[tokio::test]
-    async fn a_dropped_create_names_the_target_to_reconcile_against() {
+    async fn uncertain_standalone_create_names_the_targets() {
         use bifrost_types::account::Account as _;
 
-        let script = dav_script([dav_dropped_after_send()]);
-        let client = Arc::new(CardDavClient::with_account_net(
-            "https://dav.example.test",
-            scripted_dav_net(&script),
-        ));
-        let account = crate::account::CardDavAccount::for_tests(
-            client,
-            "https://dav.example.test/books/work/",
-        );
+        let effective = "https://dav.example.test/books/work/effective.vcf";
+        for (replies, redirected) in [
+            (vec![dav_dropped_after_send()], false),
+            (
+                vec![
+                    dav_redirect(StatusCode::TEMPORARY_REDIRECT, effective),
+                    bifrost_net::test_support::canned(StatusCode::CREATED, b""),
+                ],
+                true,
+            ),
+        ] {
+            let script = dav_script(replies);
+            let client = Arc::new(CardDavClient::with_account_net(
+                "https://dav.example.test",
+                scripted_dav_net(&script),
+            ));
+            let account = crate::account::CardDavAccount::for_tests(
+                client,
+                "https://dav.example.test/books/work/",
+            );
 
-        let error = account
-            .contact_create(bifrost_types::ContactCreate {
-                address_book_id: Some(bifrost_types::AddressBookId(
-                    "https://dav.example.test/books/work/".to_string(),
-                )),
-                display_name: Some("One".to_string()),
-                ..Default::default()
-            })
-            .await
-            .expect_err("a dropped create must fail");
+            let error = account
+                .contact_create(bifrost_types::ContactCreate {
+                    address_book_id: Some(bifrost_types::AddressBookId(
+                        "https://dav.example.test/books/work/".to_string(),
+                    )),
+                    display_name: Some("One".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .expect_err("an uncertain create needs read-back");
 
-        let Some(bifrost_types::ErrorScope::Contact { id }) = error.scope() else {
-            panic!("a dropped create must name its minted target: {error:?}");
-        };
-        assert!(
-            id.0.starts_with("https://dav.example.test/books/work/") && id.0.ends_with(".vcf"),
-            "the scope must carry the minted resource URL: {id:?}"
-        );
+            let Some(bifrost_types::ErrorScope::Contact { id }) = error.scope() else {
+                panic!("a dropped create must name its minted target: {error:?}");
+            };
+            let requests = transcripts(&script);
+            let minted = requests[0].url.as_str();
+            assert_eq!(id.0, if redirected { effective } else { minted });
+            assert!(matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::Reconcile(_)
+            ));
+            if redirected {
+                let primary = error
+                    .partial_commit()
+                    .expect("two create targets")
+                    .primary();
+                assert_eq!(primary.effect, Some(bifrost_types::StepEffect::Created));
+                let targets: Vec<_> = primary
+                    .targets
+                    .refs
+                    .iter()
+                    .map(|target| {
+                        assert_eq!(target.role, bifrost_types::TargetRole::Destination);
+                        target.scope.object_id().unwrap()
+                    })
+                    .collect();
+                assert_eq!(targets, [effective, minted]);
+            }
+        }
     }
 
     /// The `MOVE` leg of a relocate must not be replayed either.

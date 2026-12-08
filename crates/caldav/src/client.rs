@@ -1213,58 +1213,85 @@ mod tests {
         );
     }
 
-    /// A dropped create names the target the consumer is told to check.
-    ///
-    /// The URL and the UID are minted locally in `event_create`, so nothing on
-    /// the wire and nothing in the status ladder knows them. Without the scope,
-    /// the `Reconcile(CheckTarget)` that the unreplayable declaration buys is
-    /// unactionable - a consumer that cannot identify the target can only
-    /// re-create, which is the duplicate the declaration exists to prevent.
     #[tokio::test]
-    async fn a_dropped_create_names_the_target_to_reconcile_against() {
+    async fn uncertain_standalone_create_names_the_targets() {
         use bifrost_types::account::Account as _;
 
-        let script = dav_script([dav_dropped_after_send()]);
-        let client = Arc::new(CalDavClient::with_account_net(
-            "https://dav.example.test",
-            scripted_dav_net(&script),
-        ));
-        let account =
-            crate::account::CalDavAccount::for_tests(client, "https://dav.example.test/cal/work/");
+        let effective = "https://dav.example.test/cal/work/effective.ics";
+        for (replies, redirected) in [
+            (vec![dav_dropped_after_send()], false),
+            (
+                vec![
+                    dav_redirect(StatusCode::TEMPORARY_REDIRECT, effective),
+                    bifrost_net::test_support::canned(StatusCode::CREATED, b""),
+                ],
+                true,
+            ),
+        ] {
+            let script = dav_script(replies);
+            let client = Arc::new(CalDavClient::with_account_net(
+                "https://dav.example.test",
+                scripted_dav_net(&script),
+            ));
+            let account = crate::account::CalDavAccount::for_tests(
+                client,
+                "https://dav.example.test/cal/work/",
+            );
 
-        let error = account
-            .event_create(bifrost_types::EventCreate {
-                calendar_id: bifrost_types::CalendarId(
-                    "https://dav.example.test/cal/work/".to_string(),
-                ),
-                title: Some("one".to_string()),
-                description: None,
-                location: None,
-                start: bifrost_types::EventTime::from_observed(
-                    "2026-06-02T09:00:00Z".to_string(),
-                    None,
-                ),
-                end: bifrost_types::EventTime::from_observed(
-                    "2026-06-02T10:00:00Z".to_string(),
-                    None,
-                ),
-                status: bifrost_types::EventStatus::Confirmed,
-                availability: bifrost_types::EventAvailability::Busy,
-                visibility: bifrost_types::EventVisibility::Default,
-                organizer: None,
-                attendees: Vec::new(),
-                recurrence: bifrost_types::EventRecurrence::default(),
-            })
-            .await
-            .expect_err("a dropped create must fail");
+            let error = account
+                .event_create(bifrost_types::EventCreate {
+                    calendar_id: bifrost_types::CalendarId(
+                        "https://dav.example.test/cal/work/".to_string(),
+                    ),
+                    title: Some("one".to_string()),
+                    description: None,
+                    location: None,
+                    start: bifrost_types::EventTime::from_observed(
+                        "2026-06-02T09:00:00Z".to_string(),
+                        None,
+                    ),
+                    end: bifrost_types::EventTime::from_observed(
+                        "2026-06-02T10:00:00Z".to_string(),
+                        None,
+                    ),
+                    status: bifrost_types::EventStatus::Confirmed,
+                    availability: bifrost_types::EventAvailability::Busy,
+                    visibility: bifrost_types::EventVisibility::Default,
+                    organizer: None,
+                    attendees: Vec::new(),
+                    recurrence: bifrost_types::EventRecurrence::default(),
+                })
+                .await
+                .expect_err("an uncertain create needs read-back");
 
-        let Some(bifrost_types::ErrorScope::Event { id }) = error.scope() else {
-            panic!("a dropped create must name its minted target: {error:?}");
-        };
-        assert!(
-            id.0.starts_with("https://dav.example.test/cal/work/") && id.0.ends_with(".ics"),
-            "the scope must carry the minted resource URL: {id:?}"
-        );
+            let Some(bifrost_types::ErrorScope::Event { id }) = error.scope() else {
+                panic!("a dropped create must name its minted target: {error:?}");
+            };
+            let requests = transcripts(&script);
+            let minted = requests[0].url.as_str();
+            assert_eq!(id.0, if redirected { effective } else { minted });
+            assert!(matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::Reconcile(_)
+            ));
+            if redirected {
+                let primary = error
+                    .partial_commit()
+                    .expect("two create targets")
+                    .primary();
+                assert_eq!(primary.effect, Some(bifrost_types::StepEffect::Created));
+                let targets: Vec<_> = primary
+                    .targets
+                    .refs
+                    .iter()
+                    .map(|target| {
+                        assert_eq!(target.role, bifrost_types::TargetRole::Destination);
+                        target.scope.object_id().unwrap()
+                    })
+                    .collect();
+                assert_eq!(targets, [effective, minted]);
+            }
+        }
     }
 
     /// A create whose recurrence was read `incomplete` is refused before any
@@ -2346,6 +2373,53 @@ mod tests {
             )
             .await
             .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn redirected_move_edit_reconciles_without_losing_the_committed_move() {
+        let destination = "https://dav.example.test/cal/personal/one.ics";
+        let effective = "https://dav.example.test/cal/personal/other.ics";
+        let script = dav_script([
+            Canned::from(tagged(StatusCode::OK, MOVED_ICS, Some("\"v1\""))),
+            Canned::from(tagged(StatusCode::CREATED, "", None)),
+            Canned::from(tagged(StatusCode::OK, MOVED_ICS, Some("\"v2\""))),
+            dav_redirect(StatusCode::TEMPORARY_REDIRECT, effective),
+            Canned::from(tagged(StatusCode::NO_CONTENT, "", None)),
+        ]);
+        let error = relocate_with_edits(&script)
+            .await
+            .expect_err("the successful PUT does not settle the earlier edit");
+        assert!(matches!(
+            error.recovery(),
+            bifrost_types::RecoveryClass::Reconcile(_)
+        ));
+        assert_eq!(
+            error.scope().and_then(ErrorScope::object_id),
+            Some(effective)
+        );
+        let record = error.partial_commit().expect("the move committed");
+        let primary = record.primary();
+        assert_eq!(primary.effect, Some(bifrost_types::StepEffect::Updated));
+        assert_eq!(primary.application, bifrost_types::Application::Uncertain);
+        let edited: Vec<_> = primary
+            .targets
+            .refs
+            .iter()
+            .map(|target| {
+                assert_eq!(target.role, bifrost_types::TargetRole::Subject);
+                target.scope.object_id().unwrap()
+            })
+            .collect();
+        assert_eq!(edited, [effective, destination]);
+        let [moved] = record.steps() else {
+            panic!("expected one committed MOVE");
+        };
+        assert_eq!(moved.effect(), Some(bifrost_types::StepEffect::Moved));
+        assert!(matches!(
+            moved.outcome(),
+            bifrost_types::StepOutcome::Committed
+        ));
+        assert_eq!(moved.targets().refs[1].scope.object_id(), Some(destination));
     }
 
     /// A move with edits never overwrites a concurrent edit: the MOVE is

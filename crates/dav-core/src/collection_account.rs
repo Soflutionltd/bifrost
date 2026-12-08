@@ -630,15 +630,16 @@ impl<D: Dialect> DavCollectionAccount<D> {
             // A weak or absent validator on the read-back keeps `If-Match: *`,
             // the accepted loss of every weak-validator update: the window
             // between this read and the write stays open on such servers.
-            // The content write's effective URL is where the resource lives
-            // once it succeeds; until then the MOVE's destination is the
-            // committed target a failure reports.
+            // A completed edit returns its effective URL. If the edit needs
+            // read-back, include the committed MOVE so the user can find the
+            // moved item and check the edit separately.
             return client
-                .put_at(
+                .put_at_with_move(
                     &served.uri,
                     body,
                     PutCondition::from_etag(served.etag.as_deref()),
                     operation,
+                    Some(&Self::relocation_targets(source.url, &destination)),
                 )
                 .await
                 .map(|(written, _)| written)
@@ -702,6 +703,11 @@ impl<D: Dialect> DavCollectionAccount<D> {
         let (error, source, destination, committed, effect, subject) = match failure {
             RelocateFailure::Before(error) => return error,
             RelocateFailure::MovedThenPut { destination, error } => {
+                // The dispatcher attaches the committed MOVE when it records
+                // uncertain edit targets, so both are available in one plan.
+                if error.partial_commit().is_some() {
+                    return error;
+                }
                 let subject = destination.clone();
                 (
                     error,
@@ -739,10 +745,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
         ));
         record.committed(
             committed,
-            StepTargets::complete(vec![
-                TargetRef::new(TargetRole::Source, D::item_scope(source)),
-                TargetRef::new(TargetRole::Destination, D::item_scope(destination)),
-            ]),
+            Self::relocation_targets(&source, &destination),
             StepReplay::Blocking,
         );
         error
@@ -751,6 +754,16 @@ impl<D: Dialect> DavCollectionAccount<D> {
             .partial_commit(record)
             .try_build()
             .expect("valid relocation record")
+    }
+
+    fn relocation_targets(source: &str, destination: &str) -> StepTargets {
+        StepTargets::complete(vec![
+            TargetRef::new(TargetRole::Source, D::item_scope(source.to_owned())),
+            TargetRef::new(
+                TargetRole::Destination,
+                D::item_scope(destination.to_owned()),
+            ),
+        ])
     }
 }
 

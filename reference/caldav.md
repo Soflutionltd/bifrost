@@ -1868,18 +1868,21 @@ a queued 405. A direct 412, including one after proven 401/429 refusals, remains
 a conflict. Before consuming a non-success response on an unreplayable request,
 DAV feeds the earlier outcomes through net's `AttemptLedger`; earlier possible
 commits go through `Response::into_status_error` and reconciliation instead of
-triggering a false conflict. For MOVE and create-PUT this includes a terminal
-405/501 after a possibly committed hop. Only a conclusive MOVE refusal can
-start copy-then-delete, because the earlier destination may already hold the
-item.
+triggering a false conflict. For MOVE, create-only PUT and conditional update
+PUT, this includes a terminal 405/501 after a possibly committed hop. Only a
+conclusive MOVE refusal can start copy-then-delete, because the earlier
+destination may already hold the item.
 
 **Multi-step failures preserve the leaf.** Relocation returns shared
 Before, MovedThenPut or CopiedThenDelete progress, and the public update attaches
 a record exactly once. The plan protects committed Blocking moves/copies
 without reclassifying the later error or restating an idempotency override.
-RSVP likewise records the scheduling submission separately. The leaf's own
-classification prefix, timing and scope survive; operation recovery follows the
-record. Both dialects pin the failed cleanup through their relocation transcripts.
+RSVP likewise records the scheduling submission separately. The leaf's
+classification prefix and timing survive. When the post-MOVE edit requires
+reconciliation, the effective edit subject stays in the error scope
+and the Updated primary retains all candidate subjects. The committed Moved step
+keeps the original source and the confirmed MOVE destination. The user can
+locate the moved item and check which resources received the edit.
 
 One failure is deliberately NOT treated as reaching the server: a token source
 that cannot mint a credential. `transport_error` stamps `Attempt(Unsent)`, since
@@ -1895,13 +1898,17 @@ comes out `Authentication(ReauthorizationRequired)` or
 transport classification. Without the split a permanently revoked bearer token
 became an endless retry with no reauthorization signal.
 
-**A `Reconcile(CheckTarget)` must name the target.** `event_create` /
-`contact_create` mint the resource URL and the UID locally, so a dropped
-create-PUT carries nothing that identifies what to probe - and a consumer told to
-check an unnamed target can only re-create, which is the duplicate the whole
-declaration exists to prevent. Both create paths therefore stamp the minted URL
-as an `ErrorScope` on the failure. Pinned by
-`a_dropped_create_names_the_target_to_reconcile_against` in both crates.
+**A `Reconcile(CheckTarget)` names the candidate target.** For create-only PUT
+and conditional update PUT, a completed final hop still requires reconciliation
+if an earlier hop could have written to a distinct DAV resource. The error scope
+names the final candidate when it may have committed. The partial-commit record
+lists distinct create destinations or update subjects when several are possible.
+Equivalent URL spellings count as one resource. A final refusal excludes its
+target unless an earlier hop also used it.
+
+Standalone creates keep the dispatcher's scope and use the locally minted URL
+when the error has no scope. Users need the actual candidate URLs to check for
+duplicates or edits to another resource before retrying.
 
 Finally the XML decoding primitives, in `bifrost_dav_core::xml`: `local_name`,
 `normalize_etag`, `resolve_href`, `push_text`, `trimmed`, plus `escape_xml` and
