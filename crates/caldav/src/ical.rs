@@ -923,14 +923,7 @@ pub(crate) fn patch_to_ical(
             replace_names.extend(["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"]);
         }
     }
-    if patch.attendees.is_some() {
-        for attendee in &merged.attendees {
-            replacements.push(attendee_to_line(attendee)?);
-        }
-        replace_names.push("ATTENDEE");
-    }
-
-    let removed = master
+    let mut removed = master
         .props
         .iter()
         .zip(&master.span.prop_lines)
@@ -938,23 +931,53 @@ pub(crate) fn patch_to_ical(
             replace_names
                 .iter()
                 .any(|replace| prop.name.eq_ignore_ascii_case(replace))
-                // An ATTENDEE whose value is no scheduling address never
-                // reached the projected list the caller edited, so the
-                // caller cannot have meant to remove it: keep its line.
-                && !(prop.name.eq_ignore_ascii_case("ATTENDEE")
-                    && cal_address(&prop.value).is_none())
         })
         .map(|(_, line)| *line)
         .collect::<Vec<_>>();
+    let mut edited = Vec::new();
+    if patch.attendees.is_some() {
+        let mut pending = merged.attendees.iter().map(Some).collect::<Vec<_>>();
+        let mut raw_lines = LineReader::from_slice(raw_ical.as_bytes()).flatten();
+        for (prop, &number) in master.props.iter().zip(&master.span.prop_lines) {
+            if prop.name != "ATTENDEE" {
+                continue;
+            }
+            // A row that never projected was outside the caller's edit.
+            let Some(stored) = attendee_from_property(prop) else {
+                continue;
+            };
+            let Some(slot) = pending
+                .iter_mut()
+                .find(|slot| slot.is_some_and(|attendee| attendee.address == stored.address))
+            else {
+                removed.push(number);
+                continue;
+            };
+            let attendee = slot.take().expect("matched attendee");
+            if *attendee != stored {
+                let raw = raw_lines
+                    .find(|line| line.number() == number)
+                    .ok_or(PatchError::NoSpliceableVevent)?;
+                edited.push((
+                    number,
+                    attendee_edit(raw.as_str(), &prop.value, &stored, attendee)?,
+                ));
+            }
+        }
+        for attendee in pending.into_iter().flatten() {
+            replacements.push(attendee_to_line(attendee)?);
+        }
+    }
+
     let insert_at = master.span.first_nested.unwrap_or(master.span.end);
-    let mut body = splice_lines(raw_ical, insert_at, &removed, replacements)
+    let mut body = splice_lines(raw_ical, insert_at, &removed, replacements, &edited)
         .ok_or(PatchError::NoSpliceableVevent)?;
     // Both the move and bounds checks must read the generated clock from
     // the resource itself, including a local label absent from the tz database.
     if let Some(component) = fixed.as_ref().and_then(FixedStart::component) {
         let insert_at = calendar_child_line(&body).ok_or(PatchError::NoSpliceableVevent)?;
-        body =
-            splice_lines(&body, insert_at, &[], component).ok_or(PatchError::NoSpliceableVevent)?;
+        body = splice_lines(&body, insert_at, &[], component, &[])
+            .ok_or(PatchError::NoSpliceableVevent)?;
     }
     // Overrides and RDATE / EXDATE lines are kept verbatim, but they are read
     // on the master's `DTSTART` clock and in its date-or-time mode, so an edit
@@ -1106,8 +1129,8 @@ fn define_written_zones(
         }
     }
     let insert_at = calendar_child_line(&body).ok_or(PatchError::NoSpliceableVevent)?;
-    let defined =
-        splice_lines(&body, insert_at, &[], components).ok_or(PatchError::NoSpliceableVevent)?;
+    let defined = splice_lines(&body, insert_at, &[], components, &[])
+        .ok_or(PatchError::NoSpliceableVevent)?;
     if projected_times(&body) != projected_times(&defined) {
         return Err(PatchError::Write(WriteError {
             field: "start",
@@ -2989,7 +3012,7 @@ fn check_written_bounds(
                 .filter(|(prop, _)| prop.name == "DTEND" || prop.name == "DURATION")
                 .map(|(_, line)| *line)
                 .collect::<Vec<_>>();
-            splice_lines(body, block.span.end, &removed, Vec::new())
+            splice_lines(body, block.span.end, &removed, Vec::new(), &[])
                 .ok_or(BoundsRefusal::Unreadable)
         }
     }
@@ -3242,23 +3265,95 @@ fn attendee_to_line(attendee: &EventAttendee) -> Result<String, WriteError> {
         line.push_str(&param_value("attendee name", name)?);
     }
     line.push_str(";ROLE=");
-    line.push_str(match attendee.role {
-        AttendeeRole::Required => "REQ-PARTICIPANT",
+    line.push_str(ical_attendee_role(attendee.role));
+    line.push_str(";PARTSTAT=");
+    line.push_str(ical_rsvp_status(attendee.status));
+    push_cal_address(&mut line, "attendee address", &attendee.address)?;
+    Ok(line)
+}
+
+fn ical_attendee_role(role: AttendeeRole) -> &'static str {
+    match role {
         AttendeeRole::Optional => "OPT-PARTICIPANT",
         AttendeeRole::Resource => "NON-PARTICIPANT",
         AttendeeRole::Chair => "CHAIR",
-        AttendeeRole::Unknown | _ => "REQ-PARTICIPANT",
-    });
-    line.push_str(";PARTSTAT=");
-    line.push_str(match attendee.status {
+        _ => "REQ-PARTICIPANT",
+    }
+}
+
+fn ical_rsvp_status(status: RsvpStatus) -> &'static str {
+    match status {
         RsvpStatus::Accepted => "ACCEPTED",
         RsvpStatus::Declined => "DECLINED",
         RsvpStatus::Tentative => "TENTATIVE",
         RsvpStatus::Delegated => "DELEGATED",
-        RsvpStatus::NeedsAction | RsvpStatus::Unknown | _ => "NEEDS-ACTION",
-    });
-    push_cal_address(&mut line, "attendee address", &attendee.address)?;
-    Ok(line)
+        _ => "NEEDS-ACTION",
+    }
+}
+
+fn attendee_edit(
+    raw: &str,
+    value: &str,
+    stored: &EventAttendee,
+    edited: &EventAttendee,
+) -> Result<String, PatchError> {
+    let header = raw
+        .strip_suffix(value)
+        .and_then(|header| header.strip_suffix(':'))
+        .ok_or(PatchError::NoSpliceableVevent)?;
+    let (name, mut rest) = header.split_once(';').unwrap_or((header, ""));
+    let mut out = name.to_owned();
+
+    // Preserve every unedited parameter's wire spelling. In particular, an
+    // Outlook user editing a guest expects SCHEDULE-AGENT=NONE to keep server
+    // scheduling disabled for that guest.
+    while !rest.is_empty() {
+        let (key, tail) = rest.split_once('=').ok_or(PatchError::NoSpliceableVevent)?;
+        let mut quoted = false;
+        let mut value_start = true;
+        let mut escaped = false;
+        // Follow the parser's quoted-list boundaries and preserve the legacy
+        // unquoted Exchange CN spelling that its normalization accepts.
+        let legacy_cn = key.eq_ignore_ascii_case("CN") && !tail.starts_with('"');
+        let end = tail
+            .bytes()
+            .position(|byte| {
+                let delimiter = byte == b';' && !quoted && !escaped;
+                if byte == b'"' && (quoted || value_start) {
+                    quoted = !quoted;
+                }
+                value_start = byte == b',' && !quoted && !escaped;
+                escaped = legacy_cn && !quoted && !escaped && byte == b'\\';
+                delimiter
+            })
+            .unwrap_or(tail.len());
+        if !(key.eq_ignore_ascii_case("CN") && stored.name != edited.name
+            || key.eq_ignore_ascii_case("ROLE") && stored.role != edited.role
+            || key.eq_ignore_ascii_case("PARTSTAT") && stored.status != edited.status)
+        {
+            out.push(';');
+            out.push_str(&rest[..key.len() + 1 + end]);
+        }
+        rest = tail.get(end + 1..).unwrap_or_default();
+    }
+
+    if stored.name != edited.name
+        && let Some(name) = &edited.name
+    {
+        out.push_str(";CN=");
+        out.push_str(&param_value("attendee name", name)?);
+    }
+    if stored.role != edited.role {
+        out.push_str(";ROLE=");
+        out.push_str(ical_attendee_role(edited.role));
+    }
+    if stored.status != edited.status {
+        out.push_str(";PARTSTAT=");
+        out.push_str(ical_rsvp_status(edited.status));
+    }
+    out.push(':');
+    out.push_str(value);
+    Ok(out)
 }
 
 fn attendee_role(value: Option<&str>) -> AttendeeRole {
@@ -3937,6 +4032,7 @@ fn splice_lines(
     insert_at: usize,
     removed: &[usize],
     replacements: Vec<String>,
+    edited: &[(usize, String)],
 ) -> Option<String> {
     let physical = physical_lines(raw_ical);
     let mut heads = Vec::new();
@@ -3999,6 +4095,10 @@ fn splice_lines(
             out.push_str(&fold_ical_lines(replacements));
         }
         if removed.contains(&head) {
+            continue;
+        }
+        if let Some((_, line)) = edited.iter().find(|(number, _)| *number == head) {
+            out.push_str(&fold_ical_lines(vec![line.clone()]));
             continue;
         }
         for line in group {
@@ -7228,6 +7328,59 @@ mod tests {
     }
 
     #[test]
+    fn attendee_patch_and_rsvp_preserve_scheduling_parameters() {
+        let answering = concat!(
+            "attendee;CN=Doe\\; Ada;role=X-CUSTOM;RSVP=TRUE;",
+            "SCHEDULE-AGENT=NONE;CUTYPE=GROUP;",
+            "DELEGATED-FROM=\"mailto:one@example.test\",\"mailto:two@example.test\";",
+            "X-CUSTOM=\"a;b:c,d\"",
+        );
+        let other =
+            "ATTENDEE;SENT-BY=\"mailto:proxy@example.test\";\r\n SCHEDULE-AGENT=NONE:urn:uuid:room";
+        let current = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            &format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+                 {answering};PARTSTAT=NEEDS-ACTION:MAILTO:ada@example.test\r\n\
+                 {other}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            ),
+        );
+        let patch = rsvp_patch(&current, RsvpStatus::Accepted, "ada@example.test")
+            .expect("matching attendee");
+        let body = patch_to_ical(&current, &patch).expect("write RSVP");
+        assert!(body.contains(other), "{body}");
+        let unfolded = body.replace("\r\n ", "");
+        assert!(
+            unfolded.contains(&format!(
+                "{answering};PARTSTAT=ACCEPTED:MAILTO:ada@example.test"
+            )),
+            "{unfolded}"
+        );
+
+        let mut attendees = current.attendees.clone();
+        attendees[0].name = None;
+        attendees[0].role = AttendeeRole::Optional;
+        let body = patch_to_ical(
+            &current,
+            &EventPatch {
+                attendees: Some(attendees),
+                ..EventPatch::default()
+            },
+        )
+        .expect("write attendee edit");
+        let unfolded = body.replace("\r\n ", "");
+        assert!(body.contains(other), "{body}");
+        assert!(!unfolded.contains("CN="), "{unfolded}");
+        assert!(!unfolded.contains("X-CUSTOM;"), "{unfolded}");
+        assert!(unfolded.contains(";ROLE=OPT-PARTICIPANT:"), "{unfolded}");
+        assert!(unfolded.contains(";PARTSTAT=NEEDS-ACTION;"), "{unfolded}");
+        assert!(unfolded.contains(";SCHEDULE-AGENT=NONE;"), "{unfolded}");
+        assert!(unfolded.contains(";X-CUSTOM=\"a;b:c,d\";"), "{unfolded}");
+    }
+
+    #[test]
     fn rsvp_patch_rejects_missing_authenticated_attendee() {
         let current = parse_event(
             "/cal/one.ics".to_string(),
@@ -7679,7 +7832,7 @@ mod tests {
         );
 
         assert_eq!(
-            splice_lines("BEGIN:VEVENT\r\nEND:VEVENT\r\n", 99, &[], Vec::new()),
+            splice_lines("BEGIN:VEVENT\r\nEND:VEVENT\r\n", 99, &[], Vec::new(), &[]),
             None
         );
     }
@@ -8395,9 +8548,7 @@ mod tests {
         .expect("an edit keeping the URI attendee writes");
         assert!(body.contains("CN=Ada L"), "{body}");
         assert!(
-            body.contains(
-                "ATTENDEE;CN=Room;ROLE=REQ-PARTICIPANT;PARTSTAT=TENTATIVE:urn:uuid:room-1"
-            ),
+            body.contains("ATTENDEE;CN=Room;PARTSTAT=TENTATIVE:urn:uuid:room-1"),
             "{body}"
         );
         assert!(body.contains("ATTENDEE;CN=Odd:not a uri"), "{body}");

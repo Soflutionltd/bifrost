@@ -356,8 +356,15 @@ ORGANIZER and ATTENDEE values project as the shared `CalendarAddress`: a
 (`urn:uuid:`, `sip:`, ...) is `Uri` and is written back verbatim, so an
 Outlook user sees, keeps and can remove such an attendee. An ATTENDEE whose
 value is neither never reaches the projected list, so an attendee patch (an
-RSVP included) keeps its line untouched rather than deleting it. Rewritten
-ATTENDEE lines carry only the address, `CN`, `ROLE` and `PARTSTAT`.
+RSVP included) keeps its line untouched.
+
+An attendee patch matches stored rows by scheduling address, using stored
+order for repeated addresses. Kept rows stay in place, and the patch updates
+only the changed `CN`, `ROLE` and `PARTSTAT` fields. An RSVP changes only the
+answering row's `PARTSTAT` in the stored event. Keeping parameters such as
+`SCHEDULE-AGENT=NONE` preserves the guest's scheduling settings when an
+Outlook user edits the guest list or answers an invitation. The patch removes
+omitted projected rows and appends new rows before any nested components.
 
 `PatchError` classifies what stopped a patch:
 
