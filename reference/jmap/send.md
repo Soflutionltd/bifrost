@@ -230,7 +230,9 @@ reconciliation before another send.
 A scheduled send validates the created submission id. Missing usable Email or
 submission ids after an acknowledged creation are committed unidentified
 `Blocking` effects with an effectless extraction primary, projecting
-`PartialCommit` with `CheckTarget`, `DedupeByClientId` and `ObserveOnly`.
+`PartialCommit` with `CheckTarget` and `ObserveOnly`. See
+[Partial commitment](../error-model.md#partial-commitment) for the replay
+rules.
 
 An immediate send's `EmailSubmission/set` create uses the same wire refusal
 evidence as a reschedule replacement (see
@@ -561,13 +563,25 @@ reports it, because a stale copy in Drafts is better than deleting what
 another client just saved.
 
 A replacement write that may have landed has a `Blocking` uncertain `Created`
-partial-commit record whose incomplete targets name the original draft as
-`Source` and the minted Message-ID as `TargetCorrelation::MessageId`, on both
-writers and both failure exits. Every successful replacement reports the same
-id in `DraftUpdated::written_message_id`, which is how a consumer finds one
-acknowledged without a name. The Message-ID is positive lookup evidence only
-(a header search is a text match, a server may rewrite the field), so the
-record still gates replay. Both write legs narrow their errors to
+record with the original draft as `Source` and a `TargetCorrelation::JmapKeyword`.
+Both writers add a fresh reserved keyword to the replacement in the create
+request. It persists on the Email, stays hidden from public flags, and is
+excluded when a later edit creates a new replacement. An Outlook user whose
+save went unanswered expects to recover the copy even if the server repaired
+its Message-ID.
+
+Search for the keyword with `search_messages` and `SearchFilter::Labeled`.
+For a shared account, combine it with an `In` filter naming an owner-qualified
+mailbox that contains the draft. JMAP translates the label to the exact
+`hasKeyword` filter (RFC 8621 section 4.4.1). Treat a match as a candidate.
+A miss leaves the replay gate in force. Keyword retention through server
+repair is unverified against a live server.
+
+An acknowledged replacement still reports the Message-ID it was written with
+in `DraftUpdated::written_message_id`. If the replacement comes back unnamed
+and the server rewrote that header, a search using the written value can miss.
+
+Both write legs narrow their errors to
 non-idempotent, while `DraftUpdate` stays idempotent in the operation table
 for Graph and Gmail. Whether a leg may have landed is the shared write-leg
 classifier's call: a throttled create is a plain retryable failure, a
@@ -676,7 +690,7 @@ rival immediate send.
 | Replacement fails after a confirmed cancel | Leaf with a `Blocking` `Cancelled` step and the replacement Submitted primary |
 | Replacement refused, terminal | Stays terminal |
 | Replacement refused, retryable | Protected `PartialCommit` reconciliation |
-| Replacement uncertain | Adds dedupe guidance |
+| Replacement uncertain | Requires observation with `CheckTarget` and `ObserveOnly` |
 
 ## Held schedules
 

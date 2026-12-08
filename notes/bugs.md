@@ -85,22 +85,16 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-1150 - Provider references describe obsolete partial-commit lookup advice
+## BUG-1160 - An acknowledged unnamed JMAP replacement lacks keyword lookup evidence
 
-`reference/graph/mail-writes.md` describes client-ID lookup advice for an
-uncertain send. `reference/jmap/send.md` describes it for acknowledged
-scheduled-send creates with missing ids, and `reference/caldav/account.md`
-describes it for RSVP PUT failure after a confirmed POST. Those records
-have no effect-specific lookup correlation. Align these pages with the
-partial-commit projection in `reference/error-model.md`.
-
-## BUG-1151 - JMAP draft replacement lookup can miss a repaired Message-ID
-
-The uncertain replacement create records the Message-ID it wrote. A server
-that rewrites the header can leave a committed replacement invisible to
-that lookup. A per-operation keyword written with the create and found by
-`hasKeyword` is a possible follow-up. It would leave persistent mailbox
-metadata, so the trade-off needs to be settled before adopting it.
+When the server acknowledges a draft replacement without a usable Email id,
+`draft_update` returns an unidentified `DraftUpdated` and retains the
+original. If the server also repaired the Message-ID, searching for
+`written_message_id` can miss the replacement. Both JMAP replacement
+writers already attach a recovery keyword, but only uncertain create errors
+expose it. Expose the keyword on the acknowledged unnamed outcome so the
+consumer can look up the saved copy without replaying the edit or treating
+a match as authority to delete the original.
 
 ## BUG-405 - Graph REST ErrorItemNotFound on a shared mailbox may mask denial
 

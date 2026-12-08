@@ -186,6 +186,39 @@ impl crate::test_wire::ServerDouble for DraftServer {
                         "position": 0, "ids": if found { json!(["sub1"]) } else { json!([]) }
                     }, call[2]])
                 }
+                "Email/query"
+                    if args["filter"]["hasKeyword"]
+                        .as_str()
+                        .is_some_and(|keyword| keyword.starts_with(REPLACEMENT_KEYWORD_PREFIX)) =>
+                {
+                    // Model a committed replacement whose Message-ID the
+                    // provider repaired before it lost or omitted the answer.
+                    let create = self
+                        .args("Email/import")
+                        .into_iter()
+                        .next()
+                        .map(|args| args["emails"].clone())
+                        .or_else(|| {
+                            self.args("Email/set")
+                                .into_iter()
+                                .next()
+                                .map(|args| args["create"].clone())
+                        })
+                        .unwrap();
+                    let entry = create.as_object().unwrap().values().next().unwrap();
+                    let repaired = json!({"messageId": ["repaired@example.test"],
+                        "keywords": entry["keywords"]});
+                    let keyword = args["filter"]["hasKeyword"].as_str().unwrap();
+                    let ids = if repaired["keywords"][keyword] == true {
+                        vec![self.created_id]
+                    } else {
+                        Vec::new()
+                    };
+                    json!([method, {
+                        "accountId": "primary", "queryState": "eq2", "canCalculateChanges": false,
+                        "position": 0, "ids": ids, "total": ids.len()
+                    }, call[2]])
+                }
                 "Email/query" => {
                     let ids = if self.staging_destroyed.load(Ordering::SeqCst) {
                         &[][..]
@@ -320,15 +353,19 @@ async fn update(server: &DraftServer, patch: DraftPatch) -> Result<DraftUpdated,
 }
 
 async fn update_edit(server: &DraftServer, edit: DraftEdit) -> Result<DraftUpdated, AccountError> {
+    let mail = test_mail(server);
+    let submission = mail.view::<crate::core::capability::Submission>().unwrap();
+    draft_update(mail, Some(submission), handle("d1"), edit).await
+}
+
+fn test_mail(server: &DraftServer) -> MailAccount {
     let client = crate::client::Client::with_transport(
         server.clone(),
         session(),
         "https://example.test/.well-known/jmap",
     )
     .unwrap();
-    let mail: MailAccount = crate::sync::registry::Slot::new(client, "primary");
-    let submission = mail.view::<crate::core::capability::Submission>().unwrap();
-    draft_update(mail, Some(submission), handle("d1"), edit).await
+    crate::sync::registry::Slot::new(client, "primary")
 }
 
 /// A draft handle as the account mints it: qualified with its account.
@@ -380,7 +417,11 @@ async fn a_header_edit_imports_the_spliced_message_and_retires_the_original() {
         .unwrap();
     assert_eq!(entry["blobId"], "up1");
     assert_eq!(entry["mailboxIds"], json!({"drafts": true}));
-    assert_eq!(entry["keywords"], json!({"$draft": true, "$flagged": true}));
+    let marker = replacement_keyword(entry);
+    assert_eq!(
+        entry["keywords"],
+        json!({"$draft": true, "$flagged": true, marker: true})
+    );
     assert!(
         entry["receivedAt"].is_string(),
         "save time, not a Received header"
@@ -715,7 +756,11 @@ async fn a_moved_state_rereads_and_rechecks_before_writing_again() {
     assert_eq!(entries[1]["blobId"], entries[0]["blobId"]);
     assert_eq!(entries[1]["receivedAt"], entries[0]["receivedAt"]);
     assert_eq!(entries[1]["mailboxIds"], json!({"other-drafts": true}));
-    assert_eq!(entries[1]["keywords"], json!({"$draft": true}));
+    let marker = replacement_keyword(entries[0]);
+    assert_eq!(
+        entries[1]["keywords"],
+        json!({"$draft": true, marker: true})
+    );
     assert_eq!(server.downloads.load(Ordering::SeqCst), 1);
     assert_eq!(server.uploads.lock().unwrap().len(), 1);
 
@@ -827,9 +872,10 @@ async fn a_body_edit_creates_from_the_stored_tree_and_carries_unpatched_fields()
         .next()
         .unwrap();
     assert_eq!(create["mailboxIds"], json!({"drafts": true}));
+    let marker = replacement_keyword(create);
     assert_eq!(
         create["keywords"],
-        json!({"$draft": true, "$flagged": true})
+        json!({"$draft": true, "$flagged": true, marker: true})
     );
     assert!(create["receivedAt"].is_string());
     assert_eq!(create["header:From"], " Me <me@example.test>");
@@ -862,59 +908,73 @@ async fn a_body_edit_creates_from_the_stored_tree_and_carries_unpatched_fields()
     assert_eq!(sets[1]["ifInState"], "s2");
 }
 
+fn replacement_keyword(entry: &serde_json::Value) -> &str {
+    entry["keywords"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .find(|keyword| keyword.starts_with(REPLACEMENT_KEYWORD_PREFIX))
+        .expect("replacement carries a keyword")
+}
+
 /// The uncertain-create record names the original as its source and
-/// carries the Message-ID the replacement was written with.
-fn assert_uncertain_create_names(error: &AccountError, message_id: &str) {
+/// exposes the same keyword the server stored on the replacement.
+fn uncertain_create_keyword(error: &AccountError) -> &str {
+    use bifrost_types::{ReconcileAction, RecoveryClass, ReplaySafety};
     let record = error
         .partial_commit()
         .expect("uncertain create is recorded");
+    assert_eq!(record.plan().replay, ReplaySafety::AfterObservation);
+    assert!(matches!(error.recovery(), RecoveryClass::Reconcile(advice)
+        if advice.guidance.actions.contains(&ReconcileAction::DedupeByClientId)));
     let targets = &record.primary().targets;
     assert!(!targets.complete);
-    assert_eq!(
-        targets.correlation,
-        Some(bifrost_types::TargetCorrelation::MessageId(
-            message_id.to_string()
-        ))
-    );
     assert_eq!(targets.refs.len(), 1);
-    assert_eq!(targets.refs[0].role, bifrost_types::TargetRole::Source);
-    assert!(
-        matches!(&targets.refs[0].scope, bifrost_types::ErrorScope::Message { id } if id.0.ends_with("d1")),
-        "{targets:?}"
+    assert_eq!(targets.refs[0].role, TargetRole::Source);
+    assert_eq!(
+        targets.refs[0].scope,
+        ErrorScope::Message {
+            id: ObjectId(handle("d1").0)
+        }
     );
+    let Some(TargetCorrelation::JmapKeyword(keyword)) = &targets.correlation else {
+        panic!("missing JMAP lookup keyword: {targets:?}");
+    };
+    keyword
 }
 
 #[tokio::test]
-async fn every_uncertain_replacement_write_carries_its_message_id() {
-    // The import writer, lost on the wire and answered without the create.
-    for write in ["lost", "omitted"] {
-        let mut server = DraftServer::new(stored_header_only());
-        server.write = write;
-        let error = update(&server, subject_only()).await.unwrap_err();
-        let uploaded = server.uploaded();
-        let written = uploaded
-            .lines()
-            .find_map(|line| line.strip_prefix("Message-ID: <"))
-            .and_then(|rest| rest.strip_suffix('>'))
-            .expect("the import carries a Message-ID");
-        assert_uncertain_create_names(&error, written);
+async fn uncertain_replacement_lookup_survives_a_rewritten_message_id() {
+    use bifrost_types::{LabelId, SearchFilter, SearchRequest};
+    for (method, key) in [("Email/import", "emails"), ("Email/set", "create")] {
+        for write in ["lost", "omitted"] {
+            let mut stored = stored_with_body();
+            let old = "$bifrost-draft-save-00000000000000000000000000000001";
+            stored["keywords"][old] = json!(true);
+            let mut server = DraftServer::new(stored);
+            server.write = write;
+            let mut patch = subject_only();
+            if method == "Email/set" {
+                patch.body_text = Some(Some("plain".into()));
+            }
+            let error = update(&server, patch).await.unwrap_err();
+            let marker = uncertain_create_keyword(&error);
+            let args = server.args(method);
+            let entry = args[0][key].as_object().unwrap().values().next().unwrap();
+            assert_eq!(
+                entry["keywords"],
+                json!({"$draft": true, "$flagged": true, marker: true})
+            );
+            assert_ne!(marker, old);
+
+            let registry = Arc::new(crate::sync::registry::Registry::new(test_mail(&server)));
+            let request = SearchRequest::filter(SearchFilter::Labeled(LabelId(marker.into())));
+            let page = super::super::search::search_messages(registry, request)
+                .await
+                .unwrap();
+            assert_eq!(page.items, [ObjectId(handle("d2").0)]);
+        }
     }
-    // The rebuild writer answered without the create.
-    let mut server = DraftServer::new(stored_with_body());
-    server.write = "omitted";
-    let mut patch = DraftPatch::default();
-    patch.body_text = Some(Some("plain".into()));
-    let error = update(&server, patch).await.unwrap_err();
-    let args = server.args("Email/set");
-    let written = args[0]["create"]
-        .as_object()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()["messageId"][0]
-        .as_str()
-        .unwrap();
-    assert_uncertain_create_names(&error, written);
 }
 
 #[tokio::test]
@@ -957,16 +1017,6 @@ async fn a_write_that_may_have_landed_blocks_replay_and_keeps_the_original() {
     assert_eq!(record.primary().replay, StepReplay::Blocking);
     assert!(error.recovery().requires_reconciliation(), "{error:?}");
     assert_eq!(server.args("Email/set").len(), 1, "no destroy");
-    let written = server.args("Email/set")[0]["create"]
-        .as_object()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()["messageId"][0]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_uncertain_create_names(&error, &written);
 
     server = DraftServer::new(stored_with_body());
     server.write = "refused";

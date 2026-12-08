@@ -459,8 +459,9 @@ so one draft remains however many attempts fail. After a failed `/send` the
 stamp is committed, so the retry passes `scheduled = None`; re-stamping would
 PATCH a submission that may be queued. After a failed stamp it passes the
 time again. The leg says how to resume, never whether; the leaf recovery
-still gates that, uncertain sends gate observation with `CheckTarget` and
-`DedupeByClientId`.
+still governs resumption. Uncertain sends require observation with
+`CheckTarget`. See [Partial commitment](../error-model.md#partial-commitment)
+for the evidence required to recover an uncertain submission.
 
 Structured sends put a random token in a single-value extended property on
 the create. When the create's answer has no usable id, the primary subject is

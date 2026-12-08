@@ -120,6 +120,8 @@ pub enum TargetCorrelation {
     /// The RFC 5322 Message-ID the created message was written with, bare
     /// (no angle brackets).
     MessageId(String),
+    /// The exact keyword written on a JMAP Email create or import.
+    JmapKeyword(String),
 }
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -601,11 +603,11 @@ fn push_unique<T: PartialEq>(items: &mut Vec<T>, value: T) {
 impl OperationPlan {
     fn record_duplicate_risk(&mut self, effect: Option<StepEffect>, targets: &StepTargets) {
         self.may_duplicate |= matches!(effect, Some(StepEffect::Created | StepEffect::Submitted));
-        // A Message-ID can locate a candidate draft. Submission acceptance
+        // A create correlation can locate a candidate draft. Submission acceptance
         // requires evidence of its own so the user can avoid sending twice.
         self.has_duplicate_lookup |= matches!(
             (effect, &targets.correlation),
-            (Some(StepEffect::Created), Some(TargetCorrelation::MessageId(id)))
+            (Some(StepEffect::Created), Some(TargetCorrelation::MessageId(id) | TargetCorrelation::JmapKeyword(id)))
                 if !id.trim().is_empty()
         );
     }

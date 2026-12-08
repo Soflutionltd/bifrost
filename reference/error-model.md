@@ -1110,8 +1110,8 @@ invalid compensation references or contradictory compensation evidence.
 Primary and sibling legs name optional effects and role-tagged `StepTargets`.
 Incomplete targets mean unknown identities or at least the supplied identities.
 `StepTargets::correlation` carries a client-chosen value the target holds
-where its server identity is unknown (`TargetCorrelation::MessageId`, set by
-the JMAP draft replacement's uncertain create). It is positive lookup evidence
+where its server identity is unknown. A message create can record a bare
+Message-ID or an exact JMAP keyword. It is positive lookup evidence
 only: a miss proves nothing, so it changes no gate or replay judgment.
 `Application::from_leaf` is the producer rule: explicit classification-prefix
 InFlight, classification-prefix `UnreadableSuccess` answer evidence, or
@@ -1198,8 +1198,8 @@ must honor both prerequisites themselves.
 ObserveOnly forbids resubmitting the original operation after read-back.
 Unresolved Blocking creates and submissions can duplicate on replay.
 `DedupeByClientId` from a partial-commit record requires a lookup value on
-the specific effect. A nonblank Message-ID on a create can locate a candidate
-message. Submission acceptance requires its own evidence so the user can
+the specific effect. A nonblank Message-ID or JMAP keyword on a create can
+locate a candidate message. Submission acceptance requires its own evidence so the user can
 avoid sending twice. A lookup miss leaves the replay gate in force.
 Projected reconciliation retains primary timing and scope, but a projected
 PartialCommit reason replaces ThrottledMidFlight. Repair reads carry no record

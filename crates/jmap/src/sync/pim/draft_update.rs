@@ -12,9 +12,9 @@
 //!    the new body built and checked) before the staging cleanup and any
 //!    upload. A header edit checks the source blob on that same read.
 //! 3. Write the replacement guarded by that exact state (`draft_edit` decides
-//!    how), with the stored keywords and mailboxes and a fresh Message-ID. A
-//!    `stateMismatch` re-reads and re-checks from step 2, a bounded number of
-//!    times; nothing was written.
+//!    how), with the stored mailboxes and keywords, a fresh Message-ID and
+//!    a recovery keyword. A `stateMismatch` re-reads and re-checks from step
+//!    2, a bounded number of times; nothing was written.
 //! 4. Retire the stored draft only behind a guard on the state the write
 //!    produced, and never try a second destroy: a mismatch means something
 //!    else changed the account, and a stale copy left in Drafts is a better
@@ -36,6 +36,7 @@ use super::submission::write_leg_error;
 use super::{MailAccount, SubmissionAccount, to_acct_err};
 use crate::core::SetCreate;
 use crate::core::id::{BlobId, ObjectState};
+use crate::email::keyword::Keyword;
 use crate::email::{BodyProperty, DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Property};
 use crate::sync::error::{finish_partial, is_state_mismatch, unsupported_error};
 use crate::sync::mail_set::{Guard, execute};
@@ -95,9 +96,9 @@ pub(crate) fn draft_update(
         let patch = apply_draft_identity(&mail, patch, OP).await?;
         let header_only = draft_edit::is_header_only(&patch) && removals.is_empty();
         let empty = header_only && draft_edit::patched_header_names(&patch).is_empty();
-        // One save instant for both paths: a draft sorts by when it was last
-        // saved, and import would otherwise derive it from a Received header.
-        let saved_at = jiff::Timestamp::now();
+        // Both writers reuse one keyword and save instant across retries.
+        // Import would otherwise derive the date from a Received header.
+        let stamp = (!empty).then(ReplacementStamp::mint).transpose()?;
         let mut message_id = None;
         let mut added_parts = None;
         let mut spliced_blob = None;
@@ -160,6 +161,12 @@ pub(crate) fn draft_update(
                 OP,
             )
             .await?;
+            let Some(stamp) = &stamp else {
+                // A no-op still proves the handle names a live, editable draft.
+                return Ok(DraftUpdated::in_place(DraftHandle(
+                    mail.public_id(source.as_str()),
+                )));
+            };
             // Each writer mints from the From it will emit. Keep the id
             // across retries: a state mismatch created no replacement, and
             // we re-read the same Email, whose headers are immutable.
@@ -172,7 +179,7 @@ pub(crate) fn draft_update(
                         &stored,
                         &patch,
                         &mut spliced_blob,
-                        saved_at,
+                        stamp,
                     )
                     .await
                 }
@@ -193,14 +200,9 @@ pub(crate) fn draft_update(
                         ),
                     };
                     let body = plan.finish(added.clone());
-                    write_rebuilt(&mail, &stored, &patch, body, &mut message_id, saved_at).await
+                    write_rebuilt(&mail, &stored, &patch, body, &mut message_id, stamp).await
                 }
-                (None, None) => {
-                    // The no-op still proves the handle names a live, editable draft.
-                    return Ok(DraftUpdated::in_place(DraftHandle(
-                        mail.public_id(source.as_str()),
-                    )));
-                }
+                (None, None) => unreachable!("a nonempty edit has a writer"),
             };
             match outcome {
                 Ok(written) => break written,
@@ -215,8 +217,7 @@ pub(crate) fn draft_update(
         // of the original and whether the replacement was named.
         let verified = written.verified;
         let mut updated = retire(&mail, &source, written).await;
-        // Every replacement reports the Message-ID it was written with: an
-        // unidentified one can be found by it, and only by it.
+        // Every replacement reports the Message-ID it was written with.
         if let Some(message_id) = spliced_blob.map(|splice| splice.message_id).or(message_id) {
             updated = updated.written_with(message_id);
         }
@@ -450,20 +451,15 @@ struct Written {
     verified: bool,
 }
 
-/// The failure of the replacement write itself. One that may have landed
-/// records a `Blocking` uncertain create: replaying it could save the draft
-/// twice, so the consumer checks for the replacement first. The record names
-/// the original draft as the source and carries the Message-ID the
-/// replacement was written with, since the replacement's own id is unknown:
-/// an enterprise user whose save went unanswered expects the client to find
-/// the copy that landed rather than save a duplicate. The Message-ID is
-/// positive evidence only; a search that misses it does not prove the write
-/// did not land.
+/// An unanswered save can leave a repaired Email with a different Message-ID.
+/// An Outlook user expects to recover that copy without saving another. Write
+/// the recovery keyword atomically with the Email and retain it so a later
+/// exact lookup can find the copy without relying on the message headers.
 fn write_failed(
     error: crate::Error,
     mail: &MailAccount,
     source: &EmailId,
-    message_id: &str,
+    keyword: &Keyword,
 ) -> Write {
     let (error, application) = write_leg_error(error, OP);
     if application != Application::Uncertain {
@@ -477,19 +473,46 @@ fn write_failed(
                 TargetRole::Source,
                 message_scope(mail, source),
             )])
-            .correlated(TargetCorrelation::MessageId(message_id.to_string())),
+            .correlated(TargetCorrelation::JmapKeyword(keyword.as_str().to_string())),
             StepReplay::Blocking,
             Application::Uncertain,
         )),
     ))
 }
 
-fn stored_keywords(email: &Email) -> Vec<crate::email::keyword::Keyword> {
-    email
-        .keywords()
-        .into_iter()
-        .filter_map(|keyword| crate::email::keyword::Keyword::parse(keyword).ok())
-        .collect()
+const REPLACEMENT_KEYWORD_PREFIX: &str = "$bifrost-draft-save-";
+
+struct ReplacementStamp {
+    saved_at: jiff::Timestamp,
+    keyword: Keyword,
+}
+
+impl ReplacementStamp {
+    fn mint() -> Result<Self, AccountError> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| {
+            crate::sync::error::internal_runtime_failure(OP, "draft-save entropy unavailable")
+        })?;
+        let token = u128::from_be_bytes(bytes);
+        let keyword =
+            Keyword::parse(format!("{REPLACEMENT_KEYWORD_PREFIX}{token:032x}")).map_err(|_| {
+                crate::sync::error::internal_invariant(OP, "invalid draft-save keyword")
+            })?;
+        Ok(Self {
+            saved_at: jiff::Timestamp::now(),
+            keyword,
+        })
+    }
+
+    fn keywords(&self, email: &Email) -> impl Iterator<Item = Keyword> {
+        email
+            .keywords()
+            .into_iter()
+            .filter_map(|keyword| Keyword::parse(keyword).ok())
+            // A later replacement must not match an earlier save's lookup.
+            .filter(|keyword| !keyword.as_str().starts_with(REPLACEMENT_KEYWORD_PREFIX))
+            .chain(std::iter::once(self.keyword.clone()))
+    }
 }
 
 fn stored_mailboxes(email: &Email) -> Vec<crate::mailbox::MailboxId> {
@@ -520,7 +543,7 @@ async fn write_spliced(
     stored: &Stored,
     patch: &DraftPatch,
     spliced_blob: &mut Option<Spliced>,
-    saved_at: jiff::Timestamp,
+    stamp: &ReplacementStamp,
 ) -> Result<Written, Write> {
     // The Email's octets are immutable. An Outlook user saving a header
     // edit should transfer them once even when the account state moves.
@@ -538,14 +561,14 @@ async fn write_spliced(
     let create_id = {
         let entry = import.email(spliced.uploaded_blob.clone());
         entry.mailbox_ids(stored_mailboxes(&stored.email));
-        entry.keywords(stored_keywords(&stored.email));
-        entry.received_at(saved_at);
+        entry.keywords(stamp.keywords(&stored.email));
+        entry.received_at(stamp.saved_at);
         entry.create_id()
     };
     let mut response = match mail.call(import).await {
         Ok(response) => response,
         Err(error) if is_state_mismatch(&error) => return Err(Write::Moved(Box::new(error))),
-        Err(error) => return Err(write_failed(error, mail, id, &spliced.message_id)),
+        Err(error) => return Err(write_failed(error, mail, id, &stamp.keyword)),
     };
     mail.email_states
         .observe_set(state_cache::set_transition(
@@ -556,7 +579,7 @@ async fn write_spliced(
     let new_state = Some(response.new_state().clone());
     let email = response
         .created(&create_id)
-        .map_err(|error| write_failed(error, mail, id, &spliced.message_id))?;
+        .map_err(|error| write_failed(error, mail, id, &stamp.keyword))?;
     // RFC 8621 section 4.8: a server that repaired the message reports a
     // different blob. That copy is not verified as the edit we wrote.
     let verified = email.blob_id() == Some(&spliced.uploaded_blob);
@@ -668,7 +691,7 @@ async fn write_rebuilt(
     patch: &DraftPatch,
     body: draft_edit::BodyEdit,
     message_id: &mut Option<String>,
-    saved_at: jiff::Timestamp,
+    stamp: &ReplacementStamp,
 ) -> Result<Written, Write> {
     let email = &stored.email;
     let id = email.id().cloned().unwrap_or_else(|| EmailId::new(""));
@@ -682,8 +705,8 @@ async fn write_rebuilt(
     let patched = draft_edit::patched_header_names(patch);
     let mut create = crate::email::EmailCreate::new(None);
     create.mailbox_ids(stored_mailboxes(email));
-    create.keywords(stored_keywords(email));
-    create.received_at(saved_at);
+    create.keywords(stamp.keywords(email));
+    create.received_at(stamp.saved_at);
     let message_id = message_id.get_or_insert_with(|| {
         mint_message_id(patch, || {
             let mut from = headers
@@ -716,12 +739,12 @@ async fn write_rebuilt(
     {
         Ok(response) => response,
         Err(error) if is_state_mismatch(&error) => return Err(Write::Moved(Box::new(error))),
-        Err(error) => return Err(write_failed(error, mail, &id, message_id)),
+        Err(error) => return Err(write_failed(error, mail, &id, &stamp.keyword)),
     };
     let new_state = response.new_state().cloned();
     let created = response
         .created(&create_id)
-        .map_err(|error| write_failed(error, mail, &id, message_id))?;
+        .map_err(|error| write_failed(error, mail, &id, &stamp.keyword))?;
     Ok(Written {
         created: crate::sync::error::created_or_unidentified(
             created.id().map(EmailId::as_str),

@@ -221,9 +221,10 @@ their answer.
 Every failure after a confirmed POST records a committed `Blocking` `Submitted` effect
 scoped to the event; the PUT primary is `Repeatable` `Updated`, and local
 patch or encoding failures are effectless. A local refusal stays terminal
-with its record; a retryable PUT projects `PartialCommit` with `CheckTarget`,
-`DedupeByClientId` and `ObserveOnly`, keeping the PUT timing and the leaf's
-own evidence.
+with its record. A retryable PUT projects `PartialCommit` with `CheckTarget`
+and `ObserveOnly`, keeping the PUT timing and the leaf's own evidence.
+See [Partial commitment](../error-model.md#partial-commitment) for the
+replay rules.
 
 ### Unsupported doors
 
