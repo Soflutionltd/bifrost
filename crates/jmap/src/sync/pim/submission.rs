@@ -9,7 +9,10 @@ use super::settings::{
     resolve_fixed_author_identity, sending_identities,
 };
 use super::{MailAccount, SubmissionAccount, checked_timestamp, to_acct_err};
-use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Property as EmailProperty};
+use crate::email::{
+    DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Header, HeaderValue,
+    Property as EmailProperty,
+};
 use crate::email_submission::{Address as SubmissionAddress, EmailSubmissionSet, UndoStatus};
 use crate::identity::IdentityId as JmapIdentityId;
 use crate::sync::error::{
@@ -1956,10 +1959,12 @@ pub(crate) fn draft_send_at(
                     .await);
                 }
             }
+            let from_fields = Header::as_raw("From", true);
             let mut properties = vec![
                 EmailProperty::Id,
                 EmailProperty::Keywords,
                 EmailProperty::From,
+                EmailProperty::Header(from_fields.clone()),
             ];
             if hold_until.is_some() {
                 properties.extend([EmailProperty::To, EmailProperty::Cc, EmailProperty::Bcc]);
@@ -2001,19 +2006,22 @@ pub(crate) fn draft_send_at(
             // purged a `final` submission hides the earlier send.
             super::draft_update::check_editable(&mail, &draft, &draft_id, Some(&submission), op)
                 .await?;
-            let from = draft
-                .from()
-                .and_then(|addresses| match addresses {
-                    [address] => Some(address_from_jmap(address)),
-                    _ => None,
-                })
-                .filter(|address| !address.address.trim().is_empty())
-                .ok_or_else(|| {
-                    invalid_draft_send_input(
-                        scope.clone(),
-                        "The draft requires a single From address.",
-                    )
-                })?;
+            // Email.from projects the last From field. Check the raw field
+            // count before using that projection: a user expects an ambiguous
+            // saved author to be flagged before the message leaves Drafts.
+            let from = match (draft.header(&from_fields), draft.from()) {
+                (Some(HeaderValue::AsTextAll(fields)), Some([address])) if fields.len() == 1 => {
+                    Some(address_from_jmap(address))
+                }
+                _ => None,
+            }
+            .filter(|address| !address.address.trim().is_empty())
+            .ok_or_else(|| {
+                invalid_draft_send_input(
+                    scope.clone(),
+                    "The draft requires one From field with a single address.",
+                )
+            })?;
             if let (Some(at), None) = (origination, &staged) {
                 staged = Some(
                     restamp_draft(&mail, &draft, at, &from, scope.clone())
