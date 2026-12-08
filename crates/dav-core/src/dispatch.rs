@@ -1056,13 +1056,14 @@ impl DavDispatch {
     ) -> Result<Evidenced, AccountError> {
         let evidence = self.send_evidenced_request(request, operation).await?;
         let response = &evidence.response;
-        if response.status != StatusCode::MULTI_STATUS {
+        if !response.status.is_success() {
             return Ok(evidence);
         }
 
-        // RFC 4918 section 9.6.1. A member refusal can leave the target in
-        // place, and the user expects to know when deletion is incomplete.
-        let why = match mutation_multistatus_verdict(&response.body) {
+        // A user expects a deleted item to be gone. A 202 acknowledges the
+        // request, and a 207 member refusal can leave the target in place
+        // (RFC 4918 section 9.6.1).
+        let why = match successful_mutation_verdict(response, false) {
             MutationVerdict::Completed => return Ok(evidence),
             MutationVerdict::Failed(_) if evidence.earlier_may_have_committed => {
                 "a member refusal after an earlier attempt that may have committed"
@@ -1083,15 +1084,16 @@ impl DavDispatch {
             }
             MutationVerdict::Unreadable(why) => why,
         };
-        Err(response_read_error(
+        Err(self.uncertain_write_response(
             operation,
-            format!("DAV DELETE answered 207 with an uncertain outcome: {why}"),
-            self.protocol,
-        )
-        .into_builder()
-        .idempotency_override(false)
-        .try_build()
-        .expect("valid uncertain DELETE outcome classification"))
+            StepEffect::Deleted,
+            format!(
+                "DAV DELETE answered {} with an uncertain outcome: {why}",
+                response.status
+            ),
+            vec![response.url.as_str().to_owned()],
+            None,
+        ))
     }
 
     /// `DELETE` one resource. A target that is already gone is a success.
@@ -1469,10 +1471,6 @@ fn successful_mutation_verdict(response: &DavResponse, single_target: bool) -> M
 /// with at least one member and a terminal success (200, 201 or 204) for
 /// each member. The request identifies the operation, so hrefs need no
 /// source or destination matching.
-fn mutation_multistatus_verdict(body: &str) -> MutationVerdict {
-    read_mutation_multistatus(body, false)
-}
-
 fn read_mutation_multistatus(body: &str, single_target: bool) -> MutationVerdict {
     use crate::multistatus::{MultiStatusSink, PropSet, ResponseParts};
     use crate::xml::{DAV_NAMESPACE, XmlName};
@@ -2263,15 +2261,18 @@ mod tests {
         }
         // A refusal closed before a malformed tail still refuses.
         assert_eq!(
-            mutation_multistatus_verdict(&format!(
-                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">{}<d:resp"#,
-                member("HTTP/1.1 423 Locked")
-            )),
+            read_mutation_multistatus(
+                &format!(
+                    r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">{}<d:resp"#,
+                    member("HTTP/1.1 423 Locked")
+                ),
+                false
+            ),
             MutationVerdict::Failed(StatusCode::LOCKED)
         );
         for code in ["200 OK", "201 Created", "204 No Content"] {
             assert_eq!(
-                mutation_multistatus_verdict(&document(member(&format!("HTTP/1.1 {code}")))),
+                read_mutation_multistatus(&document(member(&format!("HTTP/1.1 {code}"))), false),
                 MutationVerdict::Completed,
                 "{code}"
             );

@@ -44,13 +44,12 @@ know an edit was not applied.
 
 ## Completion
 
-PUT and MOVE count as done only on 200, 201, 204, or a 207 that confirms
-completion. A 202 only acknowledges receipt, so it and any other 2xx are
-inconclusive and require reconciliation of the destination through the usual
-`Reconcile(CheckTarget)` shape. Relocation depends on this: a fallback copy is
-confirmed before source cleanup starts, and a direct MOVE is confirmed before
-any follow-up edit, so an item never disappears from its original collection
-while its destination copy is still pending.
+PUT, DELETE and MOVE count as done only on 200, 201, 204, or a 207 that
+confirms completion. A 202 only acknowledges receipt. It and any other
+2xx require `Reconcile(CheckTarget)` for the write target. Relocation
+confirms the fallback copy before source cleanup and confirms a direct MOVE
+before any follow-up edit. The item stays in its original collection while
+the fallback copy is pending.
 
 ## PUT
 
@@ -100,7 +99,8 @@ member and a completion status for each. A readable member refusal supplies
 the error status when the attempt history confirms it. An unreadable outcome,
 a member 404 or 410, or a refusal after a possibly committed attempt requires
 `Reconcile(CheckTarget)`, so a user can tell a confirmed deletion from an item
-the server may have left in place.
+the server may have left in place. For an inconclusive 2xx, including a
+202, the error scope names the effective DELETE URL.
 
 ## MOVE
 
@@ -225,6 +225,10 @@ restating an idempotency override:
 |---|---|
 | Cleanup DELETE after a copy | committed `Copied` (source and destination), `Repeatable` `Deleted` primary |
 | Content PUT after a MOVE | committed `Moved` (original source, confirmed destination), `Repeatable` `Updated` primary scoped to the destination |
+
+When the cleanup DELETE requires reconciliation, the `Deleted` primary
+names the effective DELETE URL when the leaf identifies it. The confirmed
+destination stays recorded as `Copied` while the user checks the source.
 
 When the post-MOVE edit requires reconciliation, the effective edit subject
 stays in the error scope and the `Updated` primary keeps every candidate

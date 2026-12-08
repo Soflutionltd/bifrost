@@ -1881,6 +1881,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_relocation_delete_preserves_committed_copy() {
+        let base = "https://dav.example.test";
+        let source = "https://dav.example.test/cal/event.ics";
+        let target = "https://dav.example.test/other/";
+        let effective_source = "https://dav.example.test/alias/event.ics";
+        let destination = "https://dav.example.test/other/event.ics";
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::ETAG, r#""v1""#.parse().unwrap());
+        let response = |status, body: &str, headers| DavResponse {
+            retry_after: None,
+            status,
+            headers,
+            body: body.to_owned(),
+            url: bifrost_dav_core::DavHref::parse(source).unwrap(),
+        };
+        let script = dav_script([
+            response(StatusCode::METHOD_NOT_ALLOWED, "", HeaderMap::new()).into(),
+            response(StatusCode::CREATED, "", HeaderMap::new()).into(),
+            response(StatusCode::OK, "original", headers).into(),
+            bifrost_dav_core::test_support::dav_redirect(
+                StatusCode::TEMPORARY_REDIRECT,
+                effective_source,
+            ),
+            response(StatusCode::ACCEPTED, "", HeaderMap::new()).into(),
+        ]);
+        let client = CalDavClient::with_account_net(base, scripted_dav_net(&script));
+        let failure = CalDavAccount::relocate_event(
+            &client,
+            RelocationSource {
+                url: source,
+                etag: None,
+                data: "original",
+            },
+            target,
+            None,
+        )
+        .await
+        .expect_err("an accepted DELETE does not complete relocation");
+        let error = Kernel::relocation_error(failure, source);
+        assert!(matches!(
+            error.leg_recovery(),
+            bifrost_types::RecoveryClass::Reconcile(advice)
+                if advice.guidance.actions.contains(&bifrost_types::ReconcileAction::CheckTarget)
+        ));
+        let record = error
+            .partial_commit()
+            .expect("the destination copy committed");
+        assert_eq!(record.steps()[0].effect(), Some(StepEffect::Copied));
+        assert_eq!(
+            record.steps()[0].targets().refs[1].scope.object_id(),
+            Some(destination)
+        );
+        assert_eq!(record.primary().effect, Some(StepEffect::Deleted));
+        assert_eq!(
+            record.primary().targets.refs[0].scope.object_id(),
+            Some(effective_source)
+        );
+        let requests = transcripts(&script);
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[3].method, reqwest::Method::DELETE);
+        assert_eq!(requests[4].url, effective_source);
+        assert_eq!(requests[4].headers[reqwest::header::IF_MATCH], r#""v1""#);
+    }
+
+    #[tokio::test]
     async fn lifecycle_subscriptions_wait_until_close_and_wake_together() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::{Context, Poll, Wake, Waker};

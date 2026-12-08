@@ -1027,6 +1027,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_contact_delete_requires_reconciliation() {
+        use bifrost_types::Account;
+
+        let url = "https://dav.example.test/book/one.vcf";
+        for expected in [Some("v1"), None] {
+            let script = dav_script([DavResponse {
+                retry_after: None,
+                status: StatusCode::ACCEPTED,
+                headers: HeaderMap::new(),
+                body: String::new(),
+                url: bifrost_dav_core::DavHref::parse(url).unwrap(),
+            }]);
+            let client = Arc::new(CardDavClient::with_account_net(
+                "https://dav.example.test",
+                scripted_dav_net(&script),
+            ));
+            let account =
+                crate::account::CardDavAccount::for_tests(client, "https://dav.example.test/book/");
+            let error = account
+                .contact_delete_if_version(
+                    bifrost_types::ContactId(url.into()),
+                    expected.map(|value| {
+                        bifrost_types::ServerVersion::etag(
+                            bifrost_types::Protocol::CardDav,
+                            bifrost_types::ObjectType::Contact,
+                            value,
+                        )
+                    }),
+                )
+                .await
+                .expect_err("an accepted DELETE does not confirm absence");
+            assert!(matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::Reconcile(advice)
+                    if advice.guidance.actions.contains(&bifrost_types::ReconcileAction::CheckTarget)
+            ));
+            assert_eq!(
+                error.scope().and_then(bifrost_types::ErrorScope::object_id),
+                Some(url)
+            );
+            assert_eq!(transcripts(&script).len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn caller_contact_delete_version_is_conditional_and_absence_stays_unconditional() {
         use bifrost_types::Account;
 

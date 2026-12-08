@@ -211,22 +211,6 @@ can refresh its revision and invalidate an in-flight repair result. The
 `carried` slot merges claims, so one publication's share cannot be subtracted
 without dropping others'. The same observation identity closes it.
 
-## BUG-1040 - A partition batch's barrier is recorded before its domain is checked
-
-**Reported by:** codex cold review of the UID message-view change
-(source-traced; pre-existing).
-
-The backfill runner (`crates/sync/src/backfill/runner.rs`) judges and records a
-barrier a partition BATCH declares before anything compares the batch's
-coverage domain with the partition it requested; the extent check runs only on
-`Done`, which a walk stopped at the barrier never reaches. A provider that
-answers a UID window of one message view (or UIDVALIDITY) with a batch whose
-barrier names another persists a barrier on a domain it was never asked to
-walk, and the next scan may force a whole-scope inventory for it. The built-in
-IMAP walk stamps the requested domain, so only an inconsistent provider
-reaches this. A fix would refuse a batch whose domain the requested partition
-does not cover before recording anything from it.
-
 ## BUG-687 - Graph `$search` escaping is unprobed
 
 **Reported by:** codex spar of T-rawq (source-traced; pre-existing).
@@ -516,24 +500,47 @@ reliable dialect signal for these writes so a legacy server cannot reject
 or ignore the intended recurrence. A write must not probe by submitting
 both properties or by retrying an ambiguously acknowledged create.
 
-## BUG-1015 - Graph typed hydration and sync accept malformed parent folder IDs
+## BUG-1070 - CalDAV RSVP treats a pending outbox POST as a committed reply
 
-**Reported by:** Graph batch hydration parent validation (lateral, source-traced).
+**Reported by:** DAV DELETE completion audit (lateral, source-traced).
 
-`pim/hydrate.rs::message_from_value` and `scope.rs::GraphScope::membership`
-qualify the server's `parentFolderId` without checking the reserved mailbox
-and public-folder separators. A primary message can claim a shared or public
-folder membership, and a shared message can publish an unroutable folder.
-Inventory and delta use the same scope membership helper. Check the native
-parent before publishing those memberships and settle how sync reports
-malformed membership evidence before advancing a checkpoint.
+`CalDavClient::post_schedule_reply` uses `DavDispatch::send_status_request`,
+which accepts a top-level 202. `CalDavAccount::event_rsvp` then updates the
+event and treats the organizer reply as committed in its partial-commit
+record if the update fails. Distinguish acknowledgement of the POST from
+a confirmed scheduling reply before editing the event or recording the
+submission as committed.
 
-## BUG-1060 - DAV DELETE can report a pending removal as completed
+## BUG-1071 - Redirected DAV DELETE loses earlier removal candidates
 
-**Reported by:** DAV relocation completion audit (lateral, source-traced).
+**Reported by:** DAV DELETE completion audit (lateral, source-traced).
 
-`DavDispatch::send_delete_request` passes through a top-level 202 Accepted.
-The collection delete paths treat that response as completed, so standalone
-deletes and relocation cleanup can report removal while the source is still
-present. Require completion evidence and preserve the confirmed destination
-copy when source removal requires reconciliation.
+`DavDispatch::dispatch_once` tracks possible write targets across redirects
+for MOVE and selected PUTs, but excludes DELETE. The attempt ledger can
+treat a redirect as possibly committed. A later DELETE response confirms
+only the final URL, and an inconclusive result names only that URL. Track
+distinct earlier DELETE targets where removal remains possible, and
+reconcile them even when the final hop confirms completion.
+
+## BUG-1065 - An over-wide partition completion can record a barrier
+
+**Reported by:** backfill batch barrier audit (lateral, source-traced).
+
+`BackfillRunner::run_partition` rejects a completion with an unrelated
+extent, but lets an over-wide one reach `InventoryWalk::judge`. The rule
+that over-wide completions prove nothing is applied after judgment. A
+provider answering a UID window with a whole-scope barrier in `Done` can
+therefore record an incident beyond the requested window and force a later
+whole-scope scan. Apply the requested-partition bound to completion
+barriers before judgment.
+
+## BUG-1066 - A non-barrier batch can attribute repair debt to an unrelated domain
+
+**Reported by:** backfill batch barrier audit (lateral, source-traced).
+
+`BackfillRunner::run_partition` accepts a batch with replayable obligations
+even when the coverage names a different scope or UID epoch. When the held
+page is published debt-only, `PageClaim::coverage_claim` retains the
+provider's reported domain for those obligations. The wrong domain can keep
+a walk of the requested partition from clearing its own reported debt.
+Reject unrelated degraded batch domains before forwarding the batch.

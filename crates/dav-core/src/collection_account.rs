@@ -723,7 +723,13 @@ impl<D: Dialect> DavCollectionAccount<D> {
                 source,
                 error,
             } => {
-                let subject = source.clone();
+                // Reconcile the URL that actually answered the cleanup DELETE.
+                // Keep the original source in the committed copy record.
+                let subject = error
+                    .scope()
+                    .and_then(ErrorScope::object_id)
+                    .unwrap_or(&source)
+                    .to_owned();
                 (
                     error,
                     source,
