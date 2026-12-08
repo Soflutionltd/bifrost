@@ -940,23 +940,54 @@ impl DavDispatch {
         let Evidenced {
             response,
             sent_destination,
-            ..
+            earlier_may_have_committed,
         } = self.send_evidenced_request(request, operation).await?;
         // RFC 4918 section 9.9.4: a 207 reports a MOVE that failed for some
         // member, and a server may answer one even for a single resource. An
         // Outlook user whose move the server refused expects the item where it
         // was and an error, never a "moved" pointing at a destination that may
         // not exist, so a 207 naming a failed member is that member's refusal.
-        if response.status == StatusCode::MULTI_STATUS
-            && let Some(status) = move_member_failure(&response.body)
-        {
-            return Err(item_status_error(
-                response.retry_after,
-                operation,
-                status,
-                response.body,
-                self.protocol,
-            ));
+        // A 207 that cannot be read as either a refusal or a completed move
+        // says only that the server answered: the move may or may not have
+        // landed, so it is reported as an outcome to reconcile against the
+        // target (`Reconcile(CheckTarget)`), never as moved and never as a
+        // refusal the user could retry into a source that is already gone.
+        if response.status == StatusCode::MULTI_STATUS {
+            let verdict = match move_multistatus_verdict(&response.body) {
+                // The refusal speaks for the answered hop only. An earlier hop
+                // that may have committed (net refuses an outer non-2xx in that
+                // case, but a 207 is 2xx) leaves the move unresolved.
+                MoveVerdict::Failed(_) if earlier_may_have_committed => MoveVerdict::Unreadable(
+                    "a member refusal after an earlier attempt that may have committed",
+                ),
+                verdict => verdict,
+            };
+            match verdict {
+                MoveVerdict::Failed(status) => {
+                    return Err(item_status_error(
+                        response.retry_after,
+                        operation,
+                        status,
+                        response.body,
+                        self.protocol,
+                    ));
+                }
+                MoveVerdict::Unreadable(why) => {
+                    return Err(response_read_error(
+                        operation,
+                        format!("DAV MOVE answered 207 with an unreadable outcome: {why}"),
+                        self.protocol,
+                    )
+                    .into_builder()
+                    // Relocate runs under `EventUpdate`/`ContactUpdate`, which
+                    // the operation table calls idempotent; the MOVE is not,
+                    // and a replay would GET a source the move may have emptied.
+                    .idempotency_override(false)
+                    .try_build()
+                    .expect("valid unreadable MOVE outcome classification"));
+                }
+                MoveVerdict::Moved => {}
+            }
         }
         if response.status.is_success() {
             // The Destination the answered hop carried is where the resource
@@ -1125,34 +1156,122 @@ impl HopPolicy for DavHopPolicy {
     }
 }
 
-/// The first failed member status a MOVE's 207 body reports, read the way the
-/// listing lanes read a member (`ResponseParts::member_status_code`: a
-/// response-level code wins). A failure read before a malformed tail still
-/// counts. `None` for a body naming no failure, one that cannot be parsed, or
-/// one whose failure carries no readable code: the 2xx class of the answer
-/// then stands, as it did before the body was read.
-fn move_member_failure(body: &str) -> Option<StatusCode> {
+/// What a MOVE's 207 body says about the move.
+#[derive(Debug, PartialEq, Eq)]
+enum MoveVerdict {
+    /// A member refused: the move did not happen as asked.
+    Failed(StatusCode),
+    /// Every member reports a completed move.
+    Moved,
+    /// The body proves neither; the reason is for diagnostics.
+    Unreadable(&'static str),
+}
+
+/// Read a MOVE's 207 body for a verdict.
+///
+/// Only a member's RESPONSE-level `<status>` speaks for the move. A propstat
+/// status describes one property lookup, so the listing reading
+/// (`member_status_code`, which falls back to failed propstats) would turn a
+/// property miss beside a garbled response status into a refusal.
+///
+/// A member is a `DAV:response` that is a direct child of the root, carries an
+/// href and exactly one response-level status (an empty `<status/>` counts).
+/// A body with any member breaking that shape is `Unreadable` whatever else it
+/// says, since a refusal read from a malformed member is not evidence either.
+/// Otherwise `Failed` is the first member with a readable final non-2xx code
+/// (300 to 599), even before a malformed tail: a closed, well-shaped refusal is
+/// evidence the move was declined. `Moved` needs the whole document to parse,
+/// at least one member, and every member to carry a completion code (200, 201
+/// or 204; 202 is not completion, 206 and an inner 207 prove nothing, a 1xx is
+/// no final outcome). Everything else - truncation, malformed XML or text after
+/// the root, an empty multistatus, an unreadable status - is `Unreadable`: the
+/// server answered, but not with an outcome.
+///
+/// The href is required but not matched against the source or destination:
+/// the MOVE names one resource, and matching would have to normalise relative
+/// and absolute forms, percent-encoding and redirect rebasing, turning honest
+/// answers into probes. A server reporting an unrelated member is trusted to
+/// be reporting this MOVE.
+fn move_multistatus_verdict(body: &str) -> MoveVerdict {
+    use crate::multistatus::{MultiStatusSink, PropSet, ResponseParts};
+    use crate::xml::{DAV_NAMESPACE, XmlName};
     #[derive(Default)]
     struct NoProps;
-    impl crate::multistatus::PropSet for NoProps {
+    impl PropSet for NoProps {
         fn commit_from(&mut self, _staged: Self) {}
     }
     #[derive(Default)]
-    struct Failures(Option<u16>);
-    impl crate::multistatus::MultiStatusSink for Failures {
+    struct Reader {
+        failure: Option<u16>,
+        members: usize,
+        /// A member broke the shape: no verdict, refusal included, stands.
+        malformed: Option<&'static str>,
+        /// A well-shaped member gave no completion code.
+        incomplete: Option<&'static str>,
+    }
+    impl MultiStatusSink for Reader {
         type Props = NoProps;
-        fn finish_response(&mut self, parts: &crate::multistatus::ResponseParts<NoProps>) {
-            if self.0.is_none() {
-                self.0 = parts
-                    .member_status_code()
-                    .filter(|code| !(200..300).contains(code));
+        fn element(
+            &mut self,
+            name: &XmlName,
+            stack: &[XmlName],
+            _parts: &mut ResponseParts<NoProps>,
+        ) {
+            if name.is(DAV_NAMESPACE, "response") && stack.len() != 1 {
+                self.malformed
+                    .get_or_insert("a response nested below the multistatus root");
+            }
+        }
+        fn finish_response(&mut self, parts: &ResponseParts<NoProps>) {
+            self.members += 1;
+            if parts.response_status_count() != 1 {
+                self.malformed
+                    .get_or_insert("a member without exactly one status");
+                return;
+            }
+            if parts.href().is_none() {
+                self.malformed.get_or_insert("a member without an href");
+                return;
+            }
+            match parts.response_status() {
+                Some(code @ 300..=599) => {
+                    self.failure.get_or_insert(code);
+                }
+                Some(200 | 201 | 204) => {}
+                Some(_) => {
+                    self.incomplete
+                        .get_or_insert("a member without a completion code");
+                }
+                None => {
+                    self.incomplete
+                        .get_or_insert("a member without a readable status");
+                }
             }
         }
     }
-    let mut failures = Failures::default();
-    // A malformed document reads as no failure beyond what was already read.
-    let _ = crate::multistatus::parse_multistatus(body, &mut failures);
-    failures.0.and_then(|code| StatusCode::from_u16(code).ok())
+    let mut reader = Reader::default();
+    let parsed = crate::multistatus::parse_multistatus(body, &mut reader);
+    if let Some(why) = reader.malformed {
+        return MoveVerdict::Unreadable(why);
+    }
+    if let Some(status) = reader
+        .failure
+        .and_then(|code| StatusCode::from_u16(code).ok())
+    {
+        return MoveVerdict::Failed(status);
+    }
+    // The shared parser accepts character data after the root closes; a body
+    // that does not end at a closing tag is not a whole document here.
+    if parsed.is_err() || !body.trim_end().ends_with('>') {
+        return MoveVerdict::Unreadable("a malformed or truncated body");
+    }
+    if let Some(why) = reader.incomplete {
+        return MoveVerdict::Unreadable(why);
+    }
+    if reader.members == 0 {
+        return MoveVerdict::Unreadable("no member");
+    }
+    MoveVerdict::Moved
 }
 
 /// Re-express `destination` against the URL the source was redirected to.
@@ -1702,6 +1821,93 @@ mod tests {
                 .as_deref(),
             Some(format!("{BASE}/cal/b/one.ics").as_str())
         );
+    }
+
+    /// BITES the unreadable 207 MOVE: a Multi-Status that proves neither a
+    /// refusal nor a completed move is an outcome to reconcile against the
+    /// target, never a committed move and never a retryable refusal.
+    #[tokio::test]
+    async fn a_move_answered_207_with_an_unreadable_body_reconciles() {
+        let member = |status: &str| {
+            format!(
+                "<d:response><d:href>/cal/a/one.ics</d:href><d:status>{status}</d:status></d:response>"
+            )
+        };
+        let document = |inner: String| {
+            format!(r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">{inner}</d:multistatus>"#)
+        };
+        let bodies = [
+            // Truncated before `</response>`.
+            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/cal/a/one.ics</d:href><d:status>HTTP/1.1 201 Cre"#.to_string(),
+            // Truncated after a complete success member.
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">{}<d:resp"#,
+                member("HTTP/1.1 201 Created")
+            ),
+            "not xml at all".to_string(),
+            document(String::new()),
+            document(member("garbage")),
+            document("<d:response><d:href>/cal/a/one.ics</d:href><d:status/></d:response>".to_string()),
+            document(member("HTTP/1.1 202 Accepted")),
+            document(member("HTTP/1.1 207 Multi-Status")),
+            document("<d:response><d:status>HTTP/1.1 201 Created</d:status></d:response>".to_string()),
+            // A garbled response status beside a failed propstat: the
+            // propstat describes a property, not the move.
+            document("<d:response><d:href>/cal/a/one.ics</d:href><d:status>garbage</d:status><d:propstat><d:prop/><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>".to_string()),
+            document("<d:response><d:href>/cal/a/one.ics</d:href><d:status>HTTP/1.1 201 Created</d:status><d:status>HTTP/1.1 201 Created</d:status></d:response>".to_string()),
+            document(format!("<x:wrap xmlns:x=\"urn:x\">{}</x:wrap>", member("HTTP/1.1 201 Created"))),
+            // A nested refusal is no more evidence than a nested success.
+            document(format!("<x:wrap xmlns:x=\"urn:x\">{}</x:wrap>", member("HTTP/1.1 423 Locked"))),
+            // An empty status hidden behind a readable one.
+            document("<d:response><d:href>/cal/a/one.ics</d:href><d:status/><d:status>HTTP/1.1 201 Created</d:status></d:response>".to_string()),
+            document("<d:response><d:href>/cal/a/one.ics</d:href><d:status/><d:status>HTTP/1.1 503 Service Unavailable</d:status></d:response>".to_string()),
+            document("<d:response><d:status>HTTP/1.1 503 Service Unavailable</d:status></d:response>".to_string()),
+            document(member("HTTP/1.1 100 Continue")),
+            // Text after the root closes.
+            format!("{}trailing", document(member("HTTP/1.1 201 Created"))),
+        ];
+        for body in bodies {
+            let script = dav_script([Canned::Response {
+                status: StatusCode::MULTI_STATUS,
+                headers: HeaderMap::new(),
+                body: Bytes::from(body.clone()),
+            }]);
+            let dispatch = scripted_dispatch(scripted_dav_net(&script));
+            let error = dispatch
+                .move_resource(
+                    &format!("{BASE}/cal/a/one.ics"),
+                    &format!("{BASE}/cal/b/one.ics"),
+                    None,
+                    AccountOperation::EventUpdate,
+                )
+                .await
+                .expect_err(&format!("an unreadable 207 is no move: {body}"));
+            assert!(
+                matches!(
+                    error.kind(),
+                    AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse)
+                ),
+                "{body}: {:?}",
+                error.kind()
+            );
+            assert!(acknowledged(&error), "{body}");
+            assert!(reconciles(&error), "{body}: {:?}", error.recovery());
+        }
+        // A refusal closed before a malformed tail still refuses.
+        assert_eq!(
+            move_multistatus_verdict(&format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">{}<d:resp"#,
+                member("HTTP/1.1 423 Locked")
+            )),
+            MoveVerdict::Failed(StatusCode::LOCKED)
+        );
+        for code in ["200 OK", "201 Created", "204 No Content"] {
+            assert_eq!(
+                move_multistatus_verdict(&document(member(&format!("HTTP/1.1 {code}")))),
+                MoveVerdict::Moved,
+                "{code}"
+            );
+        }
     }
 
     /// A relative native id lands UNDER the configured base path, and the two
@@ -2994,6 +3200,7 @@ mod tests {
         let revoked = bearer_dispatch(|| NetError::AuthLost {
             transmission_state: None,
             final_response: None,
+            claims: None,
         })
         .auth_headers(&format!("{BASE}/cal/"), AccountOperation::EventUpdate)
         .await

@@ -220,6 +220,10 @@ pub struct ResponseParts<P> {
     saw_failed_propstat: bool,
     href: Option<String>,
     response_status: Option<MemberStatus>,
+    /// How many response-level `<status>` elements this response carried,
+    /// empty ones included. More than one makes `response_status` the last
+    /// of several, which a reader that needs one verdict must not trust.
+    response_status_count: usize,
     /// Status codes of every non-2xx propstat in this response, in document
     /// order. Drives failure classification.
     failed_statuses: Vec<u16>,
@@ -333,6 +337,11 @@ impl<P: PropSet> ResponseParts<P> {
     /// The readable response-level status code, when the server sent one.
     pub fn response_status(&self) -> Option<u16> {
         self.response_status.and_then(MemberStatus::code)
+    }
+
+    /// How many response-level `<status>` elements the response carried.
+    pub fn response_status_count(&self) -> usize {
+        self.response_status_count
     }
 
     /// The status a `sync-collection` member should report.
@@ -614,6 +623,7 @@ pub fn parse_multistatus<S: MultiStatusSink>(
                         // An empty status is present, not the absent-success
                         // extension used by servers that omit status entirely.
                         parts.response_status = Some(MemberStatus::Unreadable);
+                        parts.response_status_count += 1;
                     } else {
                         sink.element(name, &stack, &mut parts);
                     }
@@ -647,6 +657,7 @@ pub fn parse_multistatus<S: MultiStatusSink>(
                         && name.is(DAV_NAMESPACE, "status")
                     {
                         parts.response_status = Some(MemberStatus::parse(&text));
+                        parts.response_status_count += 1;
                     } else if parent.is_some_and(|parent| parent.is(DAV_NAMESPACE, "propstat"))
                         && name.is(DAV_NAMESPACE, "status")
                     {

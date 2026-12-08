@@ -1256,10 +1256,23 @@ Supported calendar primitives:
   501 mean "no MOVE support"; 412 (destination occupied, or the source no longer
   matching the MOVE's `If-Match`; the answer does not say which, and both are
   `ConcurrencyConflict`) and 502 (destination refused) stay real errors. A
-  207 Multi-Status (RFC 4918 section 9.9.4) whose body names a failed member
-  is that member's refusal, classified by its own status, not a committed
-  move; a 207 naming only successes moves. A 207 whose body cannot be read
-  still counts as moved.
+  207 Multi-Status (RFC 4918 section 9.9.4) is read by each member's
+  response-level `<status>` only, never a propstat's. A member must be a
+  direct child of the root with an href and exactly one response-level status;
+  any member that is not voids every verdict in the body. A well-shaped member
+  with a readable 300-599 status is that member's refusal, classified by its
+  own status, not a committed move, even before a malformed tail - unless an
+  earlier redirect hop may have committed, in which case the refusal speaks for
+  the last hop only. The 207 moves only when the whole document parses, ends
+  at its root, names at least one member, and every member's status is 200,
+  201 or 204; the href is required but not matched against source or
+  destination. Anything else (truncated or malformed XML, no member, an
+  unreadable, duplicated, 1xx or non-completion status such as 202, a nested
+  response) is an unknown outcome: `Protocol(PartialResponse)` with an
+  acknowledged attempt and the idempotency override set to false, so it derives
+  `Reconcile(CheckTarget)` like a MOVE dropped mid-flight. An Outlook user must see neither a "moved" that may
+  point nowhere nor a refusal whose retry finds the source already emptied. The
+  error does not yet carry the Destination the answered hop sent.
 
   **A move with edits never overwrites a concurrent edit.** The edits were
   built from the fetched body, so they may only replace that exact body. The
