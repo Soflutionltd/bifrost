@@ -89,7 +89,7 @@ async fn result_mutations_share_modseq_conflicts_and_committed_subsets() {
             .into_iter()
             .map(|uid| {
                 super::super::decode_object_id(
-                    &bifrost_types::ObjectId(format!("imap1:5:INBOX:7:{uid}")),
+                    &bifrost_types::ObjectId(format!("imap4:5:INBOX:1:7:{uid}")),
                     AccountOperation::SetIsRead,
                 )
                 .unwrap()
@@ -129,13 +129,13 @@ async fn result_mutations_share_modseq_conflicts_and_committed_subsets() {
         assert_eq!(
             steps[0].targets().refs[0].scope,
             ErrorScope::Message {
-                id: bifrost_types::ObjectId("imap1:5:INBOX:7:1".into())
+                id: bifrost_types::ObjectId("imap4:5:INBOX:1:7:1".into())
             },
         );
         assert_eq!(
             error.partial_commit().unwrap().primary().targets.refs[0].scope,
             ErrorScope::Message {
-                id: bifrost_types::ObjectId("imap1:5:INBOX:7:2".into())
+                id: bifrost_types::ObjectId("imap4:5:INBOX:1:7:2".into())
             },
         );
         assert_eq!(
@@ -286,7 +286,7 @@ async fn partial_commit_copy_messages_second_folder_failure_keeps_first() {
         .into_iter()
         .map(|name| {
             super::super::decode_object_id(
-                &bifrost_types::ObjectId(format!("imap1:1:{name}:7:1")),
+                &bifrost_types::ObjectId(format!("imap4:1:{name}:1:7:1")),
                 AccountOperation::AddToContainer,
             )
             .unwrap()
@@ -309,7 +309,7 @@ async fn partial_commit_copy_messages_second_folder_failure_keeps_first() {
     assert_eq!(
         error.partial_commit().unwrap().steps()[0].targets().refs[0].scope,
         ErrorScope::Message {
-            id: bifrost_types::ObjectId(format!("imap1:1:{first_folder}:7:1"))
+            id: bifrost_types::ObjectId(format!("imap4:1:{first_folder}:1:7:1"))
         },
     );
     assert_eq!(error.partial_commit().unwrap().primary().effect, None);

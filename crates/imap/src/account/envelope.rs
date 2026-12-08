@@ -91,6 +91,73 @@ impl std::fmt::Display for HeldGeneration {
     }
 }
 
+/// The message view a wire-epoch id, cursor or snapshot handle was minted in:
+/// the pool's pinned `Utf8View` (`pool.rs`), recorded so that state minted in
+/// one view is never redeemed in another.
+///
+/// RFC 6855 Section 7 (kept by RFC 9755) lets a server show a session that has
+/// not enabled `UTF8=ACCEPT` a different message set (hidden messages,
+/// downgraded surrogates, legacy-only notifications with UIDs of their own)
+/// and asks a client that changes view to discard its message cache even
+/// under an unchanged UIDVALIDITY. A view is therefore part of the identity
+/// generation (`selection_identity`): a folder reopened in another view
+/// relists under a new generation, the engine retires every edge of the old
+/// one, and a cursor of the old view restarts its folder instead of reading
+/// the other view's absences as removals. An enterprise user whose account
+/// changes view sees each folder refresh once, never mail that silently
+/// vanished or a stale surrogate kept forever.
+///
+/// The three views stay distinct: the pool already refuses to mix them, and
+/// nothing guarantees that an IMAP4rev2 session without `UTF8=ACCEPT` sees the
+/// same messages and representations as one with it (RFC 9755 Section 8 names
+/// a BODYSTRUCTURE difference). State written before views were recorded
+/// (`imap1`, `imap2`, `imapthread1`, `imapthread2`, unwrapped cursor bodies)
+/// is of unknown view: it still classifies under its old four-byte
+/// generation, so the engine can retire it, but no door redeems it.
+///
+/// Published as `ImapMessageView` for the polling surface, whose refs, scans
+/// and observations carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WireView {
+    /// Modified UTF-7 mailbox names, `UTF8=ACCEPT` not enabled.
+    Legacy,
+    /// IMAP4rev2 active without `UTF8=ACCEPT`.
+    Rev2,
+    /// `UTF8=ACCEPT` enabled.
+    Accept,
+}
+
+impl WireView {
+    /// The persisted code: one digit in ids, one byte in cursors and
+    /// generations. Never reuse a code.
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Self::Legacy => 1,
+            Self::Rev2 => 2,
+            Self::Accept => 3,
+        }
+    }
+
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Legacy),
+            2 => Some(Self::Rev2),
+            3 => Some(Self::Accept),
+            _ => None,
+        }
+    }
+
+    fn from_digit(digit: &str) -> Option<Self> {
+        match digit {
+            "1" => Some(Self::Legacy),
+            "2" => Some(Self::Rev2),
+            "3" => Some(Self::Accept),
+            _ => None,
+        }
+    }
+}
+
 /// The canonical flag set a Held baseline compares: ASCII-lowercased (flags
 /// and keywords are case-insensitive, RFC 9051 Section 2.3.2), sorted,
 /// deduplicated, without `\Recent` (a session property that a read-write
@@ -155,13 +222,27 @@ impl FolderCursor {
     }
 }
 
+/// A cursor in the Legacy view scripted tests negotiate.
+#[cfg(test)]
 pub(crate) fn encode_cursor(scope: CursorScope, cursor: &FolderCursor) -> ChangeCursor {
+    encode_cursor_in(scope, Some(WireView::Legacy), cursor)
+}
+
+/// Encode a folder cursor minted in `view`. A wire-epoch cursor is written
+/// view-wrapped (`VIEW_TAG`); a Held cursor needs no view, since its
+/// generation is drawn per open and dies with it, so `view` is ignored for
+/// it. `None` writes the historical unwrapped form, which only tests build.
+pub(crate) fn encode_cursor_in(
+    scope: CursorScope,
+    view: Option<WireView>,
+    cursor: &FolderCursor,
+) -> ChangeCursor {
     ChangeCursor {
         scope,
         server_state: OpaqueChangeState {
             protocol: ProtocolKind::Imap,
             envelope_version: bifrost_types::PayloadVersion::new(ENVELOPE_VERSION),
-            bytes: encode_folder_cursor(cursor),
+            bytes: encode_viewed_cursor(view, cursor),
         },
         advanced_through: None,
         envelope_version: bifrost_types::TraitEnvelopeVersion::new(
@@ -171,6 +252,15 @@ pub(crate) fn encode_cursor(scope: CursorScope, cursor: &FolderCursor) -> Change
 }
 
 pub(crate) fn decode_cursor(cursor: &ChangeCursor) -> Result<FolderCursor, AccountError> {
+    decode_viewed_cursor(cursor).map(|(_, folder)| folder)
+}
+
+/// A decoded change cursor and the view it was minted in: `None` for a Held
+/// cursor (no view needed) and for a wire-epoch cursor written before views
+/// were recorded (unknown view, never redeemed; see [`WireView`]).
+pub(crate) fn decode_viewed_cursor(
+    cursor: &ChangeCursor,
+) -> Result<(Option<WireView>, FolderCursor), AccountError> {
     let bytes = cursor
         .server_state
         .open(
@@ -187,12 +277,54 @@ pub(crate) fn decode_cursor(cursor: &ChangeCursor) -> Result<FolderCursor, Accou
             "an IMAP inventory position is not a change cursor; relist the folder",
         ));
     }
-    decode_folder_cursor(bytes)
+    decode_viewed_folder_cursor(bytes)
         .map_err(|error| super::error::cursor_scope_error(error, &cursor.scope))
 }
 
 /// The tag of an [`InventoryProgress`] payload.
 const PROGRESS_TAG: u8 = 5;
+
+/// The tag that wraps a wire-epoch cursor body with the view it was minted
+/// in: `MAGIC, VIEW_TAG, view code`, then the inner tag and its fields.
+/// Unwrapped bodies are the historical form of unknown view.
+const VIEW_TAG: u8 = 7;
+
+fn encode_viewed_cursor(view: Option<WireView>, cursor: &FolderCursor) -> Vec<u8> {
+    let body = encode_folder_cursor(cursor);
+    match view {
+        Some(view) if cursor.held_generation().is_none() => {
+            let mut out = Vec::with_capacity(body.len() + 2);
+            out.extend_from_slice(MAGIC);
+            out.push(VIEW_TAG);
+            out.push(view.code());
+            out.extend_from_slice(&body[MAGIC.len()..]);
+            out
+        }
+        _ => body,
+    }
+}
+
+fn decode_viewed_folder_cursor(
+    bytes: &[u8],
+) -> Result<(Option<WireView>, FolderCursor), AccountError> {
+    if bytes.starts_with(MAGIC) && bytes.get(MAGIC.len()) == Some(&VIEW_TAG) {
+        let view = bytes
+            .get(MAGIC.len() + 1)
+            .copied()
+            .and_then(WireView::from_code)
+            .ok_or_else(|| schema_incompatible("unknown IMAP cursor view"))?;
+        let mut inner = MAGIC.to_vec();
+        inner.extend_from_slice(&bytes[MAGIC.len() + 2..]);
+        let cursor = decode_folder_cursor(&inner)?;
+        if cursor.held_generation().is_some() {
+            return Err(schema_incompatible(
+                "IMAP held cursor must not carry a view",
+            ));
+        }
+        return Ok((Some(view), cursor));
+    }
+    decode_folder_cursor(bytes).map(|cursor| (None, cursor))
+}
 
 /// A full inventory walk of a sticky folder, acknowledged up to a UID band:
 /// the cursor its terminal checkpoint will publish, as far as it is known,
@@ -208,6 +340,9 @@ const PROGRESS_TAG: u8 = 5;
 /// holds nothing the walk has not seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InventoryProgress {
+    /// The view the walk was minted in; `None` for a position written before
+    /// views were recorded, which no account resumes.
+    pub(crate) view: Option<WireView>,
     pub(crate) base: FolderCursor,
     /// The highest UID still to walk; the walk continues downward from it.
     pub(crate) next_ceiling: u32,
@@ -221,7 +356,7 @@ pub(crate) fn encode_inventory_progress(
     bytes.extend_from_slice(MAGIC);
     bytes.push(PROGRESS_TAG);
     push_u32(&mut bytes, progress.next_ceiling);
-    bytes.extend_from_slice(&encode_folder_cursor(&progress.base)[MAGIC.len()..]);
+    bytes.extend_from_slice(&encode_viewed_cursor(progress.view, &progress.base)[MAGIC.len()..]);
     ChangeCursor {
         scope,
         server_state: OpaqueChangeState {
@@ -255,13 +390,17 @@ pub(crate) fn decode_inventory_progress(cursor: &ChangeCursor) -> Option<Invento
     let next_ceiling = input.take_u32().ok()?;
     let mut base_bytes = MAGIC.to_vec();
     base_bytes.extend_from_slice(input.take(input.remaining()).ok()?);
-    let base = decode_folder_cursor(&base_bytes).ok()?;
+    let (view, base) = decode_viewed_folder_cursor(&base_bytes).ok()?;
     match &base {
         FolderCursor::QResync {
             baseline: UidBaseline::Complete(_),
             ..
         }
-        | FolderCursor::Condstore { .. } => Some(InventoryProgress { base, next_ceiling }),
+        | FolderCursor::Condstore { .. } => Some(InventoryProgress {
+            view,
+            base,
+            next_ceiling,
+        }),
         _ => None,
     }
 }
@@ -589,13 +728,28 @@ pub(crate) struct MessageRef {
     /// wire-epoch id (`imap1` / `imap2`). A held id is redeemable only inside
     /// that selection; a wire-epoch id never inside one.
     pub(crate) held: Option<HeldGeneration>,
+    /// The view a wire-epoch id was minted in (`imap4`), or `None` for a
+    /// held id and for a historical `imap1` / `imap2` id of unknown view,
+    /// which no selection redeems (see [`WireView`]).
+    pub(crate) view: Option<WireView>,
 }
 
 impl MessageRef {
     /// The canonical id for this reference: `imap3` when it names a retained
-    /// selection, `imap2` otherwise.
+    /// selection, `imap4` for a wire-epoch one of a known view, and the
+    /// historical `imap2` spelling for one of unknown view, which is never
+    /// promoted to a tagged id.
     pub(crate) fn object_id(&self) -> ObjectId {
-        mint_object_id(&self.folder, self.held, self.uidvalidity, self.uid)
+        match (self.held, self.view) {
+            (None, None) => historical_object_id(&self.folder, self.uidvalidity, self.uid),
+            (held, view) => mint_object_id(
+                &self.folder,
+                held,
+                view.unwrap_or(WireView::Legacy),
+                self.uidvalidity,
+                self.uid,
+            ),
+        }
     }
 }
 
@@ -622,19 +776,22 @@ pub(crate) struct DecodedObjectId {
 
 impl DecodedObjectId {
     /// A target with no submitted spelling, answering to the canonical id.
+    /// A wire-epoch target in the Legacy view scripted tests negotiate.
+    #[cfg(test)]
     pub(crate) fn canonical(
         folder: MailboxName,
         uidvalidity: crate::types::UidValidity,
         uid: crate::types::Uid,
     ) -> Self {
-        Self::canonical_in(folder, None, uidvalidity, uid)
+        Self::canonical_in(folder, None, WireView::Legacy, uidvalidity, uid)
     }
 
     /// A target minted by the selection `held` names (`None`: a wire-epoch
-    /// selection), answering to its canonical id.
+    /// selection in `view`), answering to its canonical id.
     pub(crate) fn canonical_in(
         folder: MailboxName,
         held: Option<HeldGeneration>,
+        view: WireView,
         uidvalidity: crate::types::UidValidity,
         uid: crate::types::Uid,
     ) -> Self {
@@ -643,6 +800,7 @@ impl DecodedObjectId {
             uidvalidity,
             uid,
             held,
+            view: held.is_none().then_some(view),
         };
         Self {
             id: message.object_id(),
@@ -652,21 +810,33 @@ impl DecodedObjectId {
 }
 
 /// Mint the id of `uid` in a selection: `imap3` inside a retained selection
-/// (`held`), `imap2` in a wire-epoch one.
+/// (`held`; its generation already names one open, so `view` is not written),
+/// `imap4` carrying `view` in a wire-epoch one.
 pub(crate) fn mint_object_id(
     folder: &MailboxName,
     held: Option<HeldGeneration>,
+    view: WireView,
     uidvalidity: crate::types::UidValidity,
     uid: crate::types::Uid,
 ) -> ObjectId {
     match held {
-        None => encode_object_id(folder, uidvalidity, uid),
-        Some(generation) => ObjectId(format!(
-            "imap3:{}:{}:{generation}:{uidvalidity}:{uid}",
-            folder.account_id().len(),
-            folder.account_id(),
-        )),
+        None => wire_object_id(folder, view, uidvalidity, uid),
+        Some(generation) => held_object_id(folder, generation, uidvalidity, uid),
     }
+}
+
+/// The id of `uid` in the retained selection `generation` names (`imap3`).
+pub(crate) fn held_object_id(
+    folder: &MailboxName,
+    generation: HeldGeneration,
+    uidvalidity: crate::types::UidValidity,
+    uid: crate::types::Uid,
+) -> ObjectId {
+    ObjectId(format!(
+        "imap3:{}:{}:{generation}:{uidvalidity}:{uid}",
+        folder.account_id().len(),
+        folder.account_id(),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -676,9 +846,44 @@ pub(crate) struct DecodedThreadId {
     pub(crate) uids: UidSet,
     /// The retained selection a snapshot handle was minted in (`imapthread3`).
     pub(crate) held: Option<HeldGeneration>,
+    /// The view a wire-epoch snapshot was minted in (`imapthread4`); `None`
+    /// for a held one and for a historical one of unknown view, whose UID set
+    /// no selection redeems.
+    pub(crate) view: Option<WireView>,
 }
 
+/// The wire-epoch id of `uid` in the Legacy view, the view every scripted
+/// test account negotiates.
+#[cfg(test)]
 pub(crate) fn encode_object_id(
+    folder: &MailboxName,
+    uidvalidity: crate::types::UidValidity,
+    uid: crate::types::Uid,
+) -> ObjectId {
+    wire_object_id(folder, WireView::Legacy, uidvalidity, uid)
+}
+
+/// The wire-epoch id of `uid`, minted in `view`:
+/// `imap4:<len>:<folder identity>:<view code>:<uidvalidity>:<uid>`.
+pub(crate) fn wire_object_id(
+    folder: &MailboxName,
+    view: WireView,
+    uidvalidity: crate::types::UidValidity,
+    uid: crate::types::Uid,
+) -> ObjectId {
+    ObjectId(format!(
+        "imap4:{}:{}:{}:{}:{}",
+        folder.account_id().len(),
+        folder.account_id(),
+        view.code(),
+        uidvalidity,
+        uid
+    ))
+}
+
+/// The historical `imap2` spelling of a wire-epoch id of unknown view. Only
+/// used to echo such an id back canonically; nothing mints it.
+fn historical_object_id(
     folder: &MailboxName,
     uidvalidity: crate::types::UidValidity,
     uid: crate::types::Uid,
@@ -692,13 +897,39 @@ pub(crate) fn encode_object_id(
     ))
 }
 
-/// The identity generation of a folder selection: its UIDVALIDITY, as four
-/// big-endian bytes. One encoding serves ids, cursors and inventory stamps, so
-/// all three compare equal for the same selection.
+/// A historical `imap2` id, as the build before views were recorded minted
+/// it: for tests that pin how such state is classified and refused.
+#[cfg(test)]
+pub(crate) fn historical_object_id_for_test(
+    folder: &MailboxName,
+    uidvalidity: crate::types::UidValidity,
+    uid: crate::types::Uid,
+) -> ObjectId {
+    historical_object_id(folder, uidvalidity, uid)
+}
+
+/// The identity generation of a wire-epoch folder selection of unknown view:
+/// its UIDVALIDITY, as four big-endian bytes. Only historical ids, cursors
+/// and snapshot handles classify to it.
 pub(crate) fn identity_generation(
     uidvalidity: crate::types::UidValidity,
 ) -> bifrost_types::IdentityGeneration {
     bifrost_types::IdentityGeneration(uidvalidity.get().to_be_bytes().to_vec())
+}
+
+/// The identity generation of a wire-epoch selection in a known view: a 0xFE
+/// marker byte, the view code, then the UIDVALIDITY big-endian. Six bytes, so
+/// it never equals the four-byte historical form or the seventeen-byte held
+/// form, and two views of one UIDVALIDITY never share a generation.
+pub(crate) fn viewed_identity_generation(
+    view: WireView,
+    uidvalidity: crate::types::UidValidity,
+) -> bifrost_types::IdentityGeneration {
+    let mut bytes = Vec::with_capacity(6);
+    bytes.push(0xfe);
+    bytes.push(view.code());
+    bytes.extend_from_slice(&uidvalidity.get().to_be_bytes());
+    bifrost_types::IdentityGeneration(bytes)
 }
 
 /// The identity generation of a retained selection: a 0xFF marker byte then
@@ -714,14 +945,17 @@ pub(crate) fn held_identity_generation(
 }
 
 /// The identity generation of whichever selection a reference or cursor
-/// names.
+/// names: a retained selection's, a wire-epoch selection's in its view, or
+/// the historical form when the view is unknown.
 pub(crate) fn selection_identity(
     held: Option<HeldGeneration>,
+    view: Option<WireView>,
     uidvalidity: crate::types::UidValidity,
 ) -> bifrost_types::IdentityGeneration {
-    match held {
-        Some(generation) => held_identity_generation(generation),
-        None => identity_generation(uidvalidity),
+    match (held, view) {
+        (Some(generation), _) => held_identity_generation(generation),
+        (None, Some(view)) => viewed_identity_generation(view, uidvalidity),
+        (None, None) => identity_generation(uidvalidity),
     }
 }
 
@@ -738,7 +972,7 @@ pub(crate) fn object_identity(
     let decoded = decode_object_id(id, AccountOperation::Hydrate).ok()?;
     Some((
         super::membership_scope(&decoded.folder),
-        selection_identity(decoded.held, decoded.uidvalidity),
+        selection_identity(decoded.held, decoded.view, decoded.uidvalidity),
     ))
 }
 
@@ -747,11 +981,15 @@ pub(crate) fn cursor_identity(cursor: &ChangeCursor) -> Option<bifrost_types::Id
     // An inventory position names the generation of the walk it belongs to,
     // so the engine can check a resumed walk against its stored position.
     if let Some(progress) = decode_inventory_progress(cursor) {
-        return Some(selection_identity(None, progress.base.uidvalidity()));
+        return Some(selection_identity(
+            None,
+            progress.view,
+            progress.base.uidvalidity(),
+        ));
     }
-    decode_cursor(cursor)
-        .ok()
-        .map(|folder| selection_identity(folder.held_generation(), folder.uidvalidity()))
+    decode_viewed_cursor(cursor).ok().map(|(view, folder)| {
+        selection_identity(folder.held_generation(), view, folder.uidvalidity())
+    })
 }
 
 pub(crate) fn decode_object_id(
@@ -760,6 +998,9 @@ pub(crate) fn decode_object_id(
 ) -> Result<DecodedObjectId, AccountError> {
     if let Some(rest) = id.0.strip_prefix("imap3:") {
         return decode_held_object_id(id, rest, op);
+    }
+    if let Some(rest) = id.0.strip_prefix("imap4:") {
+        return decode_viewed_object_id(id, rest, op);
     }
     let (folder, rest) = decode_len_prefixed("imap1", "imap2", &id.0, op)?;
     let mut parts = rest.split(':');
@@ -780,6 +1021,46 @@ pub(crate) fn decode_object_id(
             uidvalidity,
             uid,
             held: None,
+            view: None,
+        },
+        id: id.clone(),
+    })
+}
+
+/// `imap4:<len>:<folder identity>:<view code>:<uidvalidity>:<uid>`, the
+/// spelling a wire-epoch selection mints. Numerals may carry leading zeros,
+/// as `imap2` ones may; the outcome still answers under the submitted string.
+fn decode_viewed_object_id(
+    id: &ObjectId,
+    rest: &str,
+    op: AccountOperation,
+) -> Result<DecodedObjectId, AccountError> {
+    let (folder, after) = length_prefixed(rest, "invalid IMAP id folder length", op)?;
+    let after = after.ok_or_else(|| malformed("invalid IMAP id separator", op))?;
+    let folder = decode_folder_identity(folder, true, op)?;
+    let mut parts = after.split(':');
+    let view = parts
+        .next()
+        .and_then(WireView::from_digit)
+        .ok_or_else(|| malformed("invalid IMAP object id view", op))?;
+    let uidvalidity = crate::types::UidValidity::new(parse_nonzero_u32(
+        parts.next(),
+        "IMAP object id uidvalidity",
+        op,
+    )?)
+    .expect("validated epoch");
+    let uid = crate::types::Uid::new(parse_nonzero_u32(parts.next(), "IMAP object id uid", op)?)
+        .expect("validated UID");
+    if parts.next().is_some() {
+        return Err(malformed("invalid IMAP object id", op));
+    }
+    Ok(DecodedObjectId {
+        message: MessageRef {
+            folder,
+            uidvalidity,
+            uid,
+            held: None,
+            view: Some(view),
         },
         id: id.clone(),
     })
@@ -823,6 +1104,7 @@ fn decode_held_object_id(
             uidvalidity,
             uid,
             held: Some(generation),
+            view: None,
         },
         id: id.clone(),
     })
@@ -899,20 +1181,46 @@ pub(crate) fn decode_server_thread_id(
     }
 }
 
+/// A wire-epoch snapshot handle in the Legacy view scripted tests negotiate.
+#[cfg(test)]
 pub(crate) fn encode_thread_id(
     folder: &MailboxName,
     uidvalidity: crate::types::UidValidity,
     uids: &UidSet,
 ) -> ThreadId {
-    encode_thread_id_in(folder, None, uidvalidity, uids)
+    encode_thread_id_in(folder, None, WireView::Legacy, uidvalidity, uids)
+}
+
+/// A historical `imapthread2` snapshot handle of unknown view, for tests that
+/// pin its refusal.
+#[cfg(test)]
+pub(crate) fn historical_thread_id_for_test(
+    folder: &MailboxName,
+    uidvalidity: crate::types::UidValidity,
+    uids: &UidSet,
+) -> ThreadId {
+    let uid_list = uids
+        .identifiers()
+        .map(|uid| uid.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    ThreadId(format!(
+        "imapthread2:{}:{}:{}:{}",
+        folder.account_id().len(),
+        folder.account_id(),
+        uidvalidity,
+        uid_list
+    ))
 }
 
 /// A snapshot thread handle minted by a selection: `imapthread3` carrying the
-/// retained selection's generation when `held` names one, `imapthread2`
-/// otherwise.
+/// retained selection's generation when `held` names one, else `imapthread4`
+/// carrying the view. A snapshot is a stored UID set, so it is bound to the
+/// view whose UIDs it lists, like an object id.
 pub(crate) fn encode_thread_id_in(
     folder: &MailboxName,
     held: Option<HeldGeneration>,
+    view: WireView,
     uidvalidity: crate::types::UidValidity,
     uids: &UidSet,
 ) -> ThreadId {
@@ -923,9 +1231,10 @@ pub(crate) fn encode_thread_id_in(
         .join(",");
     match held {
         None => ThreadId(format!(
-            "imapthread2:{}:{}:{}:{}",
+            "imapthread4:{}:{}:{}:{}:{}",
             folder.account_id().len(),
             folder.account_id(),
+            view.code(),
             uidvalidity,
             uid_list
         )),
@@ -941,7 +1250,17 @@ pub(crate) fn decode_thread_id(
     id: &ThreadId,
     op: AccountOperation,
 ) -> Result<DecodedThreadId, AccountError> {
-    let (folder, rest, held) = if let Some(rest) = id.0.strip_prefix("imapthread3:") {
+    let (folder, rest, held, view) = if let Some(rest) = id.0.strip_prefix("imapthread4:") {
+        let (folder, after) = length_prefixed(rest, "invalid IMAP id folder length", op)?;
+        let after = after.ok_or_else(|| malformed("invalid IMAP id separator", op))?;
+        let folder = decode_folder_identity(folder, true, op)?;
+        let (view, rest) = after
+            .split_once(':')
+            .ok_or_else(|| malformed("invalid IMAP thread id view", op))?;
+        let view = WireView::from_digit(view)
+            .ok_or_else(|| malformed("invalid IMAP thread id view", op))?;
+        (folder, rest.to_owned(), None, Some(view))
+    } else if let Some(rest) = id.0.strip_prefix("imapthread3:") {
         let (folder, after) = length_prefixed(rest, "invalid IMAP id folder length", op)?;
         let after = after.ok_or_else(|| malformed("invalid IMAP id separator", op))?;
         let folder = decode_folder_identity(folder, true, op)?;
@@ -955,10 +1274,10 @@ pub(crate) fn decode_thread_id(
             .and_then(|hex| u128::from_str_radix(hex, 16).ok())
             .and_then(HeldGeneration::new)
             .ok_or_else(|| malformed("invalid IMAP thread id generation", op))?;
-        (folder, rest.to_owned(), Some(generation))
+        (folder, rest.to_owned(), Some(generation), None)
     } else {
         let (folder, rest) = decode_len_prefixed("imapthread1", "imapthread2", &id.0, op)?;
-        (folder, rest, None)
+        (folder, rest, None, None)
     };
     let mut parts = rest.splitn(2, ':');
     let uidvalidity = crate::types::UidValidity::new(parse_nonzero_u32(
@@ -988,6 +1307,7 @@ pub(crate) fn decode_thread_id(
         uidvalidity,
         uids: UidSet::from_numbers(uids),
         held,
+        view,
     })
 }
 
@@ -1088,7 +1408,7 @@ mod tests {
         let generation = HeldGeneration::new(0x0123_4567_89ab_cdef_0011_2233_4455_6677).unwrap();
         let epoch = crate::types::UidValidity::new(7).unwrap();
         let uid = crate::types::Uid::new(9).unwrap();
-        let id = mint_object_id(&folder, Some(generation), epoch, uid);
+        let id = mint_object_id(&folder, Some(generation), WireView::Accept, epoch, uid);
         assert_eq!(id.0, "imap3:5:INBOX:0123456789abcdef0011223344556677:7:9");
         let decoded = decode_object_id(&id, AccountOperation::Hydrate).unwrap();
         assert_eq!(decoded.held, Some(generation));
@@ -1112,6 +1432,7 @@ mod tests {
         let thread = encode_thread_id_in(
             &folder,
             Some(generation),
+            WireView::Accept,
             epoch,
             &UidSet::from_numbers([3, 9]),
         );
@@ -1168,7 +1489,10 @@ mod tests {
                 },
             ] {
                 let mut cursor = cursor;
-                let mut encoded = encode_cursor(scope.clone(), &cursor);
+                // The historical unwrapped layout: magic, tag, UIDVALIDITY,
+                // then MODSEQ at bytes 13..21. The view wrapper does not
+                // change how the inner fields are read.
+                let mut encoded = encode_cursor_in(scope.clone(), None, &cursor);
                 encoded.server_state.bytes[13..21].copy_from_slice(&modseq.to_le_bytes());
                 if let Some(value) = crate::types::ModSeq::new(modseq) {
                     match &mut cursor {
@@ -1203,6 +1527,7 @@ mod tests {
             "imap1:5:INBOX:7:9",
             "imap2:05:INBOX:007:009",
             "imap2:5:INBOX:7:9",
+            "imap4:05:INBOX:1:007:009",
         ] {
             let id = ObjectId(submitted.to_owned());
             let decoded = decode_object_id(&id, AccountOperation::Hydrate).unwrap();
@@ -1214,7 +1539,7 @@ mod tests {
             crate::types::UidValidity::new(7).expect("nonzero epoch"),
             crate::types::Uid::new(9).expect("valid protocol test value"),
         );
-        assert_eq!(synthesized.id.0, "imap2:5:INBOX:7:9");
+        assert_eq!(synthesized.id.0, "imap4:5:INBOX:1:7:9");
     }
 
     #[test]
@@ -1246,8 +1571,8 @@ mod tests {
                 crate::types::UidValidity::new(7).expect("nonzero epoch"),
                 &UidSet::from_numbers([9]),
             );
-            assert!(object.0.starts_with("imap2:"));
-            assert!(thread.0.starts_with("imapthread2:"));
+            assert!(object.0.starts_with("imap4:"));
+            assert!(thread.0.starts_with("imapthread4:"));
             assert_eq!(
                 decode_object_id(&object, AccountOperation::SyncChanges)
                     .unwrap()
@@ -1347,6 +1672,7 @@ mod tests {
         let scope = CursorScope::Folder(bifrost_types::FolderId("INBOX".into()));
         let uidvalidity = crate::types::UidValidity::new(7).expect("nonzero epoch");
         let progress = InventoryProgress {
+            view: Some(WireView::Accept),
             base: FolderCursor::Condstore {
                 uidvalidity,
                 modseq: crate::types::ModSeq::new(99).expect("valid modseq"),
@@ -1355,10 +1681,26 @@ mod tests {
             next_ceiling: 4_463,
         };
         let cursor = encode_inventory_progress(scope.clone(), &progress);
-        assert_eq!(decode_inventory_progress(&cursor), Some(progress));
+        assert_eq!(decode_inventory_progress(&cursor), Some(progress.clone()));
         assert_eq!(
             cursor_identity(&cursor),
-            Some(selection_identity(None, uidvalidity))
+            Some(viewed_identity_generation(WireView::Accept, uidvalidity))
+        );
+        // A position written before views were recorded still decodes as a
+        // position (so it keeps its inventory route), of unknown view, and
+        // classifies to the historical generation.
+        let historical = InventoryProgress {
+            view: None,
+            ..progress
+        };
+        let historical_cursor = encode_inventory_progress(scope.clone(), &historical);
+        assert_eq!(
+            decode_inventory_progress(&historical_cursor),
+            Some(historical)
+        );
+        assert_eq!(
+            cursor_identity(&historical_cursor),
+            Some(identity_generation(uidvalidity))
         );
         let refused = decode_cursor(&cursor).expect_err("not a change cursor");
         assert!(
@@ -1374,6 +1716,7 @@ mod tests {
         let basic = encode_inventory_progress(
             scope,
             &InventoryProgress {
+                view: Some(WireView::Legacy),
                 base: FolderCursor::Basic {
                     uidvalidity,
                     uidnext: crate::types::Uid::new(20),
@@ -1383,6 +1726,98 @@ mod tests {
             },
         );
         assert_eq!(decode_inventory_progress(&basic), None);
+    }
+
+    /// A wire-epoch id, snapshot handle and cursor carry the view they were
+    /// minted in. Each view classifies to its own generation, none of them
+    /// to the historical four-byte one or the held one, and a historical
+    /// spelling decodes with no view and is never promoted to a tagged id.
+    #[test]
+    fn wire_state_carries_its_view_into_the_generation() {
+        let folder = MailboxName::new("INBOX").unwrap();
+        let epoch = crate::types::UidValidity::new(7).unwrap();
+        let uid = crate::types::Uid::new(9).unwrap();
+        let views = [WireView::Legacy, WireView::Rev2, WireView::Accept];
+        let mut generations = vec![identity_generation(epoch)];
+        for view in views {
+            let id = wire_object_id(&folder, view, epoch, uid);
+            assert_eq!(id.0, format!("imap4:5:INBOX:{}:7:9", view.code()));
+            let decoded = decode_object_id(&id, AccountOperation::Hydrate).unwrap();
+            assert_eq!(decoded.view, Some(view));
+            assert_eq!(decoded.held, None);
+            assert_eq!(decoded.message.object_id(), id);
+            let (_, generation) = object_identity(&id).unwrap();
+            assert_eq!(generation, viewed_identity_generation(view, epoch));
+            generations.push(generation);
+
+            let thread =
+                encode_thread_id_in(&folder, None, view, epoch, &UidSet::from_numbers([3]));
+            let decoded = decode_thread_id(&thread, AccountOperation::HydrateThread).unwrap();
+            assert_eq!(decoded.view, Some(view));
+
+            let cursor = FolderCursor::QResync {
+                uidvalidity: epoch,
+                modseq: crate::types::ModSeq::new(5).unwrap(),
+                baseline: UidBaseline::Complete(UidSet::from_numbers([1, 9])),
+            };
+            let encoded = encode_cursor_in(CursorScope::Account, Some(view), &cursor);
+            assert_eq!(
+                decode_viewed_cursor(&encoded).unwrap(),
+                (Some(view), cursor)
+            );
+            assert_eq!(
+                cursor_identity(&encoded),
+                Some(viewed_identity_generation(view, epoch))
+            );
+        }
+        let held = HeldGeneration::new(1).unwrap();
+        generations.push(held_identity_generation(held));
+        for (index, generation) in generations.iter().enumerate() {
+            assert!(
+                generations[index + 1..]
+                    .iter()
+                    .all(|other| other != generation),
+                "{generation:?}"
+            );
+        }
+
+        let historical = historical_object_id_for_test(&folder, epoch, uid);
+        let decoded = decode_object_id(&historical, AccountOperation::Hydrate).unwrap();
+        assert_eq!(decoded.view, None);
+        assert_eq!(decoded.message.object_id(), historical);
+        let thread = historical_thread_id_for_test(&folder, epoch, &UidSet::from_numbers([3]));
+        assert_eq!(
+            decode_thread_id(&thread, AccountOperation::HydrateThread)
+                .unwrap()
+                .view,
+            None
+        );
+        for malformed in [
+            "imap4:5:INBOX:0:7:9",
+            "imap4:5:INBOX:4:7:9",
+            "imap4:5:INBOX:7:9",
+        ] {
+            assert!(
+                decode_object_id(&ObjectId(malformed.into()), AccountOperation::Hydrate).is_err(),
+                "{malformed}"
+            );
+        }
+
+        // A held cursor is written unwrapped whatever view is passed, and a
+        // wrapper around one is refused as corrupt.
+        let held_cursor = FolderCursor::Held {
+            generation: held,
+            uidvalidity: epoch,
+            known_uids: UidSet::default(),
+            flags: std::collections::BTreeMap::new(),
+            undelivered: UidSet::default(),
+        };
+        let encoded = encode_cursor_in(CursorScope::Account, Some(WireView::Accept), &held_cursor);
+        assert_eq!(decode_viewed_cursor(&encoded).unwrap(), (None, held_cursor));
+        let mut wrapped = MAGIC.to_vec();
+        wrapped.extend_from_slice(&[VIEW_TAG, WireView::Accept.code()]);
+        wrapped.extend_from_slice(&encoded.server_state.bytes[MAGIC.len()..]);
+        assert!(decode_viewed_folder_cursor(&wrapped).is_err());
     }
 
     /// Every spelling the decoder accepts classifies to its folder and
@@ -1416,8 +1851,11 @@ mod tests {
             );
         }
 
-        let cursor = encode_cursor(
+        // A cursor written before views were recorded classifies with the ids
+        // of its time.
+        let cursor = encode_cursor_in(
             CursorScope::Folder(bifrost_types::FolderId("INBOX".into())),
+            None,
             &FolderCursor::Basic {
                 uidvalidity: crate::types::UidValidity::new(7).expect("nonzero epoch"),
                 uidnext: None,

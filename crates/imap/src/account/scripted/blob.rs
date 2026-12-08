@@ -267,6 +267,7 @@ async fn ranged_read(
             &folder,
             (
                 None,
+                Some(crate::account::ImapMessageView::Legacy),
                 crate::types::UidValidity::new(5).expect("valid protocol test value"),
             ),
             7,

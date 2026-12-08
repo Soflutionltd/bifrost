@@ -647,7 +647,10 @@ impl std::ops::Deref for DecodedPartHandle {
 // and raw readers do. A part handle carries no retained-selection generation
 // (it decodes with `held: None`), so on a folder whose UIDs are not sticky it
 // can never be redeemed; minting part handles there needs a held spelling,
-// like `imap3` ids.
+// like `imap3` ids. It carries no message view either (it decodes with
+// `view: None`), so `admits` refuses it everywhere: a reader wired to it
+// must first give the handle the view it was minted in, as `imap4` ids carry
+// (`envelope::WireView`).
 
 /// Encode a durable part handle.
 ///
@@ -760,6 +763,7 @@ pub(crate) fn decode_part_handle(
             uidvalidity,
             uid,
             held: None,
+            view: None,
         },
         path,
         encoding: PartEncoding {

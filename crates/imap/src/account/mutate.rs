@@ -935,7 +935,7 @@ async fn run_folder_mutation_with(
     }
     let (valid, stale): (Vec<_>, Vec<_>) = submissions
         .into_iter()
-        .partition(|(id, _)| super::admits(held, &selected, uidvalidity, id));
+        .partition(|(id, _)| super::admits(held, account.wire_view(), &selected, uidvalidity, id));
     let mut results = Vec::new();
     let stale_results = failed_all(
         stale.into_iter().map(|(id, _)| id).collect(),
@@ -1144,6 +1144,7 @@ async fn run_folder_mutation_with(
                     stored_deleted,
                     folder,
                     move_destination.expect("move destination validated"),
+                    account.wire_view(),
                 )
             } else {
                 leaf
@@ -2112,6 +2113,7 @@ fn move_fallback_record(
     stored_deleted: bool,
     folder: &MailboxName,
     destination: &MailboxName,
+    view: super::envelope::WireView,
 ) -> AccountError {
     let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
         if stored_deleted {
@@ -2152,8 +2154,9 @@ fn move_fallback_record(
                 refs.push(TargetRef::new(
                     TargetRole::Destination,
                     ErrorScope::Message {
-                        id: super::encode_object_id(
+                        id: super::envelope::wire_object_id(
                             destination,
+                            view,
                             validity,
                             crate::types::Uid::new(uid).expect("nonzero COPYUID UID"),
                         ),
@@ -2976,6 +2979,7 @@ mod tests {
                 false,
                 &folder(),
                 &MailboxName::new("Archive").unwrap(),
+                crate::account::envelope::WireView::Legacy,
             );
             let steps = error.partial_commit().unwrap().steps();
             assert_eq!(steps[0].effect(), Some(StepEffect::Copied));
@@ -3009,6 +3013,7 @@ mod tests {
             false,
             &folder(),
             &MailboxName::new("Archive").unwrap(),
+            crate::account::envelope::WireView::Legacy,
         );
         let steps = error.partial_commit().unwrap().steps();
         let targets = steps[0].targets();
@@ -3047,6 +3052,7 @@ mod tests {
             false,
             &folder(),
             &MailboxName::new("Archive").unwrap(),
+            crate::account::envelope::WireView::Legacy,
         );
         assert!(
             matches!(error.recovery(), bifrost_types::RecoveryClass::Reconcile(a) if a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget,bifrost_types::ReconcileAction::ObserveOnly])
@@ -3079,6 +3085,7 @@ mod tests {
             true,
             &folder(),
             &MailboxName::new("Archive").unwrap(),
+            crate::account::envelope::WireView::Legacy,
         );
         assert_eq!(error.partial_commit().unwrap().steps().len(), 2);
         assert!(error.recovery().requires_reconciliation());
@@ -3098,6 +3105,7 @@ mod tests {
             false,
             &folder(),
             &MailboxName::new("Archive").unwrap(),
+            crate::account::envelope::WireView::Legacy,
         );
         assert_eq!(
             error.partial_commit().unwrap().primary().application,

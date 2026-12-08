@@ -61,7 +61,7 @@ async fn partial_commit_draft_discard_expunge_failure_marks_deleted() {
         .await;
         server
     });
-    let id = ObjectId("imap2:06:Drafts:007:001".into());
+    let id = ObjectId("imap4:06:Drafts:1:007:001".into());
     let error = draft_discard(account, DraftHandle(id.0.clone()))
         .await
         .unwrap_err();

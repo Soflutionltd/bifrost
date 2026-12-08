@@ -73,6 +73,7 @@ mod wakes;
 pub use factory::{ImapAccountConfig, ImapAccountFactory};
 // pub: the UID polling surface, reached through
 // `ImapAccountFactory::open_with_poller`.
+pub use envelope::WireView as ImapMessageView;
 pub use poll::{
     FolderObservation, ImapMessageRef, ImapPoller, InvalidImapRef, RawMessage, UidListing, UidPage,
     UidScan,
@@ -84,12 +85,11 @@ pub use submission::{SmtpSubmissionConfig, SubmissionCredentials, SubmissionTls}
 pub(crate) use submission::SubmissionTransport;
 
 pub(crate) use crate::types::set::UidSet;
-#[cfg(test)]
-pub(crate) use envelope::encode_thread_id;
 pub(crate) use envelope::{
     DecodedObjectId, FolderCursor, decode_cursor, decode_object_id, decode_thread_id,
-    encode_cursor, encode_object_id,
 };
+#[cfg(test)]
+pub(crate) use envelope::{encode_cursor, encode_object_id, encode_thread_id};
 pub(crate) use folder_registry::FolderRegistry;
 pub(crate) use pool::{Pool, PooledConn};
 
@@ -223,28 +223,37 @@ pub(crate) async fn retain_discovered(
 /// Whether an id may be redeemed as a wire UID on a selection: a retained one
 /// (`held`) admits exactly the ids it minted, with the wire UIDVALIDITY it
 /// reported; an ordinary one admits wire-epoch ids under
-/// `admits_earlier_handle` and never a retained selection's.
+/// `admits_earlier_handle` minted in the account's own view (`view`, the
+/// pool's), and never a retained selection's. A wire handle of another view,
+/// or of the unknown view historical spellings carry, names a UID of a
+/// message set this session may not see (`envelope::WireView`), so it is
+/// stale exactly like one of another UIDVALIDITY.
 pub(crate) fn admits(
     held: Option<envelope::HeldGeneration>,
+    view: envelope::WireView,
     selected: &crate::types::SelectedMailbox,
     live: UidValidity,
     id: &envelope::MessageRef,
 ) -> bool {
-    admits_epoch(held, selected, live, id.held, id.uidvalidity)
+    admits_epoch(held, view, selected, live, id.held, id.view, id.uidvalidity)
 }
 
-/// `admits` for a handle given as its generation and wire UIDVALIDITY.
+/// `admits` for a handle given as its generation, view and wire UIDVALIDITY.
 pub(crate) fn admits_epoch(
     held: Option<envelope::HeldGeneration>,
+    view: envelope::WireView,
     selected: &crate::types::SelectedMailbox,
     live: UidValidity,
     handle_held: Option<envelope::HeldGeneration>,
+    handle_view: Option<envelope::WireView>,
     handle: UidValidity,
 ) -> bool {
     match held {
         Some(generation) => handle_held == Some(generation) && handle == live,
         None => {
-            handle_held.is_none() && admits_earlier_handle(selected.uid_not_sticky, live, handle)
+            handle_held.is_none()
+                && handle_view == Some(view)
+                && admits_earlier_handle(selected.uid_not_sticky, live, handle)
         }
     }
 }
@@ -570,6 +579,12 @@ impl std::ops::Deref for ImapAccount {
 impl ImapAccount {
     pub(crate) fn command_timeout(&self) -> Duration {
         self.config.imap.command_timeout
+    }
+
+    /// The message view this open account mints and redeems wire-epoch
+    /// state in (`envelope::WireView`), fixed for the pool's life.
+    pub(crate) fn wire_view(&self) -> envelope::WireView {
+        self.pool.wire_view()
     }
 
     /// Out-of-operand evidence from a command this operation ran on

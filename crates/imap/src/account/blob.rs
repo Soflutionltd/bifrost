@@ -94,7 +94,7 @@ async fn run_raw(
     let outcome = run_fetch(
         &account,
         &decoded.folder.clone(),
-        (decoded.held, decoded.uidvalidity),
+        (decoded.held, decoded.view, decoded.uidvalidity),
         decoded.uid.get(),
         AccountOperation::OpenRawRfc822,
         RAW_FETCH_BUDGET,
@@ -114,9 +114,12 @@ async fn run_raw(
         // message was expunged after the caller learned its id. Completing
         // the stream with zero batches presented that as an empty message.
         RawFetchOutcome::Absent => Err(BlobError::Account(raw_message_not_found(&decoded.id))),
-        RawFetchOutcome::GenerationChanged { .. } => Err(BlobError::Account(
-            super::error::raw_uidvalidity_changed(&decoded.folder),
-        )),
+        // A handle of another view is as stale as one of another
+        // UIDVALIDITY: the folder refreshes and the message is no longer
+        // available under this id.
+        RawFetchOutcome::GenerationChanged { .. } | RawFetchOutcome::ViewChanged => Err(
+            BlobError::Account(super::error::raw_uidvalidity_changed(&decoded.folder)),
+        ),
     }
 }
 
@@ -131,6 +134,10 @@ pub(super) enum RawFetchOutcome {
     /// The selected folder's UIDVALIDITY is not the one the id was minted
     /// under; nothing was fetched.
     GenerationChanged { observed: crate::types::UidValidity },
+    /// The id was minted in another message view than the account's, or in
+    /// the unknown view of a historical spelling (`envelope::WireView`); it
+    /// is refused before any selection, so there is no observed UIDVALIDITY.
+    ViewChanged,
     /// The folder is `UIDNOTSTICKY` and the caller asked for that to be
     /// refused before the generation is judged; nothing was fetched.
     NotSticky,
@@ -172,6 +179,7 @@ pub(super) async fn run_fetch(
     folder: &crate::types::MailboxName,
     epoch: (
         Option<super::envelope::HeldGeneration>,
+        Option<super::envelope::WireView>,
         crate::types::UidValidity,
     ),
     uid: u32,
@@ -181,6 +189,13 @@ pub(super) async fn run_fetch(
     mode: RawReadMode,
     tx: &tokio::sync::mpsc::Sender<SyncEvent<Bytes>>,
 ) -> Result<RawFetchOutcome, BlobError> {
+    let (handle_held, handle_view, uidvalidity) = epoch;
+    // A wire handle of another view names a UID of a message set this
+    // account's sessions may not see; no selection could admit it.
+    if handle_held.is_none() && handle_view != Some(account.wire_view()) {
+        return Ok(RawFetchOutcome::ViewChanged);
+    }
+    let epoch = (handle_held, uidvalidity);
     let walk = account.begin_walk(folder);
     let result = run_fetch_walk(
         account,
@@ -282,11 +297,16 @@ async fn run_fetch_walk(
         return Ok(RawFetchOutcome::NotSticky);
     }
     let uidvalidity = super::selected_uidvalidity(&selected.mailbox)?;
+    // The view was checked before the checkout (`run_fetch`); the handle is
+    // judged in the account's own view here.
+    let view = account.wire_view();
     if !super::admits_epoch(
         held,
+        view,
         &selected.mailbox,
         uidvalidity,
         handle_held,
+        handle_held.is_none().then_some(view),
         expected_uidvalidity,
     ) {
         return Ok(RawFetchOutcome::GenerationChanged {

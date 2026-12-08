@@ -60,7 +60,7 @@ async fn stale_uidvalidity_accesses_request_folder_reinventory_before_uid_comman
         });
         let folder = crate::types::MailboxName::new("INBOX").unwrap();
         // Retain a noncanonical submitted spelling to pin per-target correlation.
-        let id = bifrost_types::ObjectId("imap1:5:INBOX:7:03".into());
+        let id = bifrost_types::ObjectId("imap4:5:INBOX:1:7:03".into());
         let targets = Box::pin(futures::stream::iter([id.clone()]));
         let error = match operation {
             AccountOperation::OpenRawRfc822 => {

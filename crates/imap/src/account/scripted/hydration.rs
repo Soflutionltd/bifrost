@@ -649,8 +649,8 @@ async fn flags_only_fetch_without_flags_is_a_missing_field_failure() {
     script.await.unwrap();
 }
 
-/// Consumers correlate outcomes by exact string, so a legacy `imap1` id and a
-/// non-canonical `imap2` spelling must each come back under the string that
+/// Consumers correlate outcomes by exact string, so a canonical id and a
+/// non-canonical spelling of it must each come back under the string that
 /// was submitted - lane id and hydrated id alike - even when both name the
 /// same message and the miss lane answers for a third.
 #[tokio::test]
@@ -673,9 +673,9 @@ async fn hydration_answers_under_the_submitted_id_spelling() {
         .await;
     });
     let submitted = [
-        ObjectId("imap1:5:INBOX:5:1".to_owned()),
-        ObjectId("imap2:05:INBOX:005:001".to_owned()),
-        ObjectId("imap1:5:INBOX:5:2".to_owned()),
+        ObjectId("imap4:5:INBOX:1:5:1".to_owned()),
+        ObjectId("imap4:05:INBOX:1:005:001".to_owned()),
+        ObjectId("imap4:5:INBOX:1:5:2".to_owned()),
     ];
     let mut output = crate::account::get::get_stream(
         account,

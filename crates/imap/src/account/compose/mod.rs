@@ -1,9 +1,10 @@
 //! SMTP submission, saved drafts and Sent-copy policy.
 
+use super::envelope::wire_object_id;
 use super::error::{folder_err, op_err, pim_malformed, restamp, stamp_imap_protocol};
 use super::mail_actions::{delete_messages, folder_progress_error};
 use super::message_targets::pim_operand;
-use super::{DecodedObjectId, ImapAccount, decode_object_id, encode_object_id};
+use super::{DecodedObjectId, ImapAccount, decode_object_id};
 use crate::types::Flag;
 use bifrost_types::compose::{
     Address, CorrelationToken, DraftDiscardFailure, DraftHandle, DraftPatch, RecipientNotAccepted,
@@ -101,7 +102,9 @@ pub(crate) fn draft_create(
                 |crate::types::AppendUid {
                      validity: uidvalidity,
                      uid,
-                 }| DraftHandle(encode_object_id(&folder, uidvalidity, uid).0),
+                 }| {
+                    DraftHandle(wire_object_id(&folder, account.wire_view(), uidvalidity, uid).0)
+                },
             ),
             || bifrost_types::DiagnosticText::support_only(diagnostic),
             || None,
@@ -485,7 +488,7 @@ pub(super) async fn append_to_sent_or_fallback(
             validity: uidvalidity,
             uid,
         })) => {
-            let id = encode_object_id(&sent, uidvalidity, uid);
+            let id = wire_object_id(&sent, account.wire_view(), uidvalidity, uid);
             SendReceipt::new(
                 SubmissionRef::Message(id.clone()),
                 SentCopy::Filed { id: Some(id) },
@@ -554,7 +557,9 @@ async fn fetch_full_message(
     // renumbered Drafts folder (UIDVALIDITY changed, or a UIDNOTSTICKY
     // reselection) would submit whatever message now holds the UID.
     let live = super::selected_uidvalidity(&selected.mailbox).map_err(err)?;
-    if !super::admits(held, &selected.mailbox, live, decoded) {
+    // A draft id of another message view is refused the same way, before
+    // any FETCH: its UID may name another message in this view.
+    if !super::admits(held, account.wire_view(), &selected.mailbox, live, decoded) {
         return Err(super::error::uidvalidity_changed_error(
             AccountOperation::DraftSend,
             &decoded.folder,

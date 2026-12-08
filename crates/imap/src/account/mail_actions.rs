@@ -609,13 +609,22 @@ async fn result_mutation(
             };
             // The destroy engine supplies exactly the subset whose STORE
             // landed but EXPUNGE failed. Never infer it from the error kind.
+            // The engine keys it by selection and UIDVALIDITY only, and it
+            // admitted wire ids of the account's own view alone: an id of
+            // another view (or a historical one of unknown view) naming the
+            // same UID was refused, so it must not be reported as stored.
+            let view = account.wire_view();
+            let stored =
+                |id: &DecodedObjectId, epoch: &super::mutate::DestroyEpoch, uids: &[u32]| {
+                    (id.held.is_some() || id.view == Some(view))
+                        && (id.held, id.uidvalidity) == *epoch
+                        && uids.contains(&id.uid.get())
+                };
             for (epoch, uids) in &marked_deleted {
                 done.push(FolderEffect {
                     ids: window
                         .iter()
-                        .filter(|id| {
-                            (id.held, id.uidvalidity) == *epoch && uids.contains(&id.uid.get())
-                        })
+                        .filter(|id| stored(id, epoch, uids))
                         .map(|id| id.id.clone())
                         .collect(),
                     effect: StepEffect::MarkedDeleted,
@@ -637,9 +646,9 @@ async fn result_mutation(
                     .iter()
                     .find(|id| id.id.0 == item.0)
                     .expect("engine answers under submitted identity");
-                let expunge_failed = marked_deleted.iter().any(|(epoch, uids)| {
-                    *epoch == (id.held, id.uidvalidity) && uids.contains(&id.uid.get())
-                });
+                let expunge_failed = marked_deleted
+                    .iter()
+                    .any(|(epoch, uids)| stored(id, epoch, uids));
                 let stage = if expunge_failed {
                     Some(StepEffect::Deleted)
                 } else if matches!(

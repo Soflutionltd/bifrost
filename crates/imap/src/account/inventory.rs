@@ -8,9 +8,10 @@ use futures::StreamExt as _;
 
 use crate::types::{FetchAttr, FetchResponse, MailboxName, UidSetExpr};
 
+use super::envelope::encode_cursor_in;
 use super::{
-    BATCH_ITEMS, ImapAccount, ScopeHandler, UidSet, batch, encode_cursor, folder_scope,
-    membership_scope, route_scope, terminated_event,
+    BATCH_ITEMS, ImapAccount, ScopeHandler, UidSet, batch, folder_scope, membership_scope,
+    route_scope, terminated_event,
 };
 
 pub(crate) fn establish_initial_cursor(
@@ -73,10 +74,14 @@ pub(super) fn rebaseline_domain(
     match route_scope(account, &cursor.scope, AccountOperation::SyncInventory)? {
         ScopeHandler::Delegate(sub) => sub.rebaseline_domain(cursor),
         ScopeHandler::Folder(folder) => {
-            let uidvalidity = repair_epoch(cursor)?;
+            let uidvalidity = repair_epoch(account, cursor)?;
             Ok(RebaselineDomain::ImapFolder {
                 folder: bifrost_types::FolderId(folder.account_id()),
-                generation: super::envelope::selection_identity(None, uidvalidity),
+                generation: super::envelope::selection_identity(
+                    None,
+                    Some(account.wire_view()),
+                    uidvalidity,
+                ),
             })
         }
     }
@@ -88,7 +93,7 @@ pub(super) fn rebaseline_stream(
 ) -> AccountStream<InventoryEvent> {
     let error = match route_scope(&account, &cursor.scope, AccountOperation::SyncInventory) {
         Ok(ScopeHandler::Delegate(sub)) => return sub.rebaseline_stream(cursor),
-        Ok(ScopeHandler::Folder(_)) => match repair_epoch(cursor) {
+        Ok(ScopeHandler::Folder(_)) => match repair_epoch(&account, cursor) {
             Ok(uidvalidity) => {
                 return inventory_walk_from(
                     account,
@@ -105,12 +110,34 @@ pub(super) fn rebaseline_stream(
     Box::pin(futures::stream::iter([InventoryEvent::Terminated(error)]))
 }
 
-fn repair_epoch(cursor: &ChangeCursor) -> Result<crate::types::UidValidity, AccountError> {
-    let cursor = super::decode_cursor(cursor)?;
+/// The UIDVALIDITY a rebaseline repairs, in the account's own view. A cursor
+/// of another view (or of the unknown view of one written before views were
+/// recorded) is refused with the stale-generation restart: repairing it would
+/// keep the other view's ids under a same-generation repair, where a fresh
+/// walk announces the new view's generation and retires them
+/// (`envelope::WireView`).
+fn repair_epoch(
+    account: &ImapAccount,
+    change_cursor: &ChangeCursor,
+) -> Result<crate::types::UidValidity, AccountError> {
+    let (view, cursor) = super::envelope::decode_viewed_cursor(change_cursor)?;
     if cursor.held_generation().is_some() {
         return Err(super::error::unsupported(AccountOperation::SyncInventory));
     }
+    if view != Some(account.wire_view()) {
+        return Err(view_restart_error(&change_cursor.scope));
+    }
     Ok(cursor.uidvalidity())
+}
+
+/// The scoped stale-generation failure (`CursorInvalid`, `RestartScope`) for
+/// inventory state minted in another message view.
+fn view_restart_error(scope: &CursorScope) -> AccountError {
+    super::error::inventory_restart_error(
+        AccountOperation::SyncInventory,
+        scope,
+        "an IMAP position of another message view; relist the folder",
+    )
 }
 
 /// Resume a full inventory walk at its acknowledged band
@@ -133,6 +160,16 @@ pub(crate) fn resume_inventory_stream(
         Ok(ScopeHandler::Folder(_)) => {
             let progress = super::envelope::decode_inventory_progress(&cursor)?;
             let scope = cursor.scope;
+            // A position of another view stays recognised as a position (so
+            // the engine keeps routing it as inventory), and its stream
+            // restarts the folder before any page: resuming would certify a
+            // prefix walked in a message set this session may not show.
+            if progress.view != Some(account.wire_view()) {
+                let error = view_restart_error(&scope);
+                return Some(Box::pin(futures::stream::iter([
+                    InventoryEvent::Terminated(error),
+                ])));
+            }
             Some(Box::pin(
                 futures::stream::once(async move {
                     inventory_walk_from(
@@ -366,6 +403,7 @@ impl ObligationLedger {
 fn unrepresented_object(
     folder: &MailboxName,
     held: Option<super::envelope::HeldGeneration>,
+    view: super::envelope::WireView,
     uidvalidity: crate::types::UidValidity,
     uid: u32,
     error: crate::Error,
@@ -373,6 +411,7 @@ fn unrepresented_object(
     let id = super::envelope::mint_object_id(
         folder,
         held,
+        view,
         uidvalidity,
         crate::types::Uid::new(uid).expect("wire UID is nonzero"),
     );
@@ -866,7 +905,15 @@ async fn run_inventory(
             ));
         }
     }
-    let _ = identity.set(super::envelope::selection_identity(minting, uidvalidity));
+    // A wire-epoch walk stamps the account's view into its generation, so a
+    // folder walked in another view than its stored lineage begins a new
+    // lineage and the engine retires every id of the old view.
+    let view = account.wire_view();
+    let _ = identity.set(super::envelope::selection_identity(
+        minting,
+        Some(view),
+        uidvalidity,
+    ));
     if let Some(window) = window
         && (window.uid_validity() != uidvalidity.get() || selected.mailbox.uid_not_sticky)
     {
@@ -944,7 +991,7 @@ async fn run_inventory(
             for event in walked.spilled {
                 tx.send(event).await.map_err(|_| ChannelDropped)?;
             }
-            finish_inventory(&walk, cursor, walked.last_page, &tx, bytes_in).await?;
+            finish_inventory(&walk, view, cursor, walked.last_page, &tx, bytes_in).await?;
             return Ok(());
         };
         // A retained walk keeps its lease (and with it its minting pin)
@@ -954,8 +1001,9 @@ async fn run_inventory(
         // generations (`RetainedSelections::commit_walk`), so a generation
         // withdrawn while the walk waited on its consumer is never certified.
         let _lease = conn;
-        let checkpoint = Some(Checkpoint::Change(encode_cursor(
+        let checkpoint = Some(Checkpoint::Change(encode_cursor_in(
             folder_scope(&walk.name),
+            Some(view),
             &cursor,
         )));
         // Reserved together, so a channel with room for one never holds the
@@ -1158,12 +1206,20 @@ async fn run_inventory(
                 known.push(uid);
             }
             // An incomplete row owes a retry and leaves cached flags intact.
-            match fetch_to_inventory(&folder, uidvalidity, fetch, shared_owner.as_ref()) {
+            match fetch_to_inventory_in(
+                &folder,
+                None,
+                view,
+                uidvalidity,
+                fetch,
+                shared_owner.as_ref(),
+            ) {
                 Ok(entry) => batch_items.push(entry),
                 Err(error) => {
                     obligations.record(unrepresented_object(
                         &folder,
                         None,
+                        view,
                         uidvalidity,
                         uid,
                         error,
@@ -1192,6 +1248,7 @@ async fn run_inventory(
                 Checkpoint::Change(super::envelope::encode_inventory_progress(
                     scope.clone(),
                     &super::envelope::InventoryProgress {
+                        view: Some(view),
                         base: with_known(base, UidSet::from_numbers(known.iter().copied())),
                         next_ceiling: lower - 1,
                     },
@@ -1254,12 +1311,16 @@ async fn run_inventory(
                 .await
                 .map_err(|_| ChannelDropped)?;
         }
-        let checkpoint = Some(Checkpoint::Change(encode_cursor(scope, &cursor)));
+        let checkpoint = Some(Checkpoint::Change(encode_cursor_in(
+            scope,
+            Some(view),
+            &cursor,
+        )));
         tx.send(SyncEvent::Done(checkpoint))
             .await
             .map_err(|_| ChannelDropped)?;
     } else {
-        finish_inventory(&walk, cursor, batch_items, &tx, bytes_in).await?;
+        finish_inventory(&walk, view, cursor, batch_items, &tx, bytes_in).await?;
     }
     Ok(())
 }
@@ -1360,6 +1421,7 @@ async fn walk_held(
     spill: bool,
 ) -> Result<HeldWalk, InventoryError> {
     let held = Some(generation);
+    let view = account.wire_view();
     let mut uids = search_inventory_uids(conn.connection(), account.command_timeout()).await?;
     uids.retain(|uid| *uid != 0);
     uids.sort_unstable_by(|a, b| b.cmp(a));
@@ -1406,7 +1468,7 @@ async fn walk_held(
             let represented = match rows.remove(uid) {
                 Some(fetch) => {
                     let delivered = fetch.flags.as_deref().map(super::envelope::canonical_flags);
-                    fetch_to_inventory_in(folder, held, uidvalidity, fetch, shared_owner)
+                    fetch_to_inventory_in(folder, held, view, uidvalidity, fetch, shared_owner)
                         .map(|entry| (entry, delivered))
                 }
                 None => Err(crate::Error::Provider(
@@ -1427,6 +1489,7 @@ async fn walk_held(
                     obligations.record(unrepresented_object(
                         folder,
                         held,
+                        view,
                         uidvalidity,
                         *uid,
                         error,
@@ -1487,13 +1550,15 @@ fn flush_spilled(
 
 async fn finish_inventory(
     walk: &super::FolderWalk,
+    view: super::envelope::WireView,
     cursor: super::FolderCursor,
     batch_items: Vec<InventoryEntry>,
     tx: &tokio::sync::mpsc::Sender<SyncEvent<InventoryEntry>>,
     bytes_in: u64,
 ) -> Result<(), ChannelDropped> {
-    let checkpoint = Some(Checkpoint::Change(encode_cursor(
+    let checkpoint = Some(Checkpoint::Change(encode_cursor_in(
         folder_scope(&walk.name),
+        Some(view),
         &cursor,
     )));
     if batch_items.is_empty() {
@@ -1533,20 +1598,31 @@ pub(crate) fn inventory_attrs(include_modseq: bool) -> Vec<FetchAttr> {
     attrs
 }
 
+/// `fetch_to_inventory_in` for a wire-epoch selection in the Legacy view
+/// scripted tests negotiate.
+#[cfg(test)]
 pub(crate) fn fetch_to_inventory(
     folder: &MailboxName,
     uidvalidity: crate::types::UidValidity,
     fetch: FetchResponse,
     shared_owner: Option<&bifrost_types::PrincipalId>,
 ) -> Result<InventoryEntry, crate::Error> {
-    fetch_to_inventory_in(folder, None, uidvalidity, fetch, shared_owner)
+    fetch_to_inventory_in(
+        folder,
+        None,
+        super::envelope::WireView::Legacy,
+        uidvalidity,
+        fetch,
+        shared_owner,
+    )
 }
 
-/// `fetch_to_inventory` for a selection that may be retained: the entry's id
-/// names `held` when it does.
+/// The inventory entry of one FETCH row: its id names `held` when the
+/// selection is retained, else the wire epoch in `view`.
 pub(crate) fn fetch_to_inventory_in(
     folder: &MailboxName,
     held: Option<super::envelope::HeldGeneration>,
+    view: super::envelope::WireView,
     uidvalidity: crate::types::UidValidity,
     fetch: FetchResponse,
     shared_owner: Option<&bifrost_types::PrincipalId>,
@@ -1576,6 +1652,7 @@ pub(crate) fn fetch_to_inventory_in(
         id: super::envelope::mint_object_id(
             folder,
             held,
+            view,
             uidvalidity,
             crate::types::Uid::new(uid).expect("wire UID is nonzero"),
         ),
@@ -1888,7 +1965,10 @@ mod tests {
                 tx.send(SyncEvent::Done(None)).await.unwrap();
             }
             let walk = super::super::FolderWalk::begin(&folders, &folder);
-            let mut finish = Box::pin(super::finish_inventory(&walk, cursor, items, &tx, 0));
+            let legacy = crate::account::envelope::WireView::Legacy;
+            let mut finish = Box::pin(super::finish_inventory(
+                &walk, legacy, cursor, items, &tx, 0,
+            ));
             assert!(futures::poll!(finish.as_mut()).is_pending());
             assert!(folders.get(&folder).unwrap().cursor().is_none());
             drop(rx);
@@ -1901,7 +1981,7 @@ mod tests {
             };
             let (tx, _rx) = tokio::sync::mpsc::channel(2);
             assert!(
-                super::finish_inventory(&walk, cursor.clone(), Vec::new(), &tx, 0)
+                super::finish_inventory(&walk, legacy, cursor.clone(), Vec::new(), &tx, 0)
                     .await
                     .is_ok()
             );
@@ -1972,6 +2052,7 @@ mod tests {
             unrepresented_object(
                 &folder(),
                 None,
+                crate::account::envelope::WireView::Legacy,
                 crate::types::UidValidity::new(5).unwrap(),
                 uid,
                 crate::Error::Provider(crate::error::ProviderFailure::Missing("FLAGS".into())),

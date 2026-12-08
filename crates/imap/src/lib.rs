@@ -26,9 +26,9 @@ mod sieve;
 mod types;
 
 pub use account::{
-    FolderObservation, ImapAccountConfig, ImapAccountFactory, ImapMessageRef, ImapPoller,
-    InvalidImapRef, ManageSieveConfig, RawMessage, SmtpSubmissionConfig, SubmissionCredentials,
-    SubmissionTls, UidListing, UidPage, UidScan,
+    FolderObservation, ImapAccountConfig, ImapAccountFactory, ImapMessageRef, ImapMessageView,
+    ImapPoller, InvalidImapRef, ManageSieveConfig, RawMessage, SmtpSubmissionConfig,
+    SubmissionCredentials, SubmissionTls, UidListing, UidPage, UidScan,
 };
 pub use connection::ImapConfig;
 pub use types::{AuthPolicy, Credentials, Uid, UidValidity};

@@ -797,7 +797,7 @@ async fn caller_modseq_without_condstore_is_refused_before_the_wire() {
     script.abort();
 }
 
-/// A mutation against a stored legacy id reports its outcome under that id.
+/// A mutation against a non-canonical spelling reports its outcome under it.
 #[tokio::test]
 async fn mutation_answers_under_the_submitted_id_spelling() {
     use bifrost_types::{FlagOp, ItemOutcome, ObjectId, SyncEvent};
@@ -816,7 +816,7 @@ async fn mutation_answers_under_the_submitted_id_spelling() {
         respond(&mut server, &format!("{} OK done\r\n", tag_of(&store))).await;
         server
     });
-    let submitted = ObjectId("imap1:5:INBOX:5:3".to_owned());
+    let submitted = ObjectId("imap4:5:INBOX:1:05:3".to_owned());
     let mut output = crate::account::mutate::mutation_stream(
         account,
         Box::pin(futures::stream::iter(vec![submitted.clone()])),

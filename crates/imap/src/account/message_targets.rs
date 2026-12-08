@@ -110,6 +110,7 @@ pub(super) async fn resolve_thread_members(
             DecodedObjectId::canonical_in(
                 folder.clone(),
                 held,
+                account.wire_view(),
                 uidvalidity,
                 crate::types::Uid::new(uid).expect("wire UID is nonzero"),
             )
@@ -119,18 +120,27 @@ pub(super) async fn resolve_thread_members(
 }
 
 /// The members a snapshot thread handle recorded, under the selection that
-/// minted it (`imapthread3` names a retained one).
+/// minted it (`imapthread3` names a retained one) and in the view it was
+/// minted in. A snapshot is a stored UID set, so its members keep that
+/// provenance, unknown for a historical `imapthread1` / `imapthread2` handle,
+/// and every redemption door refuses them in another view: minting them in
+/// the current view would hand old UIDs fresh credentials (`envelope::WireView`).
 fn snapshot_members(decoded: &super::envelope::DecodedThreadId) -> Vec<DecodedObjectId> {
     decoded
         .uids
         .identifiers()
         .map(|uid| {
-            DecodedObjectId::canonical_in(
-                decoded.folder.clone(),
-                decoded.held,
-                decoded.uidvalidity,
+            let message = super::envelope::MessageRef {
+                folder: decoded.folder.clone(),
+                uidvalidity: decoded.uidvalidity,
                 uid,
-            )
+                held: decoded.held,
+                view: decoded.view,
+            };
+            DecodedObjectId {
+                id: message.object_id(),
+                message,
+            }
         })
         .collect()
 }

@@ -1,5 +1,63 @@
 use super::test_support::*;
 
+/// The view every scripted account negotiates (no `UTF8=ACCEPT`).
+const LEGACY: crate::account::ImapMessageView = crate::account::ImapMessageView::Legacy;
+
+/// A ref of another message view, or a historical id of unknown view, is
+/// refused before any command: its UID may name a message this view does not
+/// show. A scan of another view is a changed generation, so nothing is
+/// listed under it.
+#[tokio::test]
+async fn the_poller_refuses_refs_and_scans_of_another_view() {
+    let inbox = ContainerId("INBOX".into());
+    let accept = crate::account::ImapMessageRef::new(
+        &inbox,
+        crate::account::ImapMessageView::Accept,
+        nz(5),
+        nz(7),
+    )
+    .unwrap();
+    let historical =
+        crate::account::ImapMessageRef::parse(&bifrost_types::ObjectId("imap2:5:INBOX:5:7".into()))
+            .unwrap();
+    for message in [accept, historical] {
+        // A closed peer: any command the read sent would fail as transport
+        // rather than answer, so only a refusal before the wire passes.
+        let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+        drop(server);
+        let poller = crate::account::ImapPoller::new(scripted_account(conn, 1));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), poller.fetch_raw(&message))
+            .await
+            .expect("the refusal needs no wire")
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::account::RawMessage::ViewChanged { current: LEGACY }
+        );
+    }
+    let (listing, seen) = poller_transcript(POLL_SELECT, vec![], |poller| async move {
+        poller
+            .list_uids(
+                &ContainerId("INBOX".into()),
+                crate::account::UidScan::new(
+                    crate::account::ImapMessageView::Accept,
+                    nz(5),
+                    nz(1),
+                    std::num::NonZeroUsize::new(10).unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(seen.is_empty());
+    assert!(
+        matches!(&listing, crate::account::UidListing::GenerationChanged { observation }
+            if observation.view == LEGACY && observation.uid_validity == nz(5)),
+        "{listing:?}"
+    );
+}
+
 #[tokio::test]
 async fn observe_reports_uidvalidity_and_uidnext_of_the_selection() {
     let (observation, seen) = poller_transcript(POLL_SELECT, vec![], |poller| async move {
@@ -61,6 +119,7 @@ async fn list_uids_bounds_the_range_and_resumes_after_the_last_kept_uid() {
                 .list_uids(
                     &ContainerId("INBOX".into()),
                     crate::account::UidScan::new(
+                        LEGACY,
                         nz(5),
                         nz(3),
                         std::num::NonZeroUsize::new(2).unwrap(),
@@ -90,6 +149,7 @@ async fn list_uids_completes_the_bound_when_everything_fits() {
                 .list_uids(
                     &ContainerId("INBOX".into()),
                     crate::account::UidScan::new(
+                        LEGACY,
                         nz(5),
                         nz(3),
                         std::num::NonZeroUsize::new(10).unwrap(),
@@ -118,6 +178,7 @@ async fn list_uids_past_uidnext_sends_no_search() {
             .list_uids(
                 &ContainerId("INBOX".into()),
                 crate::account::UidScan::new(
+                    LEGACY,
                     nz(5),
                     nz(9),
                     std::num::NonZeroUsize::new(10).unwrap(),
@@ -143,6 +204,7 @@ async fn list_uids_in_a_changed_generation_lists_nothing() {
             .list_uids(
                 &ContainerId("INBOX".into()),
                 crate::account::UidScan::new(
+                    LEGACY,
                     nz(4),
                     nz(1),
                     std::num::NonZeroUsize::new(10).unwrap(),
@@ -164,7 +226,7 @@ async fn list_uids_in_a_changed_generation_lists_nothing() {
 #[tokio::test]
 async fn fetch_raw_distinguishes_message_absent_and_generation() {
     let inbox = ContainerId("INBOX".into());
-    let message = crate::account::ImapMessageRef::new(&inbox, nz(5), nz(7)).unwrap();
+    let message = crate::account::ImapMessageRef::new(&inbox, LEGACY, nz(5), nz(7)).unwrap();
     let (body, _) = poller_transcript(
         POLL_SELECT,
         vec!["* 1 FETCH (UID 7 BODY[] {3}\r\nabc)\r\n"],
@@ -184,7 +246,7 @@ async fn fetch_raw_distinguishes_message_absent_and_generation() {
     })
     .await;
     assert_eq!(absent, crate::account::RawMessage::Absent);
-    let stale = crate::account::ImapMessageRef::new(&inbox, nz(4), nz(7)).unwrap();
+    let stale = crate::account::ImapMessageRef::new(&inbox, LEGACY, nz(4), nz(7)).unwrap();
     let (changed, seen) = poller_transcript(POLL_SELECT, vec![], |poller| async move {
         poller.fetch_raw(&stale).await.unwrap()
     })
@@ -202,7 +264,8 @@ async fn fetch_raw_distinguishes_message_absent_and_generation() {
 #[tokio::test]
 async fn fetch_raw_refuses_a_uidnotsticky_folder() {
     let message =
-        crate::account::ImapMessageRef::new(&ContainerId("INBOX".into()), nz(4), nz(7)).unwrap();
+        crate::account::ImapMessageRef::new(&ContainerId("INBOX".into()), LEGACY, nz(4), nz(7))
+            .unwrap();
     let (outcome, seen) = poller_transcript(
         "* 4 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 9] ok\r\n* OK [UIDNOTSTICKY] non-persistent UIDs\r\n",
         vec![],
@@ -253,6 +316,7 @@ async fn a_raw_message_read_stops_at_its_byte_budget() {
             &folder,
             (
                 None,
+                Some(LEGACY),
                 crate::types::UidValidity::new(5).expect("valid protocol test value"),
             ),
             7,
@@ -328,6 +392,7 @@ async fn a_uid_the_operand_cannot_carry_never_reaches_the_fetch() {
             &folder,
             (
                 None,
+                Some(LEGACY),
                 crate::types::UidValidity::new(5).expect("valid protocol test value"),
             ),
             0,

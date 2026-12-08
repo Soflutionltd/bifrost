@@ -327,6 +327,12 @@ impl Pool {
         }
     }
 
+    /// The message view every member of this pool shares, as ids, cursors
+    /// and snapshot handles record it (`envelope::WireView`).
+    pub(crate) fn wire_view(&self) -> super::envelope::WireView {
+        self.inner.utf8_view.wire_view()
+    }
+
     /// The account's scope wakes, which every session of this pool feeds.
     pub(crate) fn wakes(&self) -> Arc<super::wakes::ScopeWakes> {
         Arc::clone(&self.inner.wakes)
@@ -1314,6 +1320,17 @@ impl Utf8View {
         Self {
             mode: profile.utf8_mode(),
             accept: profile.utf8_accept_enabled(),
+        }
+    }
+
+    /// The persisted name of this view. `accept` implies UTF-8 mode on the
+    /// wire, so the fourth combination cannot occur; it is read as `Accept`.
+    pub(crate) fn wire_view(self) -> super::envelope::WireView {
+        use super::envelope::WireView;
+        match (self.mode, self.accept) {
+            (_, true) => WireView::Accept,
+            (crate::types::wire::WireMode::Utf8, false) => WireView::Rev2,
+            (crate::types::wire::WireMode::ModifiedUtf7, false) => WireView::Legacy,
         }
     }
 }

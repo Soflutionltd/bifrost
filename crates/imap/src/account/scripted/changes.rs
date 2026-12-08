@@ -171,6 +171,51 @@ async fn incomplete_qresync_baseline_requests_inventory_restart_without_wire_io(
     drop(server);
 }
 
+/// A cursor minted in another message view, or one written before views were
+/// recorded, holds a baseline of a message set this session may not show
+/// (RFC 6855 Section 7). It restarts its folder before any command, so no
+/// message reads as removed.
+#[tokio::test]
+async fn a_cursor_of_another_view_restarts_its_folder_without_wire_io() {
+    use crate::account::envelope::{WireView, encode_cursor_in};
+    let base = FolderCursor::Condstore {
+        uidvalidity: crate::types::UidValidity::new(5).expect("nonzero epoch"),
+        modseq: crate::types::ModSeq::new(100).expect("valid protocol test value"),
+        known_uids: UidSet::from_numbers([1, 2]),
+    };
+    let scope = crate::account::folder_scope(&inbox());
+    for (cursor, view) in [
+        (
+            encode_cursor_in(scope.clone(), Some(WireView::Accept), &base),
+            "another view",
+        ),
+        (encode_cursor_in(scope.clone(), None, &base), "unknown view"),
+    ] {
+        let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+        let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+        let events = collect_changes(account, cursor).await;
+        let Some(SyncEvent::Terminated(error)) = events.last() else {
+            panic!("{view}: must terminate with a restart request: {events:?}");
+        };
+        assert!(
+            matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(
+                    _
+                ))
+            ),
+            "{view}: {error:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SyncEvent::Batch(_))),
+            "{view}"
+        );
+        drop(server);
+    }
+}
+
 /// A MODSEQ pass spends only the pending flag checks it covered: a UID its
 /// CHANGEDSINCE answer reported, or one its live set no longer holds. Any
 /// other check survives for a later Basic pass (a replay's HIGHESTMODSEQ

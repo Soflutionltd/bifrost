@@ -122,17 +122,19 @@ The account registry keys on `MailboxName`. Folder/container ids and the
 folder component of object, thread and part ids retain noncanonical wire
 identity in a `~imap-wire:` base64url envelope containing the mode and octets.
 Escaped ids use canonical identity octets and mode, so equal names have equal
-ids regardless of the LIST connection's encoding mode. Object ids use `imap2`
-and thread ids use `imapthread2` for escaped folder identities; legacy `imap1`
-and `imapthread1` folders always decode literally. Part handles likewise use
-`imappart3`, with legacy `imappart2` folders decoded literally.
-New object ids are always minted `imap2`, but an outcome answers under the id
-as submitted: `DecodedObjectId` carries the submitted string, and batch lane
-ids, not-found error scopes, `HydratedObject.id` (and its metadata entry's id)
-and `message_hydrate`'s result all echo it rather than re-encoding. Consumers
-correlate by exact string, and the decoder also accepts spellings the encoder
-never mints (legacy `imap1`, leading-zero numerals). Inventory and changes keep
-minting `imap2`, which is how stored legacy ids migrate.
+ids regardless of the LIST connection's encoding mode. Wire-epoch object ids
+are minted `imap4:<len>:<folder>:<view>:<uidvalidity>:<uid>` and snapshot
+thread handles `imapthread4`, both carrying the message view they were minted
+in (see "Message views" below); the earlier `imap2` / `imapthread2` (escaped
+folder identities) and `imap1` / `imapthread1` (folders decoded literally)
+spellings still decode, as state of unknown view that no door redeems. Part
+handles use `imappart3`, with legacy `imappart2` folders decoded literally.
+An outcome answers under the id as submitted: `DecodedObjectId` carries the
+submitted string, and batch lane ids, not-found error scopes,
+`HydratedObject.id` (and its metadata entry's id) and `message_hydrate`'s
+result all echo it rather than re-encoding. Consumers correlate by exact
+string, and the decoder also accepts spellings the encoder never mints
+(leading-zero numerals, the historical prefixes).
 Account-wide thread and message search re-LIST a stale folder registry before
 taking the folder snapshot, including on a continuation. A failed refresh fails
 the search with its own operation context so an enterprise user never receives
@@ -141,11 +143,14 @@ Search concatenates selectable folders in display-name order with canonical
 wire octets and mode breaking ties, keeping folder order deterministic across
 registry rebuilds. Search resumes by folder and UID position, not by offset;
 this ordering does not promise a stable snapshot when mail or folders change.
-Search cursors use an `imapsearch3:` envelope binding the structured filter,
-provider query and result surface (threads versus messages) to that position.
-Page size can change during a walk. The private structural binding is versioned
-with the envelope; representation changes require refusal or a new version.
-Older `imapsearch1:` and `imapsearch2:` cursors are refused with the shared `page_cursor`
+Search cursors use an `imapsearch4:` envelope binding the structured filter,
+provider query and result surface (threads versus messages), and the message
+view of the whole walk, to that position. Page size can change during a walk.
+The private structural binding is versioned with the envelope; representation
+changes require refusal or a new version. A cursor of another view than the
+account's is refused as a whole before any folder or UID floor is consulted,
+since it certifies every folder before its position, even when its boundary
+folder has gone. Older `imapsearch1:` to `imapsearch3:` cursors are refused with the shared `page_cursor`
 invalid-argument signal so callers restart the walk. An enterprise user changing
 a query expects fresh results rather than a continuation through another query.
 
@@ -1006,7 +1011,7 @@ caller-supplied object id remains strict. Writable custom flag observations
 retain a validated `ImapAtom`; malformed observations remain lossless and are
 refused before output. ENVELOPE projection uses the shared address conversion.
 
-The account layer's string-typed object/thread ids (`imap2:` / `imapthread2:`, with literal-folder v1 decoding, and the retained-selection `imap3:` / `imapthread3:` spellings, which additionally require a canonical 32-digit lowercase hex generation)
+The account layer's string-typed object/thread ids (`imap4:` / `imapthread4:`, which additionally require a view code of 1, 2 or 3; the historical `imap2:` / `imapthread2:` with literal-folder v1 decoding; and the retained-selection `imap3:` / `imapthread3:` spellings, which additionally require a canonical 32-digit lowercase hex generation)
 enforce the same `nz-number` rule at the decode boundary:
 `decode_object_id` / `decode_thread_id` reject a 0 uid or uidvalidity as
 `Request(Malformed)`. The crate never mints a 0, and accepting one used to
@@ -1444,20 +1449,20 @@ The public account module re-exports the factory and config types (`ImapAccountF
 
 The one published surface beside the factory, added at the owner's request for consumers that track arrivals per folder by UID instead of running change streams (a message moved in with an old INTERNALDATE has a fresh UID, so a UID watermark sees what a date search misses). It is IMAP-specific on purpose: UIDVALIDITY and UID have no meaning on the other providers, so it is not on the `Account` trait.
 
-- `ImapMessageRef::parse(&ObjectId)` is the fallible typed view of a message id: container (the canonical `containers_list` spelling, wire identity preserved), `UidValidity`, `Uid`. It normalises every spelling the decoder accepts (`imap1`, leading zeros); `object_id()` mints the canonical id, `imap2`, or `imap3` for a ref parsed from a retained selection's id, which keeps that selection's generation. Equality and hashing use mailbox identity plus UIDVALIDITY, UID and that generation, ignoring the cached container spelling, including exact INBOX case. INBOX children remain case-sensitive and distinct noncanonical wire identities remain distinct. The `Account` methods still answer under the exact submitted string; the ref is the place that canonicalises.
+- `ImapMessageRef::parse(&ObjectId)` is the fallible typed view of a message id: container (the canonical `containers_list` spelling, wire identity preserved), view (`view()`, `None` for a held ref or a historical `imap1` / `imap2` id of unknown view), `UidValidity`, `Uid`. It normalises every spelling the decoder accepts (leading zeros, the historical prefixes among themselves); `object_id()` mints the canonical id, `imap4`, or `imap3` for a ref parsed from a retained selection's id, which keeps that selection's generation; a historical ref keeps the `imap2` spelling and is never promoted to a tagged id. `ImapMessageRef::new(container, view, uid_validity, uid)` takes the view the UID was observed in, as provenance, never the poller's current view attached to a saved UID; `FolderObservation::scan` builds a `UidScan` of the observation's own view and generation. Equality and hashing use mailbox identity plus view, UIDVALIDITY, UID and that generation, ignoring the cached container spelling, including exact INBOX case. INBOX children remain case-sensitive and distinct noncanonical wire identities remain distinct. The `Account` methods still answer under the exact submitted string; the ref is the place that canonicalises.
 - `ImapAccountFactory::open_with_poller(account_id)` opens through the same construction path as `open` and returns the `OpenedAccount` plus an `ImapPoller` over the same instance (shared pool and registry). Closing the account closes the poller (each call checks `closed` before checkout); a later open is a new instance an old poller never follows.
 - `ImapPoller::observe` reports UIDVALIDITY, UIDNEXT and EXISTS from one EXAMINE. A missing or zero UIDVALIDITY or UIDNEXT is `ProviderFailure::Missing`, never a guessed 0 (unlike `cursor_from_select`, whose Basic cursor retains absent UIDNEXT and encodes its existing zero sentinel). A `UIDNOTSTICKY` folder (RFC 4315) is `Unsupported(op)` scoped to `Cursor(Folder)`, since UID tracking would see a generation change on every selection; a folder the account holds in a retained selection gets that answer without a fresh EXAMINE.
-- `ImapPoller::list_uids(container, UidScan)` enumerates one generation. A UIDVALIDITY other than the scan's answers `UidListing::GenerationChanged` and lists nothing. The bound is `through` clamped to UIDNEXT - 1, and `from` above it returns an empty page with `completed_through: None` without sending a SEARCH, so `*` is never sent and the `n:*` rule (a range past the highest UID still matches it) cannot surface a UID below `from`. Otherwise it searches `UID lo:hi` windows of 65,536 UIDs (so no SEARCH nears the 1,000,000-UID ESEARCH expansion cap), at most 16 per call, filtering each to its window, sorting and deduplicating. The invariant: `refs` are exactly the UIDs the server reported in `from..=completed_through`; when the limit cuts a window, `completed_through` is the last kept UID; `next_from` resumes past it while the bound is not reached. UID-position continuation is expunge-stable. With an open `through` the bound is re-derived per call, so a caller needing a finite pass freezes it.
-- `ImapPoller::fetch_raw(&ImapMessageRef)` answers `RawMessage::{Message(Bytes), Absent, GenerationChanged { observed }}` through the same `run_fetch` core as `open_raw_rfc822` and its 256 MiB budget, refusing an ordinary `UIDNOTSTICKY` selection before the generation is judged; a ref carrying a retained selection's generation is read in that selection while it lives. Every other failure is the classified `Err`.
+- `ImapPoller::list_uids(container, UidScan)` enumerates one generation. A UIDVALIDITY or message view other than the scan's answers `UidListing::GenerationChanged` (its observation names the account's view) and lists nothing; the refs it returns carry the observed view. The bound is `through` clamped to UIDNEXT - 1, and `from` above it returns an empty page with `completed_through: None` without sending a SEARCH, so `*` is never sent and the `n:*` rule (a range past the highest UID still matches it) cannot surface a UID below `from`. Otherwise it searches `UID lo:hi` windows of 65,536 UIDs (so no SEARCH nears the 1,000,000-UID ESEARCH expansion cap), at most 16 per call, filtering each to its window, sorting and deduplicating. The invariant: `refs` are exactly the UIDs the server reported in `from..=completed_through`; when the limit cuts a window, `completed_through` is the last kept UID; `next_from` resumes past it while the bound is not reached. UID-position continuation is expunge-stable. With an open `through` the bound is re-derived per call, so a caller needing a finite pass freezes it.
+- `ImapPoller::fetch_raw(&ImapMessageRef)` answers `RawMessage::{Message(Bytes), Absent, GenerationChanged { observed }, ViewChanged { current }}` through the same `run_fetch` core as `open_raw_rfc822` and its 256 MiB budget, refusing a wire ref of another view, or a historical one of unknown view, as `ViewChanged` before any selection, and an ordinary `UIDNOTSTICKY` selection before the generation is judged; a ref carrying a retained selection's generation is read in that selection while it lives. Every other failure is the classified `Err`.
 - Errors carry `SearchMessages` (observe, list) or `OpenRawRfc822` (fetch); shared-folder permission denials map to `ScopeRevoked` as the raw read does.
-- `(container, UIDVALIDITY, UID)` is unique only within one account; consumers key persisted state by account too. A rename is a container identity change.
+- `(container, view, UIDVALIDITY, UID)` is unique only within one account; consumers key persisted state by account too. A rename is a container identity change.
 
 Submodules:
 
 - `factory.rs` - `ImapAccountConfig`, `AccountFactory::open(account_id)`, optional `BandwidthMeter`/`MeterSink` wiring, fail-soft CardDAV/CalDAV sub-account open (`DavAttach`), open-time construction of the `DavScopeIndex` from each attached DAV account's collection-folder cursor scopes, `ID` probe, QRESYNC negotiation, folder LIST, and A5c NAMESPACE/ACL shared-folder discovery (`discover_shared_folders`).
 - `pool.rs` - per-folder data checkout under one physical session budget. Every session owns a permit from connector start through driver exit; parked members retain theirs. Checkouts adopt local parked members (affinity first) or dial. At the cap, ordinary checkout and fresh acquisition can retire an idle member parked by another incarnation sharing the budget. Returned members go directly to the best-ranked waiter (by work class, see "`set_priority`" below; FIFO within a class), parking only when nobody waits, so a re-checkout cannot barge. Fresh acquisition for push and replacement never adopts: it queues once on the session semaphore before retiring its own or a parked member (bounded LOGOUT, then terminate and join) to make room. The session semaphore is FIFO; a simultaneous member and permit grant keeps the member and releases the permit. The connector seam spawns as its final step, taking the lease handoff without an intervening await and returning immediately, so cancellation cannot leave an unregistered live driver. Every dial receives the account meter and bandwidth budget and is brought to the account's QRESYNC policy before handout; see "CONDSTORE / QRESYNC strategy". At the cap, discarded and non-reusable sessions can delay the next dial through the driver's bounded LOGOUT. Replacement on pre-UNSELECT servers can wait behind older acquisitions; it holds no session while waiting.
 - `folder_registry.rs` - mailbox map plus per-folder cursor and MODSEQ caches (`record_modseq`, `modseq`, `clear_modseqs`, `clear_modseq_ranges`), keyed by `(folder, uidvalidity, uid)`, storing LIST delimiter/attributes, the A5c `shared_owner` tag, discovery's MYRIGHTS set, the SELECT observation (UID stickiness and partition ceiling) and last-seen instant, clearing on UIDVALIDITY change, delete, or rename; it also resolves account folder roles. One `Arc<FolderEntry>` is one folder incarnation: its per-concern locks stay in one entry so a delete or recreate drops every piece of state together, and a command that began on an entry records its observations on that entry (`select_walk` marks the retained entry seen, never a fresh name lookup). Folder operations resolve a `FolderWalk` once before checkout: changes, inventory, hydration, mutation, raw reads, polling, search, thread resolution, draft reads and container commands retain the entry whose owner classifies every later failure and whose SELECT observation and caches receive every effect. An entry absent at admission is never looked up again. Hydration records MODSEQs there; mutations read opportunistic UNCHANGEDSINCE guards and clear affected UIDs there, including patch and destroy partial effects. COPY/MOVE retain both endpoints before checkout and prefer a known shared source, otherwise a shared destination, when classifying permission loss. A write onto an orphaned old entry is invisible to the recreated folder, even when the server reuses UIDVALIDITY; inventory partition planning then reads only the new entry's own observations. Registry cache helpers used for test setup are test-only; unused by-name clear and seen helpers are removed. Push snapshots folder entries before reserving its dedicated session, so a target reassigned during a pending dial uses that admission snapshot too; a target absent from it stays absent for that session. Its SELECT observations, IDLE FETCH/VANISHED cache effects and SELECT/NOTIFY/IDLE failure classifications all retain that identity. Mailbox lifecycle events still update the registry itself. A decision over several listing facts reads one `listing()` snapshot.
-- `envelope.rs` - `FolderCursor` (QResync/Condstore/Basic, and Held for a retained selection) plus `encode_cursor`/`decode_cursor` over `OpaqueChangeState`, and the id and thread-handle codecs (`imap2`/`imap3`, `imapthread2`/`imapthread3`).
+- `envelope.rs` - `FolderCursor` (QResync/Condstore/Basic, and Held for a retained selection) plus `encode_cursor_in`/`decode_viewed_cursor` over `OpaqueChangeState` (wire cursors wrapped with their `WireView`), and the id and thread-handle codecs (`imap4`/`imap3`, `imapthread4`/`imapthread3`, and the historical `imap2`/`imapthread2` decoders).
 - `retained.rs` - `RetainedSelections`: the held sessions of folders whose UIDs are not sticky, their leases, expiry, hierarchy barriers and slot accounting (see "Retained selections").
 - `capabilities.rs`, `inventory.rs`, `changes.rs`, `get.rs`, `blob.rs`, `mutate.rs`, `push.rs`, `close.rs`, `scopes.rs` - one file per `Account` method group. `mod.rs` holds `route_scope`/`ScopeHandler`; DAV type and qualified collection scopes dispatch by object type, while legacy bare collection folder scopes dispatch through `DavScopeIndex`. New DAV discovery uses `FolderType` qualified by Contact or CalendarEvent, so equal mailbox and collection strings remain independent and route by object type. `DavScopeIndex` retains legacy bare-folder routing only: mailbox collisions and cross-dialect collisions remain classified open-time skips, and losing legacy scopes are filtered from discovery. Push admission consults the same index: an indexed DAV collection scope is a syntactically valid mailbox name but names no mailbox, so it is refused per-item (the DAV sub-accounts have no push lane) instead of being reported as pushed and burning a push slot on a folder no worker can SELECT. `scopes.rs` holds scope and membership fan-in, and `topology.rs` publishes namespace evidence.
 - `mail_actions.rs` - direct container-membership and keyword/read/importance mutations, composed thread move/delete actions, and their partial-commit projection over the shared mutation engine. It owns the importance keyword consumed by message hydration.
@@ -1636,16 +1641,66 @@ does not suppress stale inventory after a live removal (see `reference/sync.md`,
 response order within each window, rather than strict message-date ordering.
 
 Every inventory page and completion, full walk or UID window, carries
-`identity` set to the UIDVALIDITY of the walk's one selection, recorded before
+`identity` set to the generation of the walk's one selection, recorded before
 the first event is sent so an empty walk names it too.
 `Account::identity_generation` classifies any object id spelling the decoder
-accepts (legacy `imap1`, non-canonical `imap2` numerals) into
-`MembershipScope::Folder` and its UIDVALIDITY, and `cursor_identity` reads the
-UIDVALIDITY out of a folder cursor; ids, cursors and stamps share one
-four-byte big-endian encoding (`envelope::identity_generation`), so the same
-selection compares equal across all three. These are evidence for the
-consumer retirement contract in `reference/sync.md` ("Identity generations");
-the engine does not yet turn them into a retirement.
+accepts into `MembershipScope::Folder` and its generation, and
+`cursor_identity` does the same for a folder cursor or inventory position; ids,
+cursors and stamps share one encoding (`envelope::selection_identity`), so the
+same selection compares equal across all three. A wire-epoch selection's
+generation is `0xFE`, the view code, then the UIDVALIDITY big-endian
+(`viewed_identity_generation`); a retained selection's is `0xFF` plus its
+128-bit generation; state written before views were recorded classifies to
+the bare four-byte UIDVALIDITY (`identity_generation`). These feed the
+consumer retirement contract in `reference/sync.md` ("Identity generations").
+
+### Message views (`envelope::WireView`)
+
+RFC 6855 Section 7 (kept by RFC 9755) lets a server show a session that has
+not enabled `UTF8=ACCEPT` a different message set (hidden internationalized
+messages, downgraded surrogates, legacy-only notifications with UIDs of their
+own) and asks a client that changes view to discard its message cache even
+under an unchanged UIDVALIDITY. The account's view is the pool's pinned
+`Utf8View` (factory open step 0), named for persistence as `WireView`:
+`Legacy` (modified UTF-7, no `UTF8=ACCEPT`), `Rev2` (IMAP4rev2 active without
+it) or `Accept` (`UTF8=ACCEPT` enabled), codes 1, 2 and 3. The three stay
+distinct: the pool already refuses to mix them, and nothing guarantees a rev2
+session without `UTF8=ACCEPT` sees the same messages and representations as
+one with it.
+
+- Everything wire-epoch the account mints carries its view: `imap4` ids,
+  `imapthread4` snapshot handles, folder cursors (`MAGIC, 7, view code`, then
+  the inner tag and fields; inventory positions wrap their embedded body the
+  same way), `imapsearch4` continuations, and the poller's
+  `ImapMessageRef` / `FolderObservation` / `UidScan` (published as
+  `ImapMessageView`). Held (`imap3`) state carries none: its generation is
+  drawn per open and already never survives one.
+- The view is part of the identity generation, so a folder walked in another
+  view than its stored lineage begins a new lineage, and the engine retires
+  every edge of the old view: the consumer drops and re-downloads the folder,
+  which is the RFC's cache discard.
+- State of another view, and state written before views were recorded (whose
+  view is unknown: rev2 accounts minted it in UTF-8 before the account enabled
+  `UTF8=ACCEPT`, and the build that first enabled it minted it under
+  `Accept`), classifies under its own generation but is redeemed nowhere. A
+  changes cursor restarts its folder before any command (`CursorInvalid`,
+  `RestartScope`), so the other view's absences never read as removals; an
+  inventory position stays a position and its resume stream terminates with
+  the same restart; both rebaseline doors refuse it; `admits` refuses its ids
+  (hydration, message reads, mutations, draft send); the raw read and the
+  poller's `fetch_raw` refuse it before any selection
+  (`RawMessage::ViewChanged`), and `list_uids` answers a scan of another view
+  with `GenerationChanged` after its EXAMINE (a selection failure can surface
+  first); a
+  snapshot thread handle expands to members that keep its provenance, so they
+  are refused rather than handed the current view's credentials; and a search
+  continuation of another view is refused whole.
+- Accepted cost: every account relists every folder once after this change,
+  including one that stays `Legacy`, since its stored state is of unknown
+  view. A folder's cached rows retire when its fresh establishment reaches the
+  consumer; an unopened or inaccessible folder retires them when it next does.
+  An enterprise user whose account changes view sees each folder refresh once,
+  never mail that silently vanished or a surrogate kept for good.
 
 ### CONDSTORE / QRESYNC strategy
 
@@ -1682,7 +1737,7 @@ durable synchronization checkpoint.
 
 Negotiation in `factory.rs`:
 
-0. Before anything else, and so before discovery lists a single folder, the factory brings the primed connection to RFC 6855 `UTF8=ACCEPT` through `pool::enable_utf8_accept` whenever `UTF8=ACCEPT` or `UTF8=ONLY` is advertised with ENABLE. It is not gated on configuration: drafts and Sent copies are filed with the bytes that were sent, those can carry UTF-8 header fields (an internationalized address, a MIME part's raw RFC 6532 Content-ID), and RFC 6855 Section 4 obliges a `UTF8=ACCEPT` server to refuse such an APPEND from a client that has not enabled it - a user would see the send succeed and the Sent copy go unfiled. Its own ENABLE, separate from QRESYNC, so a refusal of one cannot sink the other; a completed refusal on a reusable connection leaves a legacy account. The account's VIEW is then read from that member's committed profile as `pool::Utf8View` (the effective wire mode plus whether `UTF8=ACCEPT` is enabled) and is fixed for the pool's life. `Pool::dial` sends `ENABLE UTF8=ACCEPT` only when the view has it, and after all initialization retires any member whose own view differs, with `ProviderFailure::Protocol` (a `ContractViolation`), rather than hand it out. A legacy account never enables it on a later dial even where it would succeed. The reason is RFC 6855 Section 7: a server may show a legacy session a different message set (hidden or surrogate internationalized messages), and the changes path infers removal from absence, so one member in the other view could make mail vanish from the user's mailbox. A server that grants ENABLE at open and refuses it later therefore leaves the account unable to dial new sessions until it is reopened. Persisted cursors and cached messages are not yet tied to the view, so a reopen that lands in a different view is not detected. On an enabled account the raw `provider_query` escape meets the encoder's refusal of a leading `CHARSET`, exactly as it already did on every active IMAP4rev2 connection (RFC 6855 Section 3).
+0. Before anything else, and so before discovery lists a single folder, the factory brings the primed connection to RFC 6855 `UTF8=ACCEPT` through `pool::enable_utf8_accept` whenever `UTF8=ACCEPT` or `UTF8=ONLY` is advertised with ENABLE. It is not gated on configuration: drafts and Sent copies are filed with the bytes that were sent, those can carry UTF-8 header fields (an internationalized address, a MIME part's raw RFC 6532 Content-ID), and RFC 6855 Section 4 obliges a `UTF8=ACCEPT` server to refuse such an APPEND from a client that has not enabled it - a user would see the send succeed and the Sent copy go unfiled. Its own ENABLE, separate from QRESYNC, so a refusal of one cannot sink the other; a completed refusal on a reusable connection leaves a legacy account. The account's VIEW is then read from that member's committed profile as `pool::Utf8View` (the effective wire mode plus whether `UTF8=ACCEPT` is enabled) and is fixed for the pool's life. `Pool::dial` sends `ENABLE UTF8=ACCEPT` only when the view has it, and after all initialization retires any member whose own view differs, with `ProviderFailure::Protocol` (a `ContractViolation`), rather than hand it out. A legacy account never enables it on a later dial even where it would succeed. The reason is RFC 6855 Section 7: a server may show a legacy session a different message set (hidden or surrogate internationalized messages), and the changes path infers removal from absence, so one member in the other view could make mail vanish from the user's mailbox. A server that grants ENABLE at open and refuses it later therefore leaves the account unable to dial new sessions until it is reopened. A reopen that lands in a different view is caught by the persisted state, which records the view it was minted in (see "Message views"): each folder restarts and relists under the new view's generation. On an enabled account the raw `provider_query` escape meets the encoder's refusal of a leading `CHARSET`, exactly as it already did on every active IMAP4rev2 connection (RFC 6855 Section 3).
 1. `ID` probe runs when advertised; failures are non-fatal. iCloud is preconfigured off via exact-match `name` checks (`"icloud"` / `"icloud imap"`); substring matches do not trip the downgrade.
 2. If `enable_qresync` and the server advertises QRESYNC, the factory brings the primed connection to QRESYNC through `pool::enable_qresync`, the same initialization every pool dial runs. The account policy is seeded from that member's COMMITTED profile (`ServerProfile::enabled("QRESYNC")`), never from ENABLE's return value: a server that echoes `* ENABLED QRESYNC` and then refuses the command has still told us its wire behaviour changed. When the member is not enabled the session continues CONDSTORE-only with a one-shot `OperatorAttentionNeeded` warning; a server advertising QRESYNC without ENABLE, or refusing the ENABLE, lands there too rather than failing open. That warning is emitted by the INVENTORY walk, not the changes stream - the changes path reads the non-consuming `qresync_negotiation_reason()` and never spends the one-shot, because doing so could not change a byte of what it emitted while burning the warning out from under inventory. The one-shot is also RESTORED if the inventory task ends with its output channel already closed, which is the only case where the warning provably reached nobody; with a live receiver an mpsc keeps buffered items past sender drop, so delivery is not in doubt and the no-repeat property holds.
 3. The QRESYNC capability check is exact (not substring) to avoid false positives on capabilities with `QRESYNC` as a suffix.
@@ -1829,10 +1884,12 @@ uncertain if verification fails.
   satisfied. An epoch change between resolution and the write is refused by
   the shared `SyncState(CursorInvalid)` stale-epoch rule, requesting folder
   re-inventory before retrying with fresh identities. Search-generated
-  `imapthread1`/`imapthread2` handles retain their explicit UID snapshot
-  semantics and remain the fallback when neither key exists.
+  snapshot handles (`imapthread4`, and the historical `imapthread1` /
+  `imapthread2`) retain their explicit UID snapshot semantics and remain the
+  fallback when neither key exists; their members keep the handle's view, so
+  one of another or unknown view is refused member by member.
 - Search messages: UID SEARCH across selectable folders, `SearchFilter::In` restricting the selected mailbox. Thread search is advertised only with `THREAD=REFERENCES`, returning synthetic thread ids containing folder, UIDVALIDITY, and member UIDs.
-- Search paging (`search::SearchPager`): every page call re-runs the search, so the page cursor is a position, never an offset - an offset into a re-run result skips the boundary survivor whenever an earlier result is expunged between pages. The walk is ordered by folder (`MailboxName::cmp_account_order`) and then by key UID ascending (the message UID; for threads, the lowest member UID), and the cursor (the `imapsearch3:` envelope described above, whose position field is `imapsearch1:` plus the canonical `imap2` id of the last returned position) resumes strictly after it. Folders ordered before the cursor's are not searched again, and once one item past the page is known no later folder is searched. An undecodable cursor and a cursor outside the `SearchFilter::In` restriction are `Request(Malformed)` with cause `InvalidArgument { field: Some("page_cursor") }`, the shared signal (JMAP uses it too) to restart from page one. A changed UIDVALIDITY on the cursor's folder uses the shared `SyncState(CursorInvalid)` classification and `Engine(RestartScope(Folder))` recovery: re-inventory that folder and repeat the search from page one. An enterprise Outlook user expects a rebuilt folder to refresh and the action to retry against fresh identities. Stale message ids and part handles use the same recovery; an old UID must never be replayed against the new generation. A zero limit ends the walk with the empty terminal page (no items, no cursor, no `estimated_total`) after the search plan and the cursor's binding and restriction checks and before any connection is checked out; the cursor folder's UIDVALIDITY is not consulted. `estimated_total` is set only when one call enumerated the whole result from the start. Not promised: items moved, or folders created or renamed, behind the cursor are not returned, and a thread whose membership changed between pages may repeat under a new id or be passed.
+- Search paging (`search::SearchPager`): every page call re-runs the search, so the page cursor is a position, never an offset - an offset into a re-run result skips the boundary survivor whenever an earlier result is expunged between pages. The walk is ordered by folder (`MailboxName::cmp_account_order`) and then by key UID ascending (the message UID; for threads, the lowest member UID), and the cursor (the `imapsearch4:` envelope described above, whose position field is `imapsearch1:` plus the canonical `imap4` or `imap3` id of the last returned position) resumes strictly after it. Folders ordered before the cursor's are not searched again, and once one item past the page is known no later folder is searched. An undecodable cursor and a cursor outside the `SearchFilter::In` restriction are `Request(Malformed)` with cause `InvalidArgument { field: Some("page_cursor") }`, the shared signal (JMAP uses it too) to restart from page one. A changed UIDVALIDITY on the cursor's folder uses the shared `SyncState(CursorInvalid)` classification and `Engine(RestartScope(Folder))` recovery: re-inventory that folder and repeat the search from page one. An enterprise Outlook user expects a rebuilt folder to refresh and the action to retry against fresh identities. Stale message ids and part handles use the same recovery; an old UID must never be replayed against the new generation. A zero limit ends the walk with the empty terminal page (no items, no cursor, no `estimated_total`) after the search plan and the cursor's binding and restriction checks and before any connection is checked out; the cursor folder's UIDVALIDITY is not consulted. `estimated_total` is set only when one call enumerated the whole result from the start. Not promised: items moved, or folders created or renamed, behind the cursor are not returned, and a thread whose membership changed between pages may repeat under a new id or be passed.
 - Containers: LIST-backed enumeration plus CREATE, RENAME-as-rename, RENAME-as-move, and guarded DELETE (checks `STATUS MESSAGES`, refuses non-empty mailboxes).
 - Quota: `GETQUOTAROOT`, mapped from STORAGE units to bytes when QUOTA is advertised. The account probes the Inbox role when it exists; otherwise it chooses the first selectable folder by display name, wire octets, and encoding mode. Hydration: one-shot message FETCH and synthetic thread hydration.
 - Draft create/discard: APPEND to Drafts with `\Draft` when a delimiter-aware Drafts role is present, with or without UIDPLUS (create returns the APPENDUID-derived id when the server sends a usable one; a tagged OK without a usable APPENDUID, as RFC 4315 requires for a `UIDNOTSTICKY` mailbox, is still a saved draft and returns `Created` with no id and a `CreatedWithoutIdentity` warning carrying no error leaf, since the protocol permits it). A present APPENDUID is withheld the same way, with its own diagnostic, on observed evidence that it may not name the draft: the Drafts name and entry are resolved together (`FolderRegistry::role_entry`), and the id is dropped when that entry was replaced in the registry during the save or the current entry was last selected `UIDNOTSTICKY`. An unchanged entry is only the last observation, not an incarnation guarantee; discard is advertised on every server and removes through the shared removal path above. Draft bodies use the shared `bifrost-mime` assembler (inline attachments supported; uploaded-attachment handles rejected as `AttachmentUpload`), preserving the `Bcc:` header in the saved draft.
@@ -2933,8 +2990,11 @@ writes that cannot stick. This bounded futility is accepted.
 ## Partial commitment of PIM operations
 
 PIM folder-effect partial-commit message scopes preserve the exact submitted
-source id, including legacy `imap1` and non-canonical `imap2` spellings, for
-committed effects, failed legs and marked-deleted cleanup. An enterprise client
+source id, including non-canonical spellings, for committed effects, failed
+legs and marked-deleted cleanup. The marked-deleted subset the destroy engine
+reports is keyed by selection and UIDVALIDITY only, so it is matched back to
+ids of the account's own view (or a retained selection's) alone: an id of
+another view naming the same UID was refused, never stored. An enterprise client
 expects to correlate partial results with the handles it submitted. Synthesized
 thread members and new destination identities retain canonical encodings.
 

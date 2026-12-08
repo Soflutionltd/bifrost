@@ -4,6 +4,9 @@ use crate::types::MailboxInfo;
 use bifrost_types::container::ContainerId;
 use bifrost_types::{AccountErrorKind, Cause, RequestCause, RequestErrorKind};
 
+/// The view scripted and unit-test accounts negotiate.
+const LEGACY: crate::account::envelope::WireView = crate::account::envelope::WireView::Legacy;
+
 #[test]
 fn search_folder_order_survives_registry_rebuild_with_display_ties() {
     let names = [
@@ -109,6 +112,7 @@ fn locally_malformed_pim_errors_carry_the_calling_operation() {
     let Err(err) = SearchPager::<u32>::new(
         &search_request(None, Some("not-a-number")),
         None,
+        LEGACY,
         AccountOperation::Search,
     ) else {
         panic!("a page cursor this crate did not mint");
@@ -180,6 +184,7 @@ fn search_page(
     let mut pager = SearchPager::new(
         &request,
         restriction.as_ref(),
+        crate::account::envelope::WireView::Legacy,
         AccountOperation::SearchMessages,
     )?;
     if let Some(page) = pager.declined() {
@@ -336,6 +341,7 @@ fn a_zero_limit_ends_the_walk_after_the_cursor_checks_without_searching() {
 fn the_search_position_encoding_is_frozen() {
     let position = SearchPosition {
         folder: MailboxName::new("INBOX").unwrap(),
+        view: crate::account::envelope::WireView::Legacy,
         uidvalidity: crate::types::UidValidity::new(7).expect("nonzero epoch"),
         held: None,
         key: crate::types::Uid::new(9).expect("valid protocol test value"),
@@ -354,9 +360,46 @@ fn the_search_position_encoding_is_frozen() {
         )
     );
     assert_eq!(
-        SearchPosition::decode(&bytes, AccountOperation::Search).unwrap(),
+        SearchPosition::decode(
+            &bytes,
+            crate::account::envelope::WireView::Legacy,
+            AccountOperation::Search
+        )
+        .unwrap(),
         position
     );
+}
+
+/// A continuation certifies the whole walk before its position, so one of
+/// another view, or the `imapsearch3` form written before views were
+/// recorded, is refused before any folder is consulted.
+#[test]
+fn a_search_cursor_of_another_view_is_refused_whole() {
+    use crate::account::envelope::WireView;
+    let position = SearchPosition {
+        folder: MailboxName::new("INBOX").unwrap(),
+        view: WireView::Legacy,
+        uidvalidity: crate::types::UidValidity::new(7).expect("nonzero epoch"),
+        held: None,
+        key: crate::types::Uid::new(9).expect("valid protocol test value"),
+    };
+    let binding = b"binding".to_vec();
+    let bytes = encode_bound_position(&position, &binding, &[]);
+    let op = AccountOperation::Search;
+    assert_eq!(
+        decode_bound_position(&bytes, &binding, WireView::Legacy, op)
+            .unwrap()
+            .0,
+        position
+    );
+    decode_bound_position(&bytes, &binding, WireView::Accept, op)
+        .expect_err("a Legacy-view cursor on an Accept account");
+    let mut historical = b"imapsearch3:".to_vec();
+    cursor_field(&mut historical, &binding);
+    // Exactly what the build before views wrote: an `imap2` position.
+    cursor_field(&mut historical, b"imapsearch1:imap2:5:INBOX:7:9");
+    decode_bound_position(&historical, &binding, WireView::Legacy, op)
+        .expect_err("a cursor written before views were recorded");
 }
 
 #[test]
@@ -786,7 +829,13 @@ fn search_continuations_bind_filter_provider_query_and_surface_but_not_limit() {
     let mut request = SearchRequest::filter(SearchFilter::Subject("quarterly".into()));
     request.provider_query = Some("UNSEEN".into());
     request.limit = Some(1);
-    let mut pager = SearchPager::new(&request, None, AccountOperation::SearchMessages).unwrap();
+    let mut pager = SearchPager::new(
+        &request,
+        None,
+        crate::account::envelope::WireView::Legacy,
+        AccountOperation::SearchMessages,
+    )
+    .unwrap();
     pager
         .accept(
             &folder,
@@ -798,20 +847,27 @@ fn search_continuations_bind_filter_provider_query_and_surface_but_not_limit() {
     request.page_cursor = pager.finish().next_cursor;
     assert!(request.page_cursor.is_some());
     request.limit = Some(20);
-    assert!(SearchPager::<u32>::new(&request, None, AccountOperation::SearchMessages).is_ok());
+    assert!(
+        SearchPager::<u32>::new(&request, None, LEGACY, AccountOperation::SearchMessages).is_ok()
+    );
     let mut changed = request.clone();
     changed.filter = Some(SearchFilter::Subject("annual".into()));
-    assert!(SearchPager::<u32>::new(&changed, None, AccountOperation::SearchMessages).is_err());
+    assert!(
+        SearchPager::<u32>::new(&changed, None, LEGACY, AccountOperation::SearchMessages).is_err()
+    );
     changed = request.clone();
     changed.provider_query = Some("SEEN".into());
-    assert!(SearchPager::<u32>::new(&changed, None, AccountOperation::SearchMessages).is_err());
-    assert!(SearchPager::<u32>::new(&request, None, AccountOperation::Search).is_err());
+    assert!(
+        SearchPager::<u32>::new(&changed, None, LEGACY, AccountOperation::SearchMessages).is_err()
+    );
+    assert!(SearchPager::<u32>::new(&request, None, LEGACY, AccountOperation::Search).is_err());
 }
 
 #[test]
 fn recipient_search_refuses_cursors_from_the_to_only_compiler() {
     let position = SearchPosition {
         folder: MailboxName::new("INBOX").unwrap(),
+        view: LEGACY,
         uidvalidity: crate::types::UidValidity::new(7).unwrap(),
         held: None,
         key: crate::types::Uid::new(9).unwrap(),
@@ -825,7 +881,7 @@ fn recipient_search_refuses_cursors_from_the_to_only_compiler() {
     request.page_cursor =
         Some(encode_bound_position(&position, old_binding.as_bytes(), &[]).into());
 
-    let error = SearchPager::<u32>::new(&request, None, op)
+    let error = SearchPager::<u32>::new(&request, None, LEGACY, op)
         .err()
         .expect("recipient searches must restart after the compiler changes");
     assert!(matches!(
@@ -841,13 +897,14 @@ fn recipient_search_refuses_cursors_from_the_to_only_compiler() {
 fn unbound_search_positions_are_refused_cleanly() {
     let position = SearchPosition {
         folder: MailboxName::new("INBOX").unwrap(),
+        view: LEGACY,
         uidvalidity: crate::types::UidValidity::new(7).unwrap(),
         held: None,
         key: crate::types::Uid::new(9).unwrap(),
     };
     let mut request = SearchRequest::default();
     request.page_cursor = Some(position.encode().into());
-    let error = SearchPager::<u32>::new(&request, None, AccountOperation::SearchMessages)
+    let error = SearchPager::<u32>::new(&request, None, LEGACY, AccountOperation::SearchMessages)
         .err()
         .expect("an unbound cursor must restart");
     assert!(matches!(
@@ -881,6 +938,7 @@ fn search_quarantines_folder_failures_without_claiming_a_complete_total() {
         let mut pager = SearchPager::new(
             &SearchRequest::default(),
             None,
+            crate::account::envelope::WireView::Legacy,
             AccountOperation::SearchMessages,
         )
         .unwrap();
@@ -921,6 +979,7 @@ fn search_does_not_quarantine_account_or_query_failures() {
         let mut pager = SearchPager::<u32>::new(
             &SearchRequest::default(),
             None,
+            LEGACY,
             AccountOperation::SearchMessages,
         )
         .unwrap();
@@ -954,7 +1013,8 @@ fn discovery_gaps_join_folder_failures_once_and_respect_mail_restrictions() {
         },
     ];
     for op in [AccountOperation::Search, AccountOperation::SearchMessages] {
-        let mut pager = SearchPager::<u32>::new(&SearchRequest::default(), None, op).unwrap();
+        let mut pager =
+            SearchPager::<u32>::new(&SearchRequest::default(), None, LEGACY, op).unwrap();
         pager.include_discovery_skips(&skips, None);
         pager.include_discovery_skips(&skips, None);
         pager
@@ -965,7 +1025,7 @@ fn discovery_gaps_join_folder_failures_once_and_respect_mail_restrictions() {
         assert_eq!(page.estimated_total, None);
         let inbox = MailboxName::new("INBOX").unwrap();
         let mut pager =
-            SearchPager::<u32>::new(&SearchRequest::default(), Some(&inbox), op).unwrap();
+            SearchPager::<u32>::new(&SearchRequest::default(), Some(&inbox), LEGACY, op).unwrap();
         pager.include_discovery_skips(&skips, Some(&inbox));
         assert!(pager.finish().skipped_scopes.is_empty());
     }
@@ -1003,7 +1063,13 @@ fn runtime_search_skips_survive_every_continuation_and_deduplicate_discovery() {
             let skip = restored_runtime_skip(&folder, kind, op);
             let mut request = SearchRequest::default();
             request.limit = Some(1);
-            let mut pager = SearchPager::new(&request, None, op).unwrap();
+            let mut pager = SearchPager::new(
+                &request,
+                None,
+                crate::account::envelope::WireView::Legacy,
+                op,
+            )
+            .unwrap();
             pager
                 .skip_or_fail(&folder, skip.error.clone(), SearchPhase::Execution)
                 .unwrap();
@@ -1015,7 +1081,13 @@ fn runtime_search_skips_survive_every_continuation_and_deduplicate_discovery() {
             for expected in [2, 3] {
                 request.page_cursor = page.next_cursor.take();
                 assert!(request.page_cursor.is_some());
-                let mut pager = SearchPager::new(&request, None, op).unwrap();
+                let mut pager = SearchPager::new(
+                    &request,
+                    None,
+                    crate::account::envelope::WireView::Legacy,
+                    op,
+                )
+                .unwrap();
                 // The quarantine lies before the resumed folder and will never
                 // be visited again. Cursor state alone must disclose the gap.
                 assert_eq!(

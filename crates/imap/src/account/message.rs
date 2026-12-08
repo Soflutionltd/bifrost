@@ -105,7 +105,14 @@ async fn hydrate_decoded(
                 .map_err(preflight)?;
             let uidvalidity = selected_uidvalidity(&selected.mailbox).map_err(preflight)?;
             let operand = pim_operand(
-                valid_uids(ids, held, &selected.mailbox, uidvalidity, op)?,
+                valid_uids(
+                    ids,
+                    held,
+                    account.wire_view(),
+                    &selected.mailbox,
+                    uidvalidity,
+                    op,
+                )?,
                 op,
             )?;
             let Some(uid_set) = operand.uid_set() else {
@@ -152,9 +159,15 @@ async fn hydrate_decoded(
             // Opening shared mail must preserve the mailbox view inventory
             // assigned it, including its discovered owner annotation.
             for fetch in merged.rows.into_values() {
-                let mut message =
-                    fetch_to_message_in(&folder, held, uidvalidity, fetch, projection)
-                        .map_err(err)?;
+                let mut message = fetch_to_message_in(
+                    &folder,
+                    held,
+                    account.wire_view(),
+                    uidvalidity,
+                    fetch,
+                    projection,
+                )
+                .map_err(err)?;
                 if let Some(owner) = &shared_owner {
                     message
                         .memberships
@@ -171,13 +184,14 @@ async fn hydrate_decoded(
 fn valid_uids(
     ids: Vec<DecodedObjectId>,
     held: Option<super::envelope::HeldGeneration>,
+    view: super::envelope::WireView,
     selected: &crate::types::SelectedMailbox,
     uidvalidity: crate::types::UidValidity,
     op: AccountOperation,
 ) -> Result<Vec<u32>, AccountError> {
     let mut uids = Vec::new();
     for id in ids {
-        if !super::admits(held, selected, uidvalidity, &id) {
+        if !super::admits(held, view, selected, uidvalidity, &id) {
             // This is the hydration read guard. Writes use the shared
             // mutation engine's per-target stale-epoch classification.
             return Err(super::error::uidvalidity_changed_error(op, &id.folder));
@@ -219,12 +233,20 @@ fn fetch_to_message(
     fetch: crate::types::FetchResponse,
     projection: HydrationProjection,
 ) -> Result<Message, crate::Error> {
-    fetch_to_message_in(folder, None, uidvalidity, fetch, projection)
+    fetch_to_message_in(
+        folder,
+        None,
+        super::envelope::WireView::Legacy,
+        uidvalidity,
+        fetch,
+        projection,
+    )
 }
 
 fn fetch_to_message_in(
     folder: &MailboxName,
     held: Option<super::envelope::HeldGeneration>,
+    view: super::envelope::WireView,
     uidvalidity: crate::types::UidValidity,
     mut fetch: crate::types::FetchResponse,
     projection: HydrationProjection,
@@ -278,7 +300,7 @@ fn fetch_to_message_in(
         Importance::Normal
     };
     Ok(Message {
-        id: super::envelope::mint_object_id(folder, held, uidvalidity, uid),
+        id: super::envelope::mint_object_id(folder, held, view, uidvalidity, uid),
         thread_id: super::envelope::encode_server_thread_id(
             fetch.thread_id.as_deref(),
             fetch.gmail_thread_id,

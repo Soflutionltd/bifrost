@@ -23,7 +23,12 @@ pub(crate) fn search(
             .pim_methods
             .gate(AccountOperation::Search, Protocol::Imap)?;
         let plan = search_plan(&account.dav_scopes, &request, AccountOperation::Search)?;
-        let mut pager = SearchPager::new(&request, plan.folder.as_ref(), AccountOperation::Search)?;
+        let mut pager = SearchPager::new(
+            &request,
+            plan.folder.as_ref(),
+            account.wire_view(),
+            AccountOperation::Search,
+        )?;
         if let Some(page) = pager.declined() {
             return Ok(page);
         }
@@ -116,6 +121,7 @@ pub(crate) fn search(
                     encode_thread_id_in(
                         &folder,
                         epoch.held,
+                        epoch.view,
                         uidvalidity,
                         &super::UidSet::from_numbers(uids),
                     )
@@ -148,6 +154,7 @@ pub(crate) fn search_messages(
         let mut pager = SearchPager::new(
             &request,
             plan.folder.as_ref(),
+            account.wire_view(),
             AccountOperation::SearchMessages,
         )?;
         if let Some(page) = pager.declined() {
@@ -203,6 +210,7 @@ pub(crate) fn search_messages(
                     super::envelope::mint_object_id(
                         &folder,
                         epoch.held,
+                        epoch.view,
                         epoch.uidvalidity,
                         crate::types::Uid::new(uid).expect("wire UID is nonzero"),
                     )
@@ -225,15 +233,21 @@ pub(crate) fn search_messages(
 #[derive(Debug, Clone, Copy)]
 struct FolderEpoch {
     held: Option<super::envelope::HeldGeneration>,
+    /// The account's message view, which every wire id the folder's results
+    /// carry names.
+    view: super::envelope::WireView,
     uidvalidity: crate::types::UidValidity,
     not_sticky: bool,
 }
 
-/// An ordinary, sticky selection at `uidvalidity`.
+/// An ordinary, sticky selection at `uidvalidity` in the Legacy view scripted
+/// tests negotiate.
+#[cfg(test)]
 impl From<crate::types::UidValidity> for FolderEpoch {
     fn from(uidvalidity: crate::types::UidValidity) -> Self {
         Self {
             held: None,
+            view: super::envelope::WireView::Legacy,
             uidvalidity,
             not_sticky: false,
         }
@@ -284,6 +298,7 @@ async fn open_for_search(
     let uidvalidity = selected_uidvalidity(&opened.selected.mailbox)?;
     let epoch = FolderEpoch {
         held: opened.minting_generation(),
+        view: account.wire_view(),
         uidvalidity,
         not_sticky: opened.selected.mailbox.uid_not_sticky,
     };
@@ -830,17 +845,19 @@ fn sorted_search_folders(registry: &super::folder_registry::FolderRegistry) -> V
 }
 
 /// Prefix of the search page cursor. The payload after it is the canonical
-/// object id of the walk position (`imap2`, or `imap3` in a retained
+/// object id of the walk position (`imap4`, or `imap3` in a retained
 /// selection), so the folder rides in the same length-prefixed wire-identity
 /// encoding object ids use.
 const SEARCH_CURSOR_PREFIX: &str = "imapsearch1:";
 
 /// Where a search walk stands: the folder, the selection its UIDs belong to,
 /// and the key UID of the last item handed back (the message UID, or a
-/// thread's lowest member UID).
+/// thread's lowest member UID). `view` is the message view of the whole walk
+/// (`envelope::WireView`); it rides once per cursor, not per position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SearchPosition {
     folder: MailboxName,
+    view: super::envelope::WireView,
     uidvalidity: crate::types::UidValidity,
     held: Option<super::envelope::HeldGeneration>,
     key: crate::types::Uid,
@@ -848,21 +865,35 @@ struct SearchPosition {
 
 impl SearchPosition {
     fn encode(&self) -> Vec<u8> {
-        let id =
-            super::envelope::mint_object_id(&self.folder, self.held, self.uidvalidity, self.key);
+        let id = super::envelope::mint_object_id(
+            &self.folder,
+            self.held,
+            self.view,
+            self.uidvalidity,
+            self.key,
+        );
         format!("{SEARCH_CURSOR_PREFIX}{}", id.0).into_bytes()
     }
 
-    fn decode(bytes: &[u8], op: AccountOperation) -> Result<Self, AccountError> {
+    fn decode(
+        bytes: &[u8],
+        view: super::envelope::WireView,
+        op: AccountOperation,
+    ) -> Result<Self, AccountError> {
         let invalid = || search_page_cursor_error(op, "invalid IMAP page cursor");
         let payload = std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| text.strip_prefix(SEARCH_CURSOR_PREFIX))
-            .filter(|payload| payload.starts_with("imap2:") || payload.starts_with("imap3:"))
+            .filter(|payload| payload.starts_with("imap4:") || payload.starts_with("imap3:"))
             .ok_or_else(invalid)?;
         let decoded = decode_object_id(&ObjectId(payload.to_owned()), op).map_err(|_| invalid())?;
+        // A wire position names the cursor's own view; any other is corrupt.
+        if decoded.held.is_none() && decoded.view != Some(view) {
+            return Err(invalid());
+        }
         Ok(Self {
             folder: decoded.folder.clone(),
+            view,
             uidvalidity: decoded.uidvalidity,
             held: decoded.held,
             key: decoded.uid,
@@ -895,8 +926,9 @@ fn encode_bound_position(
     binding: &[u8],
     skips: &[(MailboxName, u8)],
 ) -> Vec<u8> {
-    let mut bytes = b"imapsearch3:".to_vec();
+    let mut bytes = b"imapsearch4:".to_vec();
     cursor_field(&mut bytes, binding);
+    cursor_field(&mut bytes, &[position.view.code()]);
     cursor_field(&mut bytes, &position.encode());
     for (folder, kind) in skips {
         let mut identity = position.clone();
@@ -907,21 +939,42 @@ fn encode_bound_position(
     bytes
 }
 
+/// Decode a continuation for an account in `view`. The cursor certifies a
+/// prefix of the whole walk, every folder before its position included, so a
+/// cursor of another view (or one written before views were recorded, the
+/// `imapsearch3` form) is voided as a whole before any floor is applied, even
+/// when its boundary folder has gone: those folders were searched in a message
+/// set this session may not show (`envelope::WireView`).
 fn decode_bound_position(
     bytes: &[u8],
     binding: &[u8],
+    view: super::envelope::WireView,
     op: AccountOperation,
 ) -> Result<(SearchPosition, Vec<(MailboxName, u8)>), AccountError> {
     let invalid = || search_page_cursor_error(op, "IMAP page cursor does not match this search");
-    let mut rest = bytes.strip_prefix(b"imapsearch3:").ok_or_else(invalid)?;
+    let mut rest = bytes.strip_prefix(b"imapsearch4:").ok_or_else(invalid)?;
     if take_cursor_field(&mut rest) != Some(binding) {
         return Err(invalid());
     }
-    let position = SearchPosition::decode(take_cursor_field(&mut rest).ok_or_else(invalid)?, op)?;
+    let cursor_view = take_cursor_field(&mut rest)
+        .and_then(|field| match field {
+            [code] => super::envelope::WireView::from_code(*code),
+            _ => None,
+        })
+        .ok_or_else(invalid)?;
+    if cursor_view != view {
+        return Err(search_page_cursor_error(
+            op,
+            "IMAP page cursor was minted in another message view; restart the search",
+        ));
+    }
+    let position =
+        SearchPosition::decode(take_cursor_field(&mut rest).ok_or_else(invalid)?, view, op)?;
     let mut skips = Vec::new();
     while !rest.is_empty() {
         let folder =
-            SearchPosition::decode(take_cursor_field(&mut rest).ok_or_else(invalid)?, op)?.folder;
+            SearchPosition::decode(take_cursor_field(&mut rest).ok_or_else(invalid)?, view, op)?
+                .folder;
         let kind = *rest
             .first()
             .filter(|kind| **kind <= 3)
@@ -1020,6 +1073,7 @@ impl<T> SearchPager<T> {
     fn new(
         request: &SearchRequest,
         restriction: Option<&MailboxName>,
+        view: super::envelope::WireView,
         op: AccountOperation,
     ) -> Result<Self, AccountError> {
         // Enterprise users expect changing a query to start a new walk, never
@@ -1036,7 +1090,7 @@ impl<T> SearchPager<T> {
         let continuation = request
             .page_cursor
             .as_deref()
-            .map(|bytes| decode_bound_position(bytes, &binding, op))
+            .map(|bytes| decode_bound_position(bytes, &binding, view, op))
             .transpose()?;
         let (resume, runtime_skips) = continuation.map_or_else(
             || (None, Vec::new()),
@@ -1157,6 +1211,7 @@ impl<T> SearchPager<T> {
                     }
                     None => {
                         resume.held.is_none()
+                            && resume.view == epoch.view
                             && super::admits_earlier_handle(
                                 epoch.not_sticky,
                                 epoch.uidvalidity,
@@ -1194,6 +1249,7 @@ impl<T> SearchPager<T> {
             }
             let position = SearchPosition {
                 folder: folder.clone(),
+                view: epoch.view,
                 uidvalidity: epoch.uidvalidity,
                 held: epoch.held,
                 key: crate::types::Uid::new(key)

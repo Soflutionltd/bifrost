@@ -99,6 +99,7 @@ fn locally_malformed_message_errors_carry_the_calling_operation() {
             crate::types::Uid::new(5).expect("valid protocol test value"),
         )],
         None,
+        crate::account::envelope::WireView::Legacy,
         &crate::types::SelectedMailbox::default(),
         crate::types::UidValidity::new(3).expect("valid protocol test value"),
         AccountOperation::BulkDestroy,
@@ -113,6 +114,7 @@ fn locally_malformed_message_errors_carry_the_calling_operation() {
             crate::types::Uid::new(5).expect("valid protocol test value"),
         )],
         None,
+        crate::account::envelope::WireView::Legacy,
         &crate::types::SelectedMailbox {
             uid_not_sticky: true,
             ..Default::default()
@@ -122,6 +124,50 @@ fn locally_malformed_message_errors_carry_the_calling_operation() {
     )
     .expect_err("an equal epoch on a UIDNOTSTICKY selection is refused");
     assert_eq!(err.operation(), Some(AccountOperation::HydrateMessage));
+
+    // An equal epoch in another message view, or a historical id of unknown
+    // view, is refused like a changed one; the same id in its own view reads.
+    let legacy = DecodedObjectId::canonical(
+        MailboxName::new("INBOX").expect("valid mailbox"),
+        crate::types::UidValidity::new(3).expect("nonzero epoch"),
+        crate::types::Uid::new(5).expect("valid protocol test value"),
+    );
+    let historical = crate::account::decode_object_id(
+        &bifrost_types::ObjectId("imap2:5:INBOX:3:5".into()),
+        AccountOperation::HydrateMessage,
+    )
+    .expect("a historical spelling decodes");
+    let selected = crate::types::SelectedMailbox::default();
+    let live = crate::types::UidValidity::new(3).expect("valid protocol test value");
+    for (id, view) in [
+        (legacy.clone(), crate::account::envelope::WireView::Accept),
+        (
+            historical.clone(),
+            crate::account::envelope::WireView::Legacy,
+        ),
+    ] {
+        valid_uids(
+            vec![id],
+            None,
+            view,
+            &selected,
+            live,
+            AccountOperation::HydrateMessage,
+        )
+        .expect_err("another view is refused");
+    }
+    assert_eq!(
+        valid_uids(
+            vec![legacy],
+            None,
+            crate::account::envelope::WireView::Legacy,
+            &selected,
+            live,
+            AccountOperation::HydrateMessage,
+        )
+        .expect("its own view reads"),
+        vec![5]
+    );
 }
 
 #[test]

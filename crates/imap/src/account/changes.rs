@@ -12,9 +12,10 @@ use crate::types::{FetchAttr, MailboxName, SelectedMailbox, UidSetExpr};
 
 use super::envelope::UidBaseline;
 
+use super::envelope::{WireView, decode_viewed_cursor, encode_cursor_in, wire_object_id};
 use super::{
     BATCH_ITEMS, FolderCursor, ImapAccount, ScopeHandler, UidSet, batch, decode_cursor,
-    encode_cursor, encode_object_id, folder_scope, membership_scope, route_scope, terminated_event,
+    folder_scope, membership_scope, route_scope, terminated_event,
 };
 
 // Admission and advertised cost must agree before any connection is acquired.
@@ -98,11 +99,26 @@ pub(super) fn defer_changes(account: &ImapAccount, cursor: &ChangeCursor) -> boo
         Ok(ScopeHandler::Delegate(sub)) => sub.defer_changes(cursor),
         Ok(ScopeHandler::Folder(folder)) => account.folders.get(&folder).is_some_and(|entry| {
             account.retained.current(&folder, Some(&entry)).is_none()
-                && decode_cursor(cursor).is_ok()
+                // A cursor of another view restarts at once rather than
+                // waiting behind retained capacity it will never use.
+                && decode_viewed_cursor(cursor)
+                    .is_ok_and(|(view, decoded)| in_account_view(account, view, &decoded))
                 && account.retained.defer_capacity(&entry)
         }),
         Err(_) => false,
     }
+}
+
+/// Whether a decoded cursor may be advanced by this account: a Held cursor is
+/// judged by its selection generation later; a wire-epoch cursor only in the
+/// view it was minted in (`envelope::WireView`). A historical cursor of
+/// unknown view never is.
+pub(super) fn in_account_view(
+    account: &ImapAccount,
+    view: Option<super::envelope::WireView>,
+    cursor: &FolderCursor,
+) -> bool {
+    cursor.held_generation().is_some() || view == Some(account.wire_view())
 }
 
 pub(super) fn defer_establishment(account: &ImapAccount, scope: &CursorScope) -> bool {
@@ -276,7 +292,17 @@ async fn run_changes(
     tx: tokio::sync::mpsc::Sender<SyncEvent<Change>>,
 ) -> Result<(), ChangeError> {
     let folder = folder.into_mailbox();
-    let cursor = decode_cursor(&change_cursor)?;
+    let (view, cursor) = decode_viewed_cursor(&change_cursor)?;
+    // A wire-epoch cursor of another message view (or of the unknown view of
+    // a cursor written before views were recorded) holds a baseline of a
+    // message set this session may not show: diffing against it would read
+    // the other view's messages as removed, or keep a surrogate the RFC 6855
+    // Section 7 cache discard owes the user. The folder restarts before any
+    // command, and its fresh walk announces the new view's generation, which
+    // retires every id of the old one.
+    if !in_account_view(&account, view, &cursor) {
+        return Err(not_sticky_restart(&folder));
+    }
     let plan = ChangePlan::for_cursor(&cursor, account.qresync_enabled());
     // A wire-epoch cursor on a folder that is now retained was minted by an
     // ordinary selection the retained one has replaced: advancing it there
@@ -415,6 +441,7 @@ async fn run_qresync_walk(
     tx: tokio::sync::mpsc::Sender<SyncEvent<Change>>,
 ) -> Result<(), ChangeError> {
     let folder = walk.name.clone();
+    let view = account.wire_view();
     // The caller must extract Complete before dispatch; legacy baselines never
     // reach this path. Enterprise users need re-inventory, not missed removals.
     let cursor = FolderCursor::QResync {
@@ -560,7 +587,7 @@ async fn run_qresync_walk(
         let removed = live_uids.remove_range(range);
         for uid in removed.iter() {
             if removed_seen.insert(uid) {
-                changes.push(removed_change(&folder, uidvalidity, uid));
+                changes.push(removed_change(&folder, view, uidvalidity, uid));
             }
             if changes.len() >= BATCH_ITEMS {
                 flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
@@ -573,6 +600,7 @@ async fn run_qresync_walk(
         }
         record_fetch_change(
             &folder,
+            view,
             uidvalidity,
             fetch.uid,
             &mut live_uids,
@@ -592,12 +620,12 @@ async fn run_qresync_walk(
         let current = UidSet::from_numbers(search_all(&account, conn.connection()).await?);
         let diff = live_uids.diff(&current);
         for uid in diff.added {
-            changes.push(added_change(&folder, uidvalidity, uid));
+            changes.push(added_change(&folder, view, uidvalidity, uid));
             flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
         }
         for uid in diff.removed {
             walk.clear_modseqs(uidvalidity, &[uid]);
-            changes.push(removed_change(&folder, uidvalidity, uid));
+            changes.push(removed_change(&folder, view, uidvalidity, uid));
             flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
         }
         current
@@ -615,6 +643,7 @@ async fn run_qresync_walk(
     let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
     finish_changes(
         walk,
+        view,
         next,
         changes,
         tx,
@@ -780,6 +809,7 @@ async fn run_condstore_from_selected(
     flag_checks: super::wakes::FlagChecks,
 ) -> Result<(), ChangeError> {
     let folder = walk.name.clone();
+    let view = account.wire_view();
     let SelectedBaseline {
         uidvalidity,
         modseq,
@@ -827,7 +857,7 @@ async fn run_condstore_from_selected(
                     // and `Updated` carries no data a second copy could add.
                     // Every row still records its MODSEQ above.
                     if known_uids.contains(uid) && updated.insert(uid) {
-                        changes.push(updated_change(&folder, uidvalidity, uid));
+                        changes.push(updated_change(&folder, view, uidvalidity, uid));
                         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
                     }
                 }
@@ -839,12 +869,12 @@ async fn run_condstore_from_selected(
         warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
     let diff = known_uids.diff(&live_set);
     for uid in diff.added {
-        changes.push(added_change(&folder, uidvalidity, uid));
+        changes.push(added_change(&folder, view, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
     }
     for uid in diff.removed {
         walk.clear_modseqs(uidvalidity, &[uid]);
-        changes.push(removed_change(&folder, uidvalidity, uid));
+        changes.push(removed_change(&folder, view, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
     }
     let covered = covered_checks(&flag_checks, &updated, &live_set);
@@ -855,6 +885,7 @@ async fn run_condstore_from_selected(
     let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
     finish_changes(
         walk,
+        view,
         next,
         changes,
         tx,
@@ -886,6 +917,7 @@ async fn run_basic_walk(
     tx: tokio::sync::mpsc::Sender<SyncEvent<Change>>,
 ) -> Result<(), ChangeError> {
     let folder = walk.name.clone();
+    let view = account.wire_view();
     let known_uids = cursor.known_uids().clone();
     let cursor_uidnext = match cursor {
         FolderCursor::Basic { uidnext, .. } => uidnext,
@@ -931,6 +963,7 @@ async fn run_basic_walk(
     let mut announced = BTreeSet::new();
     for change in basic_select_row_changes(
         &walk,
+        view,
         uidvalidity,
         &selected.mailbox,
         &known_uids,
@@ -942,6 +975,7 @@ async fn run_basic_walk(
     }
     for change in flag_check_changes(
         &folder,
+        view,
         uidvalidity,
         &flag_checks,
         &known_uids,
@@ -954,18 +988,18 @@ async fn run_basic_walk(
     if matches!(cursor, FolderCursor::BasicRebase { .. }) {
         for uid in known_uids.iter() {
             if live_set.contains(uid) && announced.insert(uid) {
-                changes.push(updated_change(&folder, uidvalidity, uid));
+                changes.push(updated_change(&folder, view, uidvalidity, uid));
                 flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
             }
         }
     }
     for uid in diff.added {
-        changes.push(added_change(&folder, uidvalidity, uid));
+        changes.push(added_change(&folder, view, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
     }
     for uid in diff.removed {
         walk.clear_modseqs(uidvalidity, &[uid]);
-        changes.push(removed_change(&folder, uidvalidity, uid));
+        changes.push(removed_change(&folder, view, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
     }
     let next = FolderCursor::Basic {
@@ -976,6 +1010,7 @@ async fn run_basic_walk(
     let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
     finish_changes(
         walk,
+        view,
         next,
         changes,
         tx,
@@ -995,6 +1030,7 @@ async fn run_basic_walk(
 /// `Added` by the diff) is no contradiction and never invalidates the cursor.
 fn flag_check_changes(
     folder: &MailboxName,
+    view: WireView,
     uidvalidity: crate::types::UidValidity,
     checks: &super::wakes::FlagChecks,
     known_uids: &UidSet,
@@ -1007,7 +1043,7 @@ fn flag_check_changes(
         .copied()
         .filter(|uid| known_uids.contains(*uid) && live_uids.contains(*uid))
         .filter(|uid| announced.insert(*uid))
-        .map(|uid| updated_change(folder, uidvalidity, uid))
+        .map(|uid| updated_change(folder, view, uidvalidity, uid))
         .collect()
 }
 
@@ -1036,6 +1072,7 @@ async fn run_basic_from_selected(
         before_select,
     } = selection;
     let folder = walk.name.clone();
+    let view = account.wire_view();
     let uidvalidity = selected_uidvalidity(&selected)?;
     let live = search_all(&account, conn.connection()).await?;
     let live_set = UidSet::from_numbers(live);
@@ -1046,6 +1083,7 @@ async fn run_basic_from_selected(
     let mut announced = BTreeSet::new();
     for change in basic_select_row_changes(
         &walk,
+        view,
         uidvalidity,
         &selected,
         &known_uids,
@@ -1057,6 +1095,7 @@ async fn run_basic_from_selected(
     }
     for change in flag_check_changes(
         &folder,
+        view,
         uidvalidity,
         &flag_checks,
         &known_uids,
@@ -1067,12 +1106,12 @@ async fn run_basic_from_selected(
         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
     }
     for uid in diff.added {
-        changes.push(added_change(&folder, uidvalidity, uid));
+        changes.push(added_change(&folder, view, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
     }
     for uid in diff.removed {
         walk.clear_modseqs(uidvalidity, &[uid]);
-        changes.push(removed_change(&folder, uidvalidity, uid));
+        changes.push(removed_change(&folder, view, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
     }
     let next = FolderCursor::Basic {
@@ -1083,6 +1122,7 @@ async fn run_basic_from_selected(
     let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
     finish_changes(
         walk,
+        view,
         next,
         changes,
         tx,
@@ -1111,14 +1151,16 @@ async fn search_all(
 /// selection path has no sticky UIDVALIDITY baseline to certify.
 async fn finish_changes(
     walk: super::FolderWalk,
+    view: WireView,
     cursor: FolderCursor,
     changes: Vec<Change>,
     tx: tokio::sync::mpsc::Sender<SyncEvent<Change>>,
     bytes_in: u64,
     covered_through: Option<Instant>,
 ) -> Result<(), ChangeError> {
-    let checkpoint = Some(Checkpoint::Change(encode_cursor(
+    let checkpoint = Some(Checkpoint::Change(encode_cursor_in(
         folder_scope(&walk.name),
+        Some(view),
         &cursor,
     )));
     if !changes.is_empty() {
@@ -1190,8 +1232,10 @@ async fn flush_page(
 /// coherent sequence for the consumer - the object left and came back - and the
 /// alternative would be rewriting history a page after it was published, which
 /// the stream has no mechanism for and no right to do. Accepted, not open.
+#[allow(clippy::too_many_arguments)]
 fn record_fetch_change(
     folder: &MailboxName,
+    view: WireView,
     uidvalidity: crate::types::UidValidity,
     uid: Option<u32>,
     live_uids: &mut UidSet,
@@ -1207,30 +1251,32 @@ fn record_fetch_change(
     }
     if removed_seen.remove(&uid) {
         let removed_was_buffered =
-            remove_buffered_removed_change(folder, uidvalidity, uid, changes);
+            remove_buffered_removed_change(folder, view, uidvalidity, uid, changes);
         live_uids.insert(uid);
         if removed_was_buffered {
-            changes.push(updated_change(folder, uidvalidity, uid));
+            changes.push(updated_change(folder, view, uidvalidity, uid));
         } else {
-            changes.push(added_change(folder, uidvalidity, uid));
+            changes.push(added_change(folder, view, uidvalidity, uid));
         }
         return;
     }
     if live_uids.insert(uid) {
-        changes.push(added_change(folder, uidvalidity, uid));
+        changes.push(added_change(folder, view, uidvalidity, uid));
     } else {
-        changes.push(updated_change(folder, uidvalidity, uid));
+        changes.push(updated_change(folder, view, uidvalidity, uid));
     }
 }
 
 fn remove_buffered_removed_change(
     folder: &MailboxName,
+    view: WireView,
     uidvalidity: crate::types::UidValidity,
     uid: u32,
     changes: &mut Vec<Change>,
 ) -> bool {
-    let id = encode_object_id(
+    let id = wire_object_id(
         folder,
+        view,
         uidvalidity,
         crate::types::Uid::new(uid).expect("wire UID is nonzero"),
     );
@@ -1250,10 +1296,16 @@ fn remove_buffered_removed_change(
     true
 }
 
-fn added_change(folder: &MailboxName, uidvalidity: crate::types::UidValidity, uid: u32) -> Change {
+fn added_change(
+    folder: &MailboxName,
+    view: WireView,
+    uidvalidity: crate::types::UidValidity,
+    uid: u32,
+) -> Change {
     Change::ScopeChange(ScopeChange {
-        id: encode_object_id(
+        id: wire_object_id(
             folder,
+            view,
             uidvalidity,
             crate::types::Uid::new(uid).expect("wire UID is nonzero"),
         ),
@@ -1264,12 +1316,14 @@ fn added_change(folder: &MailboxName, uidvalidity: crate::types::UidValidity, ui
 
 fn removed_change(
     folder: &MailboxName,
+    view: WireView,
     uidvalidity: crate::types::UidValidity,
     uid: u32,
 ) -> Change {
     Change::ScopeChange(ScopeChange {
-        id: encode_object_id(
+        id: wire_object_id(
             folder,
+            view,
             uidvalidity,
             crate::types::Uid::new(uid).expect("wire UID is nonzero"),
         ),
@@ -1280,12 +1334,14 @@ fn removed_change(
 
 fn updated_change(
     folder: &MailboxName,
+    view: WireView,
     uidvalidity: crate::types::UidValidity,
     uid: u32,
 ) -> Change {
     Change::ObjectChange(ObjectChange {
-        id: encode_object_id(
+        id: wire_object_id(
             folder,
+            view,
             uidvalidity,
             crate::types::Uid::new(uid).expect("wire UID is nonzero"),
         ),
@@ -1323,6 +1379,7 @@ fn updated_change(
 /// pass announces each UID once.
 fn basic_select_row_changes(
     walk: &super::FolderWalk,
+    view: WireView,
     uidvalidity: crate::types::UidValidity,
     selected: &SelectedMailbox,
     known_uids: &UidSet,
@@ -1335,7 +1392,7 @@ fn basic_select_row_changes(
     }
     Ok(updated
         .into_iter()
-        .map(|uid| updated_change(&walk.name, uidvalidity, uid))
+        .map(|uid| updated_change(&walk.name, view, uidvalidity, uid))
         .collect())
 }
 
@@ -1458,7 +1515,7 @@ async fn run_held(
     let conn = super::PooledConn::leased(&account.pool, lease);
     let connection = conn.connection();
     let mut previous_bytes_in = connection.bytes_in();
-    let held = Some(generation);
+    let held = generation;
     let live = UidSet::from_numbers(
         super::inventory::search_inventory_uids(connection, account.command_timeout()).await?,
     );
@@ -1553,7 +1610,9 @@ async fn run_held(
         undelivered: UidSet::from_numbers(next_undelivered),
     };
     let bytes_in = super::measured_bytes_in(connection, &mut previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in, None).await
+    // A Held cursor is written without a view; the account's is passed only
+    // because the encoder takes one.
+    finish_changes(walk, account.wire_view(), next, changes, tx, bytes_in, None).await
 }
 
 #[derive(Clone, Copy)]
@@ -1565,12 +1624,12 @@ enum HeldDelta {
 
 fn held_change(
     folder: &MailboxName,
-    held: Option<super::envelope::HeldGeneration>,
+    held: super::envelope::HeldGeneration,
     uidvalidity: crate::types::UidValidity,
     uid: u32,
     delta: HeldDelta,
 ) -> Change {
-    let id = super::envelope::mint_object_id(
+    let id = super::envelope::held_object_id(
         folder,
         held,
         uidvalidity,
@@ -1736,9 +1795,11 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let task = tokio::spawn(finish_changes(
             account.begin_walk(&folder),
+            WireView::Legacy,
             cursor,
             vec![added_change(
                 &folder,
+                WireView::Legacy,
                 crate::types::UidValidity::new(7).expect("valid protocol test value"),
                 1,
             )],
@@ -1781,7 +1842,7 @@ mod tests {
     ) {
         let removed = live_uids.remove_range(crate::types::UidRange::single(uid));
         if !removed.is_empty() && removed_seen.insert(uid) {
-            changes.push(removed_change(folder, uidvalidity, uid));
+            changes.push(removed_change(folder, WireView::Legacy, uidvalidity, uid));
         }
     }
 
@@ -1868,6 +1929,7 @@ mod tests {
 
         record_fetch_change(
             &folder,
+            WireView::Legacy,
             crate::types::UidValidity::new(99).expect("valid protocol test value"),
             Some(3),
             &mut live_uids,
@@ -1877,6 +1939,7 @@ mod tests {
         );
         record_fetch_change(
             &folder,
+            WireView::Legacy,
             crate::types::UidValidity::new(99).expect("valid protocol test value"),
             Some(3),
             &mut live_uids,
@@ -1902,6 +1965,7 @@ mod tests {
         );
         record_fetch_change(
             &folder,
+            WireView::Legacy,
             crate::types::UidValidity::new(99).expect("valid protocol test value"),
             Some(2),
             &mut live_uids,
@@ -2030,6 +2094,7 @@ mod tests {
 
         record_fetch_change(
             &folder,
+            WireView::Legacy,
             crate::types::UidValidity::new(99).expect("valid protocol test value"),
             Some(2),
             &mut live_uids,
@@ -2073,6 +2138,7 @@ mod tests {
         );
         record_fetch_change(
             &folder,
+            WireView::Legacy,
             crate::types::UidValidity::new(99).expect("valid protocol test value"),
             Some(2),
             &mut live_uids,
@@ -2100,6 +2166,7 @@ mod tests {
         let mut changes = Vec::new();
         record_fetch_change(
             &folder,
+            WireView::Legacy,
             crate::types::UidValidity::new(99).expect("valid protocol test value"),
             None,
             &mut live_uids,

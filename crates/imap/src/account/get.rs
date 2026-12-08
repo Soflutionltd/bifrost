@@ -304,9 +304,15 @@ async fn run_folder_get(
     let selection = plan.0;
     // `pending` is drained only now: a checkout or SELECT failure above
     // must leave every id in the caller's unresolved set.
-    let (valid, stale): (Vec<_>, Vec<_>) = pending
-        .drain(..)
-        .partition(|id| super::admits(held, &selected.mailbox, uidvalidity, id));
+    let (valid, stale): (Vec<_>, Vec<_>) = pending.drain(..).partition(|id| {
+        super::admits(
+            held,
+            account.wire_view(),
+            &selected.mailbox,
+            uidvalidity,
+            id,
+        )
+    });
     // One owner for "requested ids -> wire operand -> outcome attribution".
     // Typed identities all reach the operand; every target gets a permit.
     let target_batch = TargetBatch::new(valid);
@@ -395,6 +401,7 @@ async fn run_folder_get(
             let object = hydrate_planned(
                 folder,
                 held,
+                account.wire_view(),
                 uidvalidity,
                 fetch,
                 plan.1,
@@ -561,6 +568,7 @@ fn answer_as(mut object: HydratedObject, id: &bifrost_types::ObjectId) -> Hydrat
 fn hydrate_planned(
     folder: &MailboxName,
     held: Option<super::envelope::HeldGeneration>,
+    view: super::envelope::WireView,
     uidvalidity: crate::types::UidValidity,
     mut fetch: FetchResponse,
     kind: HydrationKind,
@@ -574,6 +582,7 @@ fn hydrate_planned(
     let id = super::envelope::mint_object_id(
         folder,
         held,
+        view,
         uidvalidity,
         crate::types::Uid::new(uid).expect("wire UID is nonzero"),
     );
@@ -604,6 +613,7 @@ fn hydrate_planned(
             HydratedObjectKind::Metadata(super::inventory::fetch_to_inventory_in(
                 folder,
                 held,
+                view,
                 uidvalidity,
                 fetch,
                 shared_owner,
@@ -630,7 +640,16 @@ fn fetch_to_hydrated(
     shared_owner: Option<&bifrost_types::PrincipalId>,
 ) -> Option<HydratedObject> {
     let (_, kind) = projection_plan(projection, false)?;
-    hydrate_planned(folder, None, uidvalidity, fetch, kind, shared_owner).ok()
+    hydrate_planned(
+        folder,
+        None,
+        super::envelope::WireView::Legacy,
+        uidvalidity,
+        fetch,
+        kind,
+        shared_owner,
+    )
+    .ok()
 }
 
 /// Fold a UID FETCH's collected responses into one response per REQUESTED
@@ -963,6 +982,7 @@ mod tests {
                 hydrate_planned(
                     &folder(),
                     None,
+                    crate::account::envelope::WireView::Legacy,
                     crate::types::UidValidity::new(9).expect("valid protocol test value"),
                     missing,
                     kind,
@@ -981,6 +1001,7 @@ mod tests {
                 hydrate_planned(
                     &folder(),
                     None,
+                    crate::account::envelope::WireView::Legacy,
                     crate::types::UidValidity::new(9).expect("valid protocol test value"),
                     empty,
                     kind,
@@ -1001,6 +1022,7 @@ mod tests {
             hydrate_planned(
                 &folder(),
                 None,
+                crate::account::envelope::WireView::Legacy,
                 crate::types::UidValidity::new(9).expect("valid protocol test value"),
                 fetch,
                 HydrationKind::Mime(BodySelection::Whole),

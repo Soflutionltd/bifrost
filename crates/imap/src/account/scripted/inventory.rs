@@ -3,8 +3,77 @@ use bifrost_types::{Account, InventoryEvent};
 use futures::StreamExt;
 
 /// The generation every script below selects INBOX under (`UIDVALIDITY 5`).
+/// An inventory position or rebaseline cursor of another message view (here
+/// the unknown view of state written before views were recorded) is refused
+/// with a scoped restart before any command: resuming or repairing it would
+/// keep the old view's ids under a same-generation repair, where a fresh walk
+/// announces the new view's generation and retires them. The position stays
+/// recognised as a position, so the engine keeps routing it as inventory.
+#[tokio::test]
+async fn positions_and_repairs_of_another_view_restart_without_wire_io() {
+    use crate::account::envelope::{
+        InventoryProgress, encode_cursor_in, encode_inventory_progress,
+    };
+    let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    drop(server);
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let scope = crate::account::folder_scope(&inbox());
+    let base = crate::account::FolderCursor::Condstore {
+        uidvalidity: nz(5),
+        modseq: crate::types::ModSeq::new(9).unwrap(),
+        known_uids: crate::account::UidSet::from_numbers([1]),
+    };
+    let restarts = |error: &bifrost_types::AccountError| {
+        matches!(
+            error.recovery(),
+            bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(_))
+        )
+    };
+    let position = encode_inventory_progress(
+        scope.clone(),
+        &InventoryProgress {
+            view: None,
+            base: base.clone(),
+            next_ceiling: 1,
+        },
+    );
+    assert!(account.is_inventory_cursor(&position));
+    let events = tokio::time::timeout(
+        Duration::from_secs(5),
+        account
+            .inventory_resume_stream(position)
+            .expect("still a position")
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("the refusal needs no wire");
+    assert!(
+        matches!(events.as_slice(), [InventoryEvent::Terminated(error)] if restarts(error)),
+        "{events:?}"
+    );
+    let repair = encode_cursor_in(scope, None, &base);
+    let error = account
+        .rebaseline_domain(&repair)
+        .expect_err("a cursor of unknown view is not repaired");
+    assert!(restarts(&error), "{error:?}");
+    let events = tokio::time::timeout(
+        Duration::from_secs(5),
+        account.rebaseline_stream(&repair).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("the refusal needs no wire");
+    assert!(
+        matches!(events.as_slice(), [InventoryEvent::Terminated(error)] if restarts(error)),
+        "{events:?}"
+    );
+}
+
+/// UIDVALIDITY 5 in the Legacy view scripted accounts negotiate: the 0xFE
+/// marker, the view code, then the UIDVALIDITY big-endian.
 fn epoch_five() -> bifrost_types::IdentityGeneration {
-    bifrost_types::IdentityGeneration(5u32.to_be_bytes().to_vec())
+    let mut bytes = vec![0xfe, 1];
+    bytes.extend_from_slice(&5u32.to_be_bytes());
+    bifrost_types::IdentityGeneration(bytes)
 }
 
 async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool, split: bool) {

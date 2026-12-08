@@ -8,8 +8,8 @@
 //! into a folder with an old INTERNALDATE has a fresh UID, so a UID
 //! watermark sees it where a date search does not.
 //!
-//! Identity: `(container, UIDVALIDITY, UID)` names a message only within
-//! one account on one server. Persisted state must be keyed by the
+//! Identity: `(container, message view, UIDVALIDITY, UID)` names a message
+//! only within one account on one server. Persisted state must be keyed by the
 //! consumer's account identity as well. A rename is a container identity
 //! change; UIDVALIDITY alone cannot establish continuity across one.
 
@@ -77,6 +77,13 @@ impl std::error::Error for InvalidImapRef {}
 /// it equals only refs from the same selection, and
 /// [`ImapPoller::fetch_raw`] redeems it there while the selection lives.
 /// [`ImapMessageRef::new`] builds wire-epoch refs only.
+///
+/// A wire-epoch ref also carries the message view it was observed in
+/// ([`ImapMessageView`](super::ImapMessageView)): a server may show sessions
+/// of different views different messages under one UIDVALIDITY (RFC 6855
+/// Section 7), so a ref of another view, or a historical `imap1` / `imap2`
+/// id of unknown view, is never redeemed; `fetch_raw` answers
+/// [`RawMessage::ViewChanged`] for it.
 #[derive(Debug, Clone)]
 pub struct ImapMessageRef {
     container: ContainerId,
@@ -118,23 +125,31 @@ impl ImapMessageRef {
     }
 
     /// Build a ref from a container id (as `containers_list` hands it out)
-    /// and a UID within one UIDVALIDITY.
+    /// and a UID observed in `view` within one UIDVALIDITY. `view` states
+    /// where the UID was observed (a [`FolderObservation`]'s `view`); it is
+    /// provenance, never the poller's current view attached to a saved UID.
     ///
     /// # Errors
     ///
     /// [`InvalidImapRef`] when `container` is not an IMAP folder identity.
     pub fn new(
         container: &ContainerId,
+        view: super::ImapMessageView,
         uid_validity: UidValidity,
         uid: Uid,
     ) -> Result<Self, InvalidImapRef> {
         let folder = MailboxName::from_account_id(&container.0).map_err(|_| InvalidImapRef {
             value: container.0.clone(),
         })?;
-        Ok(Self::from_parts(&folder, uid_validity, uid))
+        Ok(Self::from_parts(&folder, view, uid_validity, uid))
     }
 
-    fn from_parts(folder: &MailboxName, uid_validity: UidValidity, uid: Uid) -> Self {
+    fn from_parts(
+        folder: &MailboxName,
+        view: super::ImapMessageView,
+        uid_validity: UidValidity,
+        uid: Uid,
+    ) -> Self {
         Self {
             container: ContainerId(folder.account_id()),
             message: MessageRef {
@@ -142,8 +157,16 @@ impl ImapMessageRef {
                 uidvalidity: uid_validity,
                 uid,
                 held: None,
+                view: Some(view),
             },
         }
+    }
+
+    /// The message view a wire-epoch ref was observed in; `None` for a ref
+    /// of a retained selection and for a historical id of unknown view.
+    #[must_use]
+    pub fn view(&self) -> Option<super::ImapMessageView> {
+        self.message.view
     }
 
     /// The folder, in the canonical spelling `containers_list` uses.
@@ -187,6 +210,9 @@ impl ImapMessageRef {
 pub struct FolderObservation {
     /// The observed folder, canonical spelling.
     pub container: ContainerId,
+    /// The message view the observing session was in. UIDs are only
+    /// comparable within one view and one UIDVALIDITY.
+    pub view: super::ImapMessageView,
     /// The folder's UIDVALIDITY generation.
     pub uid_validity: UidValidity,
     /// The folder's UIDNEXT. Valid for an empty folder.
@@ -195,11 +221,21 @@ pub struct FolderObservation {
     pub exists: u32,
 }
 
+impl FolderObservation {
+    /// A scan of this observation's view and generation from `from`.
+    #[must_use]
+    pub fn scan(&self, from: Uid, limit: NonZeroUsize) -> UidScan {
+        UidScan::new(self.view, self.uid_validity, from, limit)
+    }
+}
+
 /// One `list_uids` request: enumerate UIDs from `from` up to an optional
-/// inclusive `through`, in the generation `uid_validity`.
+/// inclusive `through`, in the view `view` and generation `uid_validity`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UidScan {
+    /// The message view the caller's position was observed in.
+    pub view: super::ImapMessageView,
     /// The generation the caller's position belongs to.
     pub uid_validity: UidValidity,
     /// First UID to enumerate.
@@ -215,8 +251,14 @@ pub struct UidScan {
 impl UidScan {
     /// A scan from `from` with an open upper bound.
     #[must_use]
-    pub fn new(uid_validity: UidValidity, from: Uid, limit: NonZeroUsize) -> Self {
+    pub fn new(
+        view: super::ImapMessageView,
+        uid_validity: UidValidity,
+        from: Uid,
+        limit: NonZeroUsize,
+    ) -> Self {
         Self {
+            view,
             uid_validity,
             from,
             through: None,
@@ -262,8 +304,9 @@ pub struct UidPage {
 pub enum UidListing {
     /// The folder is still in the requested generation.
     Listed(UidPage),
-    /// The folder's UIDVALIDITY is not the requested one: every UID the
-    /// caller holds for it is void. Nothing was listed.
+    /// The folder's UIDVALIDITY, or the account's message view, is not the
+    /// requested one: every UID the caller holds for it is void. Nothing was
+    /// listed.
     GenerationChanged {
         /// The selection that observed the new generation.
         observation: FolderObservation,
@@ -284,6 +327,14 @@ pub enum RawMessage {
     GenerationChanged {
         /// The UIDVALIDITY the selection reported.
         observed: UidValidity,
+    },
+    /// The ref was observed in another message view than the account's (or
+    /// is a historical id of unknown view): the UID may name a message this
+    /// view does not show, or a different representation of it. Nothing was
+    /// selected or fetched; every UID the caller holds from that view is void.
+    ViewChanged {
+        /// The account's current view.
+        current: super::ImapMessageView,
     },
 }
 
@@ -334,7 +385,7 @@ impl ImapPoller {
         let op = AccountOperation::SearchMessages;
         let folder = folder_of(container, op)?;
         let (_conn, selected, _walk) = examine(&self.account, &folder, op).await?;
-        observation(&selected, &folder, op)
+        observation(self.account.wire_view(), &selected, &folder, op)
     }
 
     /// Enumerate the UIDs of one folder generation in `scan.from..=bound`,
@@ -354,8 +405,8 @@ impl ImapPoller {
         let op = AccountOperation::SearchMessages;
         let folder = folder_of(container, op)?;
         let (conn, selected, walk) = examine(&self.account, &folder, op).await?;
-        let observation = observation(&selected, &folder, op)?;
-        if observation.uid_validity != scan.uid_validity {
+        let observation = observation(self.account.wire_view(), &selected, &folder, op)?;
+        if observation.uid_validity != scan.uid_validity || observation.view != scan.view {
             return Ok(UidListing::GenerationChanged { observation });
         }
         let ceiling = observation.uid_next.get() - 1;
@@ -411,7 +462,14 @@ impl ImapPoller {
         };
         let refs = uids
             .into_iter()
-            .map(|uid| ImapMessageRef::from_parts(&folder, observation.uid_validity, nonzero(uid)))
+            .map(|uid| {
+                ImapMessageRef::from_parts(
+                    &folder,
+                    observation.view,
+                    observation.uid_validity,
+                    nonzero(uid),
+                )
+            })
             .collect();
         Ok(UidListing::Listed(UidPage {
             observation,
@@ -439,7 +497,11 @@ impl ImapPoller {
             super::blob::run_fetch(
                 &self.account,
                 &message.message.folder,
-                (message.message.held, message.message.uidvalidity),
+                (
+                    message.message.held,
+                    message.message.view,
+                    message.message.uidvalidity,
+                ),
                 message.message.uid.get(),
                 op,
                 RAW_FETCH_BUDGET,
@@ -472,6 +534,9 @@ impl ImapPoller {
             Ok(RawFetchOutcome::GenerationChanged { observed }) => {
                 Ok(RawMessage::GenerationChanged { observed })
             }
+            Ok(RawFetchOutcome::ViewChanged) => Ok(RawMessage::ViewChanged {
+                current: self.account.wire_view(),
+            }),
             Err(BlobError::Account(err)) => Err(err),
             Err(BlobError::Imap(err)) => Err(super::account_error_with(
                 err,
@@ -539,6 +604,7 @@ async fn examine(
 }
 
 fn observation(
+    view: super::ImapMessageView,
     selected: &SelectedMailbox,
     folder: &MailboxName,
     op: AccountOperation,
@@ -559,6 +625,7 @@ fn observation(
     })?;
     Ok(FolderObservation {
         container: ContainerId(folder.account_id()),
+        view,
         uid_validity,
         uid_next,
         exists: selected.exists,
@@ -576,31 +643,53 @@ mod tests {
         T::try_from(value).unwrap()
     }
 
+    const LEGACY: crate::account::ImapMessageView = crate::account::ImapMessageView::Legacy;
+
     #[test]
     fn a_ref_normalises_every_accepted_spelling() {
-        let canonical = ImapMessageRef::parse(&ObjectId("imap2:5:INBOX:7:9".into())).unwrap();
+        let canonical = ImapMessageRef::parse(&ObjectId("imap4:5:INBOX:1:7:9".into())).unwrap();
         assert_eq!(canonical.container(), &ContainerId("INBOX".into()));
         assert_eq!((canonical.uid_validity(), canonical.uid()), (nz(7), nz(9)));
+        assert_eq!(canonical.view(), Some(LEGACY));
+        assert_eq!(
+            canonical.object_id(),
+            ObjectId("imap4:5:INBOX:1:7:9".into())
+        );
+        assert_eq!(
+            ImapMessageRef::new(&ContainerId("INBOX".into()), LEGACY, nz(7), nz(9)).unwrap(),
+            canonical
+        );
+        // Historical spellings are of unknown view: they normalise among
+        // themselves, keep the historical canonical spelling, and never equal
+        // a ref of a known view.
+        let historical = ImapMessageRef::parse(&ObjectId("imap2:5:INBOX:7:9".into())).unwrap();
+        assert_eq!(historical.view(), None);
         for spelling in ["imap1:5:INBOX:7:9", "imap2:5:INBOX:007:09"] {
             assert_eq!(
                 ImapMessageRef::parse(&ObjectId(spelling.into())).unwrap(),
-                canonical,
+                historical,
                 "{spelling}"
             );
         }
-        assert_eq!(canonical.object_id(), ObjectId("imap2:5:INBOX:7:9".into()));
-        assert_eq!(
-            ImapMessageRef::new(&ContainerId("INBOX".into()), nz(7), nz(9)).unwrap(),
-            canonical
-        );
+        assert_eq!(historical.object_id(), ObjectId("imap2:5:INBOX:7:9".into()));
+        assert_ne!(historical, canonical);
+        let accept = ImapMessageRef::new(
+            &ContainerId("INBOX".into()),
+            crate::account::ImapMessageView::Accept,
+            nz(7),
+            nz(9),
+        )
+        .unwrap();
+        assert_ne!(accept, canonical);
     }
 
     #[test]
     fn ref_equality_and_hash_use_mailbox_identity() {
         use std::collections::HashSet;
 
-        let inbox = ImapMessageRef::new(&ContainerId("INBOX".into()), nz(7), nz(9)).unwrap();
-        let lower = ImapMessageRef::parse(&ObjectId("imap2:5:inbox:7:9".into())).unwrap();
+        let inbox =
+            ImapMessageRef::new(&ContainerId("INBOX".into()), LEGACY, nz(7), nz(9)).unwrap();
+        let lower = ImapMessageRef::parse(&ObjectId("imap4:5:inbox:1:7:9".into())).unwrap();
         assert_ne!(inbox.container(), lower.container());
         assert_eq!(inbox, lower);
         let mut refs = HashSet::new();
@@ -608,16 +697,18 @@ mod tests {
         assert!(refs.contains(&lower));
         for (folder, epoch, uid) in [("INBOX/Sub", 7, 9), ("INBOX", 8, 9), ("INBOX", 7, 10)] {
             let different =
-                ImapMessageRef::new(&ContainerId(folder.into()), nz(epoch), nz(uid)).unwrap();
+                ImapMessageRef::new(&ContainerId(folder.into()), LEGACY, nz(epoch), nz(uid))
+                    .unwrap();
             assert_ne!(inbox, different);
         }
-        let child = ImapMessageRef::new(&ContainerId("INBOX/Sub".into()), nz(7), nz(9)).unwrap();
+        let child =
+            ImapMessageRef::new(&ContainerId("INBOX/Sub".into()), LEGACY, nz(7), nz(9)).unwrap();
         let lower_child =
-            ImapMessageRef::new(&ContainerId("inbox/Sub".into()), nz(7), nz(9)).unwrap();
+            ImapMessageRef::new(&ContainerId("inbox/Sub".into()), LEGACY, nz(7), nz(9)).unwrap();
         assert_ne!(child, lower_child);
         let wire = MailboxName::from_wire("a".into(), b"&AGE-", false);
-        let wire_ref = ImapMessageRef::from_parts(&wire, nz(7), nz(9));
-        let text_ref = ImapMessageRef::new(&ContainerId("a".into()), nz(7), nz(9)).unwrap();
+        let wire_ref = ImapMessageRef::from_parts(&wire, LEGACY, nz(7), nz(9));
+        let text_ref = ImapMessageRef::new(&ContainerId("a".into()), LEGACY, nz(7), nz(9)).unwrap();
         assert_ne!(wire_ref, text_ref);
     }
 
@@ -636,7 +727,7 @@ mod tests {
         assert_ne!(parsed.container(), &ContainerId("a".into()));
         assert_eq!(parsed.object_id(), id);
         assert_eq!(
-            ImapMessageRef::new(parsed.container(), nz(3), nz(4)).unwrap(),
+            ImapMessageRef::new(parsed.container(), LEGACY, nz(3), nz(4)).unwrap(),
             parsed
         );
     }
