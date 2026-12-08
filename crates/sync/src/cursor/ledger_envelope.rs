@@ -167,7 +167,14 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // written under tag 5 with the IMAP message view. Tag 2, the viewless form of
 // every older row, still reads, as coverage of unknown view that only a full
 // walk discharges and that never discharges anything.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 33;
+// Version 34 gives every observation its list of sighting identities (report
+// origin and obligation ordinal) and every entry the identities a bound repair
+// closed, each a count then 20-byte items, after the observation's error and
+// after the entry's first sighting. An older row reads both as empty. Acknowledgement
+// tokens nest per-report ledger rows, so a token minted at this version
+// carries its sightings with no token version change.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 34;
+const _: () = assert!(LEDGER_ENVELOPE_VERSION >= SIGHTINGS_VERSION);
 const _: () =
     assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VIEWED_UID_RANGE_VERSION);
 const RESTART_INTENT_VERSION: u32 = 32;
@@ -906,6 +913,9 @@ fn duplicate(what: &str) -> Error {
 
 /// The first version whose entries carry an observation list.
 const OBSERVATIONS_VERSION: u32 = 22;
+/// The first version whose observations and entries carry sighting
+/// identities.
+const SIGHTINGS_VERSION: u32 = 34;
 
 // v22: key, observation count, each observation (domain, generation, repair
 // target, error), the entry's generation high-water, proof, policy, parent,
@@ -918,12 +928,63 @@ fn encode_entry(out: &mut Vec<u8>, entry: &LedgerEntry) {
         out.extend_from_slice(&observation.generation.to_le_bytes());
         encode_repair_target(out, observation.target.as_ref());
         encode_error(out, &observation.last_error);
+        encode_sightings(out, &observation.sightings);
     }
     out.extend_from_slice(&entry.generation.to_le_bytes());
     encode_proof(out, &entry.proof);
     encode_policy(out, &entry.policy);
     encode_parent(out, entry.parent.as_ref());
     out.extend_from_slice(&entry.first_seen_unix_seconds.to_le_bytes());
+    encode_sightings(out, &entry.repaired);
+}
+
+/// v34: a count, then each sighting identity as its 16-byte report origin and
+/// its u32 ordinal.
+fn encode_sightings(out: &mut Vec<u8>, sightings: &[super::ledger::SightingId]) {
+    write_count(out, sightings.len(), "sightings");
+    for sighting in sightings {
+        out.extend_from_slice(&sighting.origin.0.to_le_bytes());
+        out.extend_from_slice(&sighting.ordinal.to_le_bytes());
+    }
+}
+
+/// Absent before v34: a row of that era decodes with no identities, so each
+/// of its sightings reads as fresh evidence to a later copy (the behaviour it
+/// was written under). A list above the cap, or holding one identity twice,
+/// was not written by this engine.
+fn decode_sightings(
+    reader: &mut Reader<'_>,
+    version: u32,
+) -> Result<Vec<super::ledger::SightingId>, Error> {
+    if version < SIGHTINGS_VERSION {
+        return Ok(Vec::new());
+    }
+    let count = reader.u32()? as usize;
+    if count > super::ledger::SIGHTING_HISTORY_CAP {
+        return Err(Error::Other(
+            "ledger envelope: a sighting list above its cap".into(),
+        ));
+    }
+    let mut sightings = Vec::with_capacity(count);
+    for _ in 0..count {
+        let origin = u128::from_le_bytes(
+            reader
+                .take(16)?
+                .try_into()
+                .map_err(|_| Error::Other("ledger envelope: short sighting origin".into()))?,
+        );
+        let sighting = super::ledger::SightingId {
+            origin: super::ledger::ReportOrigin(origin),
+            ordinal: reader.u32()?,
+        };
+        if sightings.contains(&sighting) {
+            return Err(Error::Other(
+                "ledger envelope: a sighting listed twice".into(),
+            ));
+        }
+        sightings.push(sighting);
+    }
+    Ok(sightings)
 }
 
 /// The pre-v22 entry layout, written from the entry's first observation.
@@ -995,7 +1056,9 @@ fn decode_entry(
                     target,
                     last_error,
                     revision: fresh(),
+                    sightings: Vec::new(),
                 }],
+                repaired: Vec::new(),
             },
             legacy_attempts,
         ));
@@ -1014,7 +1077,21 @@ fn decode_entry(
             target: decode_repair_target(reader)?,
             last_error: decode_error(reader)?,
             revision: fresh(),
+            sightings: decode_sightings(reader, version)?,
         });
+    }
+    // One identity names one sighting, so two observations holding it were
+    // not written by this engine either.
+    if observations.iter().enumerate().any(|(index, observation)| {
+        observation.sightings.iter().any(|id| {
+            observations[..index]
+                .iter()
+                .any(|earlier| earlier.sightings.contains(id))
+        })
+    }) {
+        return Err(Error::Other(
+            "ledger envelope: two observations hold one sighting".into(),
+        ));
     }
     // Admission coalesces the same evidence, so a row holding it twice was
     // not written by this engine. Accepting it would plan two repairs for one
@@ -1042,6 +1119,7 @@ fn decode_entry(
     let (policy, legacy_attempts) = decode_policy(reader)?;
     let parent = decode_parent(reader)?;
     let first_seen_unix_seconds = reader.i64()?;
+    let repaired = decode_sightings(reader, version)?;
     Ok((
         LedgerEntry {
             key,
@@ -1051,6 +1129,7 @@ fn decode_entry(
             parent,
             first_seen_unix_seconds,
             observations,
+            repaired,
         },
         legacy_attempts,
     ))

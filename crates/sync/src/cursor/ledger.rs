@@ -584,6 +584,10 @@ pub struct LedgerEntry {
     /// once it is discharged, the observations that were open when it closed,
     /// kept for audit and read for nothing else.
     pub(crate) observations: Vec<Observation>,
+    /// Identified sightings a bound repair closed (see [`SightingId`]), kept
+    /// across reopens so a later copy of the same report does not reopen
+    /// what the repair answered. Capped at [`SIGHTING_HISTORY_CAP`].
+    pub(crate) repaired: Vec<SightingId>,
 }
 
 /// One sighting of an obligation's gap: where a walk saw it, at which
@@ -609,6 +613,70 @@ pub struct Observation {
     /// Which evidence write this observation currently reflects. See
     /// [`EntryRevision`].
     pub(crate) revision: EntryRevision,
+    /// The identified sightings this observation stands for: its own, and
+    /// every one that coalesced into it. Empty for evidence that carries no
+    /// identity (a report with no claim behind it, a barrier crossing, a row
+    /// or token written before identities existed). See [`SightingId`].
+    pub(crate) sightings: Vec<SightingId>,
+}
+
+/// Identity of one claim report, minted once when the report first enters a
+/// coverage claim and kept by every copy of it: a fold into a successor, a
+/// carried debt slot, a retired claim's receipt, a saved token.
+///
+/// It exists because one report reaches the ledger through several doors in
+/// one attachment - a folded prefix's acknowledgement, the survivor's, a
+/// replayed receipt of a retired claim, the carried copy a later publication
+/// or reset ingests - and nothing else names it: a walk generation stamps a
+/// walk, not a report, and a later attachment can reissue one. Random, so it
+/// is unique across ledgers and attachments without coordination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ReportOrigin(pub(crate) u128);
+
+impl ReportOrigin {
+    pub(crate) fn mint() -> Self {
+        Self(uuid::Uuid::new_v4().as_u128())
+    }
+}
+
+/// One obligation of one identified report: its origin and its position in
+/// `report.obligations()` (barriers counted, so the ordinal is the same in
+/// every representation). One report may name a key twice with different
+/// repair targets, so the report origin alone is too coarse.
+///
+/// Admission of a sighting the entry already remembers is a no-op
+/// ([`DebtLedger::upsert_evidence`]): no reopen, no fresh revision, no
+/// generation raise. The entry remembers a sighting while an OPEN
+/// observation holds it, and after a bound repair closed it (the entry's
+/// `repaired` history). A sighting closed by a proof sweep is NOT
+/// remembered: a claim ingests its reports in order, and a proof earlier in
+/// the survivor's claim than a degraded report a folded prefix already
+/// admitted must leave that report owed when the survivor reaches it, so
+/// the survivor re-admits it. A later duplicate of a proof-closed sighting
+/// therefore still costs one redundant repair; a duplicate of an open or
+/// repaired one costs nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SightingId {
+    pub(crate) origin: ReportOrigin,
+    pub(crate) ordinal: u32,
+}
+
+/// How many sighting identities one observation's alias list, and one
+/// entry's repaired history, keep. Eviction drops the oldest identity only,
+/// never evidence: a duplicate of an evicted identity is admitted as fresh,
+/// which costs a redundant repair and never loses debt.
+pub(crate) const SIGHTING_HISTORY_CAP: usize = 32;
+
+fn remember(list: &mut Vec<SightingId>, ids: impl IntoIterator<Item = SightingId>) {
+    for id in ids {
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    }
+    if list.len() > SIGHTING_HISTORY_CAP {
+        let excess = list.len() - SIGHTING_HISTORY_CAP;
+        list.drain(..excess);
+    }
 }
 
 impl Observation {
@@ -657,7 +725,9 @@ pub struct RepairCandidate<'a> {
 /// into an identical observation (same domain, target and generation): the
 /// generation stamps a walk and the target a repair route, so neither names a
 /// sighting, and a negative result read before a re-sighting must not close
-/// it. A refused result leaves the entry open, and
+/// it. Only a copy of a sighting the entry already remembers by identity
+/// ([`SightingId`]) stamps nothing, because it is not an admission. A refused
+/// result leaves the entry open, and
 /// the next pass plans against what the entry now holds: a redundant repair at
 /// worst, never a discharge of debt the repair did not address.
 ///
@@ -715,7 +785,31 @@ impl LedgerEntry {
             parent,
             first_seen_unix_seconds: now,
             observations: vec![observation],
+            repaired: Vec::new(),
         }
+    }
+
+    /// Strip from `incoming` every sighting identity this entry remembers
+    /// (held by an open observation, or closed by a bound repair), dropping
+    /// an identified observation left with none. An observation that never
+    /// carried an identity is kept: it cannot be told from fresh evidence.
+    fn forget_remembered(&self, incoming: &mut Vec<Observation>) {
+        let open = self.is_open();
+        let remembered = |id: &SightingId| {
+            self.repaired.contains(id)
+                || (open
+                    && self
+                        .observations
+                        .iter()
+                        .any(|held| held.sightings.contains(id)))
+        };
+        incoming.retain_mut(|observation| {
+            if observation.sightings.is_empty() {
+                return true;
+            }
+            observation.sightings.retain(|id| !remembered(id));
+            !observation.sightings.is_empty()
+        });
     }
 
     /// See the field. Never empty.
@@ -759,8 +853,13 @@ impl LedgerEntry {
                 held.generation = held.generation.max(incoming.generation);
                 held.last_error = incoming.last_error;
                 held.revision = incoming.revision;
+                remember(&mut held.sightings, incoming.sightings);
             }
-            None => self.observations.push(incoming),
+            None => {
+                let sightings = std::mem::take(&mut incoming.sightings);
+                remember(&mut incoming.sightings, sightings);
+                self.observations.push(incoming);
+            }
         }
     }
 
@@ -792,10 +891,15 @@ impl LedgerEntry {
 
     /// Close the open observation `binding` names; the entry discharges with
     /// `evidence` when none is left. The caller has checked the binding.
+    /// Its sightings join the `repaired` history: one repair answered every
+    /// alias the observation holds, since coalescing requires the same domain
+    /// and target and refreshes the revision a result binds to.
     fn close_bound(&mut self, binding: RepairBinding, evidence: DischargeEvidence) {
-        if self.bound(binding).is_none() {
+        let Some(answered) = self.bound(binding) else {
             return;
-        }
+        };
+        let answered = answered.sightings.clone();
+        remember(&mut self.repaired, answered);
         if self.observations.len() == 1 {
             self.proof = ProofStatus::Discharged { evidence };
         } else {
@@ -1029,11 +1133,10 @@ pub(crate) struct AccruingLedger<'a>(&'a mut DebtLedger);
 impl AccruingLedger<'_> {
     pub(crate) fn ingest_debt_only(
         &mut self,
-        report: &InventoryCoverageReport,
-        generation: crate::cursor::WalkGeneration,
+        stamped: &crate::cursor::coverage::StampedReport,
         now: i64,
     ) {
-        self.0.ingest_debt_only(report, generation, now);
+        self.0.ingest_stamped_debt(stamped, now);
     }
 
     pub(crate) fn replay_ack_debt(&mut self, report: &DebtLedger, now: i64) {
@@ -1712,6 +1815,7 @@ impl DebtLedger {
                 target: None,
                 last_error: ErrorDigest::from(obligation.error()),
                 revision: EntryRevision::fresh(),
+                sightings: Vec::new(),
             };
             if let Some(BarrierIncident {
                 policy:
@@ -1735,6 +1839,7 @@ impl DebtLedger {
                     target: None,
                     last_error: evidence,
                     revision: EntryRevision::fresh(),
+                    sightings: Vec::new(),
                 };
                 let entry = self.admit(
                     LedgerEntry::open(key, walled, EntryPolicy::Automatic, None, now),
@@ -1771,22 +1876,57 @@ impl DebtLedger {
         generation: crate::cursor::WalkGeneration,
         now: i64,
     ) {
-        for obligation in report.obligations() {
-            // A barrier never becomes ledger debt here. It is recorded as a
-            // blocked-progress incident by the walk that hit it, and only
-            // becomes a (waived, unresolved) entry when an operator authorizes
-            // crossing it.
-            if obligation.is_barrier() {
-                continue;
-            }
-            self.upsert(obligation, &report.domain, generation, now);
-        }
+        self.ingest_identified(report, generation, None, now);
+    }
 
+    /// [`Self::ingest`] for a claim report, whose obligations carry their
+    /// sighting identities (see [`SightingId`]).
+    pub(crate) fn ingest_stamped(
+        &mut self,
+        stamped: &crate::cursor::coverage::StampedReport,
+        now: i64,
+    ) {
+        self.ingest_identified(&stamped.report, stamped.generation, stamped.origin, now);
+    }
+
+    fn ingest_identified(
+        &mut self,
+        report: &InventoryCoverageReport,
+        generation: crate::cursor::WalkGeneration,
+        origin: Option<ReportOrigin>,
+        now: i64,
+    ) {
+        // A barrier never becomes ledger debt here. It is recorded as a
+        // blocked-progress incident by the walk that hit it, and only becomes
+        // a (waived, unresolved) entry when an operator authorizes crossing it.
+        self.upsert_obligations(report, generation, origin, now);
         if report.is_complete() {
             self.record_proof(report.domain.clone(), generation);
         }
         self.compact_if_large();
         self.settle_lineages();
+    }
+
+    /// Every non-barrier obligation of `report`, each identified by its
+    /// position in the whole list when the report has an origin.
+    fn upsert_obligations(
+        &mut self,
+        report: &InventoryCoverageReport,
+        generation: crate::cursor::WalkGeneration,
+        origin: Option<ReportOrigin>,
+        now: i64,
+    ) {
+        for (ordinal, obligation) in report.obligations().iter().enumerate() {
+            if obligation.is_barrier() {
+                continue;
+            }
+            // An ordinal past u32 cannot name one obligation, so it goes
+            // unidentified rather than share an identity with another.
+            let sighting = origin
+                .zip(u32::try_from(ordinal).ok())
+                .map(|(origin, ordinal)| SightingId { origin, ordinal });
+            self.upsert(obligation, &report.domain, generation, sighting, now);
+        }
     }
 
     /// Fold in only the DEBT from a report, never its proof.
@@ -1803,19 +1943,34 @@ impl DebtLedger {
         generation: crate::cursor::WalkGeneration,
         now: i64,
     ) {
-        for obligation in report.obligations() {
-            if obligation.is_barrier() {
-                continue;
-            }
-            self.upsert(obligation, &report.domain, generation, now);
-        }
+        self.ingest_debt_identified(report, generation, None, now);
+    }
+
+    /// [`Self::ingest_debt_only`] for a claim report, whose obligations carry
+    /// their sighting identities (see [`SightingId`]).
+    pub(crate) fn ingest_stamped_debt(
+        &mut self,
+        stamped: &crate::cursor::coverage::StampedReport,
+        now: i64,
+    ) {
+        self.ingest_debt_identified(&stamped.report, stamped.generation, stamped.origin, now);
+    }
+
+    fn ingest_debt_identified(
+        &mut self,
+        report: &InventoryCoverageReport,
+        generation: crate::cursor::WalkGeneration,
+        origin: Option<ReportOrigin>,
+        now: i64,
+    ) {
+        self.upsert_obligations(report, generation, origin, now);
         self.compact_if_large();
         self.settle_lineages();
     }
 
     /// Fold one report into a ledger that exists only to carry that report's
-    /// evidence (an acknowledgement token's per-report row): its debt, and its
-    /// proof kept verbatim.
+    /// evidence (an acknowledgement token's per-report row): its debt with
+    /// its sighting identities, and its proof kept verbatim.
     ///
     /// `ingest` would drop the proof of a complete report here, because
     /// `record_proof` retains only proofs that bear on a currently open entry
@@ -1823,11 +1978,11 @@ impl DebtLedger {
     /// replay, which applies it to the live ledger where the entries are.
     pub(crate) fn ingest_report_evidence(
         &mut self,
-        report: &InventoryCoverageReport,
-        generation: crate::cursor::WalkGeneration,
+        stamped: &crate::cursor::coverage::StampedReport,
         now: i64,
     ) {
-        self.ingest_debt_only(report, generation, now);
+        let (report, generation) = (&stamped.report, stamped.generation);
+        self.ingest_stamped_debt(stamped, now);
         if report.is_complete() {
             self.proved.push((generation, report.domain.clone()));
         }
@@ -2016,6 +2171,7 @@ impl DebtLedger {
         obligation: &InventoryObligation,
         domain: &CoverageDomain,
         generation: crate::cursor::WalkGeneration,
+        sighting: Option<SightingId>,
         now: i64,
     ) {
         self.upsert_evidence(
@@ -2027,6 +2183,7 @@ impl DebtLedger {
                     target: InventoryRepairTarget::from_obligation(obligation),
                     last_error: ErrorDigest::from(obligation.error()),
                     revision: EntryRevision::fresh(),
+                    sightings: sighting.into_iter().collect(),
                 },
                 EntryPolicy::Automatic,
                 None,
@@ -2050,9 +2207,11 @@ impl DebtLedger {
     /// record of a gap this acknowledgement commits the position past.
     /// Because an entry holds every observation, admitting an older one
     /// never displaces a newer one: both stay owed until each is covered or
-    /// repaired. Re-admitting one already closed costs a redundant repair (or
-    /// a block, if its lineage budget is spent); ignoring a new one loses a
-    /// message an enterprise user never sees.
+    /// repaired. A copy of a sighting the entry holds open or a bound repair
+    /// closed is recognised by its identity and changes nothing (see
+    /// [`SightingId`]); re-admitting one a proof closed costs a redundant
+    /// repair (or a block, if its lineage budget is spent); ignoring a new one
+    /// loses a message an enterprise user never sees.
     ///
     /// The whole receipt is merged before the ledger compacts or settles
     /// lineages, once. Compacting between its reports could fold a
@@ -2083,7 +2242,19 @@ impl DebtLedger {
     // observation joins the entry beside the ones it holds (see
     // `LedgerEntry::merge`), so a sighting in one domain never replaces a
     // sighting in another.
-    fn upsert_evidence(&mut self, restored: LedgerEntry, now: i64) {
+    //
+    // What IS refused is a copy of a sighting the entry already remembers by
+    // identity (`SightingId`): the same report reaching the ledger through a
+    // second door. Stripped before anything changes, so it neither reopens a
+    // repaired entry nor refreshes the revision an in-flight repair is bound
+    // to, nor raises the generation high-water.
+    fn upsert_evidence(&mut self, mut restored: LedgerEntry, now: i64) {
+        if let Some(entry) = self.entries.get(&restored.key) {
+            entry.forget_remembered(&mut restored.observations);
+            if restored.observations.is_empty() {
+                return;
+            }
+        }
         self.admit(restored, now);
     }
 
@@ -2737,7 +2908,10 @@ impl DebtLedger {
             self.record_proof(domain.clone(), generation);
         }
         for child in children {
-            self.upsert(child, &answered.domain, residue, now);
+            // A child is the repair's own fresh observation: it carries no
+            // identity of the parent's report, so a later copy of that report
+            // is answered by the parent's repaired history, not here.
+            self.upsert(child, &answered.domain, residue, None, now);
             if let Some(entry) = self.entries.get_mut(child.key()) {
                 entry.parent = Some(root.clone());
             }
@@ -3419,6 +3593,143 @@ mod tests {
             !ledger.binds(&k, second),
             "a re-sighting refreshes the revision even at the same stamp"
         );
+    }
+
+    fn identified(
+        domain: CoverageDomain,
+        keys: &[&str],
+        generation: u64,
+    ) -> crate::cursor::coverage::StampedReport {
+        crate::cursor::coverage::StampedReport {
+            report: InventoryCoverageReport::degraded(
+                domain,
+                keys.iter().map(|key| object(key)).collect(),
+            ),
+            generation: g(generation),
+            origin: Some(super::ReportOrigin::mint()),
+        }
+    }
+
+    /// The receipt row a token or folded prefix carries for one claim report.
+    fn receipt_of(stamped: &crate::cursor::coverage::StampedReport) -> DebtLedger {
+        let mut receipt = DebtLedger::new();
+        receipt.ingest_report_evidence(stamped, 0);
+        receipt
+    }
+
+    /// One report admitted through a second door while its sighting is open
+    /// changes nothing: a repair planned against it still binds, through the
+    /// folded door, the replay door and the debt-only door alike.
+    #[test]
+    fn a_second_door_on_an_open_sighting_keeps_its_repair_binding() {
+        let k = ObligationKey(b"k".to_vec());
+        let stamped = identified(time_domain(0, 10), &["k"], 8);
+        let mut ledger = DebtLedger::new();
+        ledger.admit_folded_debt(&[receipt_of(&stamped)], 100);
+        let planned = ledger.entry(&k).expect("owed").observations()[0].repair_binding();
+
+        ledger.ingest_stamped(&stamped, 200);
+        ledger.replay_ack_report(&receipt_of(&stamped), 300, false);
+        ledger.ingest_stamped_debt(&stamped, 400);
+        ledger.admit_folded_debt(&[receipt_of(&stamped)], 500);
+        assert!(
+            ledger.binds(&k, planned),
+            "a copy of the same report must not refresh the revision"
+        );
+        assert_eq!(domains(&ledger, &k), vec![(time_domain(0, 10), g(8))]);
+
+        // A new report of the same gap is fresh evidence and does refresh it.
+        ledger.ingest_stamped_debt(&identified(time_domain(0, 10), &["k"], 8), 600);
+        assert!(!ledger.binds(&k, planned));
+    }
+
+    /// A copy of a report whose sighting a bound repair closed does not reopen
+    /// the entry, whichever door presents it, and the history survives the
+    /// codec. A fresh report of the same key still reopens it.
+    #[test]
+    fn a_repaired_sighting_is_not_reopened_by_a_copy_of_its_report() {
+        let k = ObligationKey(b"k".to_vec());
+        let stamped = identified(time_domain(0, 10), &["k"], 8);
+        let mut ledger = DebtLedger::new();
+        ledger.admit_folded_debt(&[receipt_of(&stamped)], 100);
+        let planned = ledger.entry(&k).expect("owed").observations()[0].repair_binding();
+        assert!(ledger.discharge_repaired(
+            &k,
+            planned,
+            DischargeEvidence::ProvedIrrelevant {
+                detail: "gone".into(),
+            },
+        ));
+        assert!(!ledger.entry(&k).expect("kept").is_open());
+
+        let mut ledger = crate::cursor::decode_ledger_strict(
+            &crate::cursor::ledger_envelope::encode_ledger(&ledger),
+        )
+        .expect("round trip");
+        ledger.ingest_stamped(&stamped, 200);
+        ledger.replay_ack_report(&receipt_of(&stamped), 300, false);
+        ledger.ingest_stamped_debt(&stamped, 400);
+        ledger.admit_folded_debt(&[receipt_of(&stamped)], 500);
+        assert!(
+            !ledger.entry(&k).expect("kept").is_open(),
+            "the repair answered this report; a copy of it is no new gap"
+        );
+
+        ledger.ingest_stamped_debt(&identified(time_domain(0, 10), &["k"], 9), 600);
+        assert!(ledger.entry(&k).expect("kept").is_open());
+    }
+
+    /// A sighting a PROOF closed is re-admitted by a later copy: the survivor
+    /// ingests its claim in order, and a proof ahead of a degraded report a
+    /// folded prefix already admitted must leave that report owed.
+    #[test]
+    fn a_proof_ahead_of_a_pre_admitted_report_leaves_it_owed() {
+        let k = ObligationKey(b"k".to_vec());
+        let stamped = identified(time_domain(0, 10), &["k"], 8);
+        let mut ledger = DebtLedger::new();
+        ledger.admit_folded_debt(&[receipt_of(&stamped)], 100);
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(0, 10)),
+            g(8),
+            200,
+        );
+        assert!(!ledger.entry(&k).expect("kept").is_open());
+        ledger.ingest_stamped(&stamped, 300);
+        assert!(ledger.entry(&k).expect("owed").is_open());
+    }
+
+    /// One report naming a key twice with different targets is two sightings:
+    /// identity is per obligation, so a copy of the report admits neither
+    /// twice and the first does not hide the second.
+    #[test]
+    fn one_report_naming_a_key_twice_keeps_both_sightings() {
+        let k = ObligationKey(b"k".to_vec());
+        let mut stamped = identified(time_domain(0, 10), &["k"], 8);
+        stamped.report = InventoryCoverageReport::degraded(
+            time_domain(0, 10),
+            vec![
+                object("k"),
+                InventoryObligation::Object {
+                    key: k.clone(),
+                    id: ObjectId("other".into()),
+                    error: error(),
+                    repair: Vec::new(),
+                },
+            ],
+        );
+        let mut ledger = DebtLedger::new();
+        ledger.ingest_stamped_debt(&stamped, 100);
+        assert_eq!(ledger.entry(&k).expect("owed").observations().len(), 2);
+        let bindings: Vec<_> = ledger
+            .entry(&k)
+            .expect("owed")
+            .observations()
+            .iter()
+            .map(super::Observation::repair_binding)
+            .collect();
+        ledger.admit_folded_debt(&[receipt_of(&stamped)], 200);
+        assert_eq!(ledger.entry(&k).expect("owed").observations().len(), 2);
+        assert!(bindings.iter().all(|binding| ledger.binds(&k, *binding)));
     }
 
     #[test]
@@ -5173,6 +5484,7 @@ mod tests {
                 target: None,
                 last_error: error().into(),
                 revision: super::EntryRevision::fresh(),
+                sightings: Vec::new(),
             }],
             proof: if discharged {
                 ProofStatus::Discharged {
@@ -5186,6 +5498,7 @@ mod tests {
             policy: EntryPolicy::Automatic,
             parent: parent.map(|key| ObligationKey(key.as_bytes().to_vec())),
             first_seen_unix_seconds: 100,
+            repaired: Vec::new(),
         }
     }
 
@@ -5662,8 +5975,10 @@ mod tests {
         let mut ledger = DebtLedger::new();
         assert!(ledger.is_empty());
         ledger.ingest_report_evidence(
-            &InventoryCoverageReport::complete(CoverageDomain::full(scope())),
-            crate::cursor::WalkGeneration::for_test(7),
+            &crate::cursor::coverage::StampedReport::unidentified(
+                InventoryCoverageReport::complete(CoverageDomain::full(scope())),
+                crate::cursor::WalkGeneration::for_test(7),
+            ),
             100,
         );
         assert_eq!(ledger.entries().count(), 0);

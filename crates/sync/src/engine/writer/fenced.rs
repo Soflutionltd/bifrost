@@ -96,11 +96,9 @@ struct PendingLedgerWrite {
 /// One sticky ledger mutation: it can add debt or a purge mark, never
 /// discharge, prove or change operator policy.
 enum Accrual {
-    DebtOnly(
-        bifrost_types::InventoryCoverageReport,
-        crate::cursor::WalkGeneration,
-        i64,
-    ),
+    /// The report with its identity, so a replay onto an adopted ledger
+    /// remembers the same sightings the live one did.
+    DebtOnly(crate::cursor::coverage::StampedReport, i64),
     ReplayAck(Box<DebtLedger>, i64),
     /// One folded receipt, admitted whole as it was (see
     /// `DebtLedger::admit_folded_debt`).
@@ -113,9 +111,7 @@ enum Accrual {
 impl Accrual {
     fn apply(&self, ledger: &mut DebtLedger) {
         match self {
-            Self::DebtOnly(report, generation, now) => {
-                ledger.accrue().ingest_debt_only(report, *generation, *now);
-            }
+            Self::DebtOnly(stamped, now) => ledger.accrue().ingest_debt_only(stamped, *now),
             Self::ReplayAck(report, now) => ledger.accrue().replay_ack_debt(report, *now),
             Self::Folded(reports, now) => ledger.accrue().admit_folded_debt(reports, *now),
             Self::OwePurge(scope, lane) => ledger.owe_purge(scope, *lane),
@@ -142,11 +138,10 @@ impl JournaledLedger<'_> {
 
     pub(crate) fn ingest_debt_only(
         &mut self,
-        report: &bifrost_types::InventoryCoverageReport,
-        generation: crate::cursor::WalkGeneration,
+        stamped: &crate::cursor::coverage::StampedReport,
         now: i64,
     ) {
-        self.record(Accrual::DebtOnly(report.clone(), generation, now));
+        self.record(Accrual::DebtOnly(stamped.clone(), now));
     }
 
     pub(crate) fn replay_ack_debt(&mut self, report: &DebtLedger, now: i64) {

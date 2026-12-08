@@ -169,50 +169,37 @@ takes a carried backfill loss and forgets the backfill lanes. A pause sampled
 in that gap returns rows that exist but are about to go. Open decision:
 whether `pause` should also withhold condemned-but-present rows.
 
-## BUG-396 - One observation can be debt-ingested more than once per attachment
+## BUG-396 - A copy of a proof-closed sighting still reopens it
 
 **Reported by:** the spar of the folded-acknowledgement debt fix (lateral;
-traced from source, not reproduced). Narrowed by the per-report stamp change:
-folded and carried reports keep their own walk generation, and folded
-admission works on the merged receipt.
+traced from source, not reproduced). Narrowed by the sighting-identity change:
+every claim report carries a `ReportOrigin`, each obligation a
+`(origin, ordinal)` identity, and a copy of a sighting an entry holds open or
+a bound repair closed is no admission (see "Sighting identity" in
+`reference/sync/coverage.md`).
 
-A folded report's debt is admitted by its own acknowledgement
-(`ClaimLookup::Folded`, `DebtLedger::admit_folded_debt` in
-`crates/sync/src/cursor/ledger.rs`), by the acknowledgement of any later
-prefix that folded it, and by the survivor's acknowledgement
-(`persist_ack_request` in `crates/sync/src/engine/writer/acknowledge.rs`). An
-entry a repair discharged between two of those is reopened by the same
-observation: a redundant repair, or `OperatorBlocked` if its lineage budget is
-spent. Folded admission reopens a discharged entry at any stamp, so an older
-prefix's acknowledgement reopens one too. Since entries hold a list of
-sightings, a re-admission of an OPEN sighting coalesces into it but still
-stamps a fresh revision (deliberately: neither a generation nor a target names
-a sighting), so a repair in flight against it is refused and planned again.
-And folded admission no longer has its older-open gate, so an older prefix's
-duplicate now refreshes that revision where it was ignored before. Cost, never
-loss. Closing it needs an observation identity (the origin publication)
-carried through absorb, carry-forward across streams, invalidation, and the
-token codec, with writer-owned admission state reclaimed only when no copy can
-be presented again; pruning by the persisted watermark was shown unsound
-(codex spar 01a23dc7), and `(domain, generation)` is not an identity, since a
-later attachment can reissue a generation the durable ledger never saw and one
-walk stamp labels several reports (codex spar 01a23fe6).
+Residue: a proof sweep records no identity, so a later copy of a sighting a
+proof closed (a carried copy outliving a receipt whose acknowledgement proved
+it, an older prefix's folded acknowledgement after the survivor's) reopens
+it: a redundant repair per surviving copy, or `OperatorBlocked` in a spent
+lineage. Cost, never loss. Recording proof closure is unsafe as it stands:
+the survivor ingests its claim in order, and a proof ahead of a degraded
+report a folded prefix already admitted must leave that report owed. Closing
+it needs a proof-ordering contract that says when a proof was entitled to
+settle a sighting at its position in the claim. Also cost-only: an
+observation's alias list is capped, so a report with more than the cap of
+same-evidence obligations for one key loses its earliest identities.
 
-Receiver departure can also cause a second ingestion through the carry-forward
-slot. In `crates/sync/src/cursor/coverage.rs`, `disturb_establishments` retires
-change publications in voided establishment windows, and `sweep_undelivered`
-retires backfill publications that no remaining numbered receiver can
-acknowledge. Both use `carry_and_forget` to preserve debt. An acknowledgement
-submitted before departure can still replay the retired claim from its receipt
-if it passes the writer's checks. The establishment path allows this through
-`AckRequest::admitted_whole`.
+## BUG-1165 - coverage.md says partitions supersede each other
 
-A later same-scope publication or reset can ingest the carried copy again.
-If a repair discharged the entry in between, it can reopen with its
-`OperatorBlocked` policy intact. If the entry is still open, the duplicate
-can refresh its revision and invalidate an in-flight repair result. The
-`carried` slot merges claims, so one publication's share cannot be subtracted
-without dropping others'. The same observation identity closes it.
+**Reported by:** the BUG-396 implementation review (lateral; read from
+source).
+
+`reference/sync/coverage.md`, at the end of the folded-admission paragraph,
+says folding is "the only thing keeping partition A's debt alive when B
+supersedes it". The supersession-lane contract earlier in the same file says
+sibling partitions do not supersede each other. One of the two is wrong;
+check `PendingCoverage`'s supersession keying and fix the text.
 
 ## BUG-687 - Graph `$search` escaping is unprobed
 

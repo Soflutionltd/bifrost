@@ -1517,7 +1517,10 @@ mod tests {
         let writer = tokio::spawn(async move {
             let mut count = 0;
             while let Some(request) = requests.recv().await {
-                let crate::engine::writer::WriterRequest::RecordDebt { report, done, .. } = request
+                let crate::engine::writer::WriterRequest::RecordDebt {
+                    stamped: report,
+                    done,
+                } = request
                 else {
                     panic!("debt request")
                 };
@@ -1639,7 +1642,10 @@ mod tests {
         let writer = tokio::spawn(async move {
             let mut count = 0;
             while let Some(request) = requests.recv().await {
-                let crate::engine::writer::WriterRequest::RecordDebt { report, done, .. } = request
+                let crate::engine::writer::WriterRequest::RecordDebt {
+                    stamped: report,
+                    done,
+                } = request
                 else {
                     panic!("debt request")
                 };

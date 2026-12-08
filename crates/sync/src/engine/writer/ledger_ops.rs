@@ -119,19 +119,16 @@ impl Writer {
     }
     pub(super) async fn record_debt(
         &mut self,
-        report: bifrost_types::InventoryCoverageReport,
-        generation: crate::cursor::WalkGeneration,
+        stamped: crate::cursor::coverage::StampedReport,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
 
-        store.accrue(ledger).ingest_debt_only(
-            &report,
-            generation,
-            jiff::Timestamp::now().as_second(),
-        );
+        store
+            .accrue(ledger)
+            .ingest_debt_only(&stamped, jiff::Timestamp::now().as_second());
         let result = persist_ledger_only(&account_id, &store, ledger).await;
         let _ = done.send(result);
     }

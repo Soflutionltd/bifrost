@@ -639,10 +639,9 @@ struct Writer {
     /// it reads the store. See `crate::cursor::lineage`.
     lineages: HashMap<CursorScope, Option<crate::cursor::ScopeLineage>>,
     // Retain debt even if loading or writing the authoritative ledger fails.
-    pending_debt: Vec<(
-        bifrost_types::InventoryCoverageReport,
-        crate::cursor::WalkGeneration,
-    )>,
+    // Each report keeps its identity, so the ledger it finally reaches can
+    // tell it from a copy another door already admitted.
+    pending_debt: Vec<crate::cursor::coverage::StampedReport>,
 }
 
 impl Writer {
@@ -694,10 +693,8 @@ impl Writer {
             return;
         }
         let now = jiff::Timestamp::now().as_second();
-        for (report, generation) in self.pending_debt.drain(..) {
-            self.store
-                .accrue(ledger)
-                .ingest_debt_only(&report, generation, now);
+        for stamped in self.pending_debt.drain(..) {
+            self.store.accrue(ledger).ingest_debt_only(&stamped, now);
         }
     }
 
@@ -713,11 +710,7 @@ impl Writer {
             // not put its position back when the store recovers.
             self.control.forget_lanes_durable(scope, true, false);
             let debt = self.coverage.invalidate_scope(scope);
-            self.pending_debt.extend(
-                debt.reports
-                    .into_iter()
-                    .map(|stamped| (stamped.report, stamped.generation)),
-            );
+            self.pending_debt.extend(debt.reports);
             if reset::take_reset_backfill_loss(
                 &self.coverage,
                 &self.control,
@@ -952,11 +945,7 @@ impl Writer {
             WriterRequest::ReevaluateRebaseline { done } => {
                 let _ = done.send(self.reevaluate_rebaseline().await);
             }
-            WriterRequest::RecordDebt {
-                report,
-                generation,
-                done,
-            } => self.record_debt(report, generation, done).await,
+            WriterRequest::RecordDebt { stamped, done } => self.record_debt(stamped, done).await,
             WriterRequest::OperatorDecision {
                 key,
                 decision,

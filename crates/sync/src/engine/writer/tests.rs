@@ -579,9 +579,7 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         vec![unrepresentable("owed")],
     );
     let mut ledger = crate::cursor::DebtLedger::default();
-    ledger
-        .accrue()
-        .ingest_debt_only(&report, crate::cursor::WalkGeneration::for_test(1), 1);
+    ledger.ingest_debt_only(&report, crate::cursor::WalkGeneration::for_test(1), 1);
     let fence = store
         .inner
         .claim_attachment(&AccountId("acct".into()))
@@ -3948,7 +3946,7 @@ async fn acknowledging_a_survivor_keeps_debt_newer_than_its_folded_proof() {
     let scope = email_scope();
     let domain = CoverageDomain::full(scope.clone());
     let mut ledger = DebtLedger::default();
-    ledger.accrue().ingest_debt_only(
+    ledger.ingest_debt_only(
         &InventoryCoverageReport::degraded(domain.clone(), vec![unrepresentable("owed")]),
         WalkGeneration::for_test(2),
         1,
@@ -4072,9 +4070,7 @@ async fn a_repair_result_never_closes_evidence_it_was_not_planned_against() {
         bifrost_types::CoverageDomain::full(email_scope()),
         vec![unrepresentable("owed")],
     );
-    ledger
-        .accrue()
-        .ingest_debt_only(&report, crate::cursor::WalkGeneration::for_test(1), 2);
+    ledger.ingest_debt_only(&report, crate::cursor::WalkGeneration::for_test(1), 2);
     assert_eq!(
         ledger.entry(&key).expect("owed").generation,
         generation,

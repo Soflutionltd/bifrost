@@ -234,8 +234,10 @@ fn encode_body(out: &mut Vec<u8>, token: &AckToken) {
                     let mut ledger = DebtLedger::default();
                     // One independent ledger per report preserves both order and
                     // duplicate keys, and each report's own walk generation.
-                    // Barriers are recorded by the walk, not ack.
-                    ledger.ingest_report_evidence(&stamped.report, stamped.generation, 0);
+                    // Barriers are recorded by the walk, not ack. The nested
+                    // ledger row carries each obligation's sighting identity,
+                    // so a decoded token is the same evidence as the live one.
+                    ledger.ingest_report_evidence(stamped, 0);
                     ledger
                 })
                 .collect::<Vec<_>>();
@@ -562,22 +564,24 @@ mod tests {
     fn restored_reports_preserve_order_debt_diagnostics_and_history() {
         let issuing = PendingCoverage::new();
         let generation = issuing.next_generation();
-        let reports = vec![
+        let reports = [
             degraded(),
             InventoryCoverageReport::complete(CoverageDomain::full(CursorScope::Account)),
             degraded(),
         ];
+        let stamped: Vec<_> = reports
+            .iter()
+            .map(|report| crate::cursor::coverage::StampedReport {
+                report: report.clone(),
+                generation,
+                origin: Some(crate::cursor::ledger::ReportOrigin::mint()),
+            })
+            .collect();
         let token = issuing.register(
             checkpoint(b"saved"),
             CoverageClaim {
                 lane_generation: None,
-                reports: reports
-                    .iter()
-                    .map(|report| crate::cursor::coverage::StampedReport {
-                        report: report.clone(),
-                        generation,
-                    })
-                    .collect(),
+                reports: stamped.clone(),
                 generation,
             },
         );
@@ -597,8 +601,10 @@ mod tests {
         direct.ingest(&degraded(), generation, 1);
         direct.block(&ObligationKey(b"owed".to_vec()));
         let mut replay = direct.clone();
-        for report in &reports {
-            direct.ingest(report, generation, 99);
+        // The decoded receipt keeps every report's sighting identities, so it
+        // is the same evidence as the live claim, identities included.
+        for report in &stamped {
+            direct.ingest_stamped(report, 99);
         }
         for report in &replayed {
             replay.replay_ack_report(report, 99, true);

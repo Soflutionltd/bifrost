@@ -415,14 +415,12 @@ and ignoring a real re-observation lets this acknowledgement commit a position
 past an unrecorded gap. No sighting displaces another, so there is no
 generation gate to get wrong: an older sighting in another domain stays owed
 beside a newer one. The survivor's acknowledgement later ingests the same
-reports through the ordinary path, so one observation can reopen an entry
-repaired between the two acknowledgements, or refresh a revision a repair in
-flight was bound to: a redundant repair, accepted over loss. Closing that
-needs an identity for each admission (its origin publication) carried through
-absorb, carry-forward and the token codec; a walk generation cannot serve,
-because a later attachment can reissue a generation the durable ledger never
-saw. Across partitions this is the only thing keeping partition A's debt alive
-when B supersedes it.
+reports through the ordinary path, as can a later prefix that folded them, a
+replay of a retired claim's receipt, and the carried copy a later publication
+or reset ingests after receiver departure. Each copy carries its sighting
+identities (see "Sighting identity" below), so a copy of a sighting the entry
+holds open, or one a bound repair closed, changes nothing. Across partitions
+this is the only thing keeping partition A's debt alive when B supersedes it.
 
 #### One entry, many sightings
 
@@ -441,6 +439,8 @@ one, whether it keeps the old domain, takes the new one, or widens to
   different pages. Every admission stamps a fresh revision, even when it
   coalesces at the same stamp: neither a generation nor a target names one
   sighting, and a negative result read before a re-sighting must not close it.
+  The one exception is a copy of a sighting the entry already remembers by
+  identity, which is no admission at all (see "Sighting identity").
   A provider that rotates its repair token per walk grows the list until a
   proof or the repairs drain it.
 - A covering proof closes each sighting it covers at that sighting's own
@@ -452,6 +452,46 @@ one, whether it keeps the old domain, takes the new one, or widens to
   kept across partial closes and reopens. It gates nothing; it keeps
   `latest_generation`, which seeds proof ordering after a restart, and the
   compaction audit from losing a stamp the ledger once held.
+
+#### Sighting identity
+
+One claim report reaches the ledger through several doors in one attachment:
+its own acknowledgement folded (`ClaimLookup::Folded`), a later prefix's, the
+survivor's `Apply`, a replayed receipt, the `carried` slot after
+`carry_and_forget` or `abandon`, a reset's or lineage begin's invalidation
+debt, the writer's `pending_debt` queue. A walk generation cannot tell these
+copies from a new observation (one walk stamp labels several reports, and a
+later attachment can reissue a generation), and the `carried` slot merges
+claims, so no publication's share can be subtracted from it. So each report
+carries an identity instead:
+
+- `CoverageClaim::new` mints a random `ReportOrigin` per report. `absorb`,
+  `debt_only`, `carry_forward`, the journal (`Accrual::DebtOnly`), the
+  `RecordDebt` request and `pending_debt` keep it; a token's per-report ledger
+  row carries it (ledger envelope v34), so a decoded token is the same
+  evidence with the same identities, up to the alias cap below. A report built outside a claim (a partition's terminal summary)
+  has none and is fresh evidence on every admission, the old behaviour.
+- A sighting is `(origin, ordinal)`, the ordinal being the obligation's place
+  in `report.obligations()`, barriers counted. One report may name a key
+  twice with different targets; both are owed.
+- An observation keeps every identity that coalesced into it. An entry keeps
+  `repaired`: the identities of observations a bound repair closed
+  (`close_bound`, so a discharge and a split alike). One repair answers every
+  alias, since coalescing needs the same domain and target and refreshes the
+  revision a result binds to.
+- Admission strips every identity the entry remembers, open or repaired,
+  before anything changes: no reopen, no fresh revision, no generation raise.
+  An observation left with none is dropped; one that never had any is kept.
+- A proof sweep records nothing. The survivor ingests its claim in order, and
+  a proof ahead of a degraded report a folded prefix already admitted must
+  leave that report owed when the survivor reaches it. So a copy of a
+  proof-closed sighting reopens it: a redundant repair per surviving copy, or
+  `OperatorBlocked` in a spent lineage, accepted over loss. That is the residue, reachable when
+  a carried copy outlives a receipt whose acknowledgement proved it.
+- Each list keeps at most `SIGHTING_HISTORY_CAP` identities, oldest evicted.
+  Eviction forgets an identity, never evidence, and compaction drops an entry
+  with its history; a copy presented after either is fresh evidence again.
+  Membership is exact: a false match would suppress a real gap.
 
 ### One atomic transition
 

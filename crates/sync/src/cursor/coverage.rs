@@ -421,6 +421,25 @@ pub struct CoverageClaim {
 pub(crate) struct StampedReport {
     pub(crate) report: InventoryCoverageReport,
     pub(crate) generation: crate::cursor::WalkGeneration,
+    /// Minted when the report first enters a claim and kept by every copy
+    /// (fold, carry, receipt, saved token), so the ledger can tell a second
+    /// door presenting the same report from fresh evidence. `None` only for
+    /// a report built outside a claim. See `ledger::SightingId`.
+    pub(crate) origin: Option<super::ledger::ReportOrigin>,
+}
+
+impl StampedReport {
+    /// A report with no identity: every admission of it is fresh evidence.
+    pub(crate) fn unidentified(
+        report: InventoryCoverageReport,
+        generation: crate::cursor::WalkGeneration,
+    ) -> Self {
+        Self {
+            report,
+            generation,
+            origin: None,
+        }
+    }
 }
 
 impl std::ops::Deref for StampedReport {
@@ -445,7 +464,11 @@ impl CoverageClaim {
     ) -> Self {
         Self {
             lane_generation: None,
-            reports: vec![StampedReport { report, generation }],
+            reports: vec![StampedReport {
+                report,
+                generation,
+                origin: Some(super::ledger::ReportOrigin::mint()),
+            }],
             generation,
         }
     }
@@ -4537,7 +4560,7 @@ pub(crate) fn receipt_debt(id: &AckToken) -> Vec<super::DebtLedger> {
                 .iter()
                 .map(|stamped| {
                     let mut debt = super::DebtLedger::default();
-                    debt.ingest_debt_only(&stamped.report, stamped.generation, 0);
+                    debt.ingest_stamped_debt(stamped, 0);
                     debt
                 })
                 .collect()
@@ -5968,7 +5991,7 @@ mod tests {
         let stamp = |reports: Vec<InventoryCoverageReport>| {
             reports
                 .into_iter()
-                .map(|report| super::StampedReport { report, generation })
+                .map(|report| super::StampedReport::unidentified(report, generation))
                 .collect::<Vec<_>>()
         };
         let mut claim = CoverageClaim {

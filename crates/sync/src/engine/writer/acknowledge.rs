@@ -810,7 +810,8 @@ pub(super) async fn persist_ack_with_gap(
     // a later row's watermark can never answer it `AlreadyPersisted`, durable,
     // for a write that never happened, nor promote a provisional row. The
     // registration was retired at the disturbance with its debt carried; the
-    // receipt's debt is imported again here (re-raising is idempotent) so an
+    // receipt's debt is imported again here (a copy of a sighting the carried
+    // claim already admitted is recognised by its identity) so an
     // obligation that only this receipt records is not lost. An Outlook user
     // whose cold-start inventory was cut short expects the folder to be read
     // again, which the refused successors' scope restart does.
@@ -872,12 +873,14 @@ pub(super) async fn persist_ack_with_gap(
                 // Enterprise users expect a failed save to retry owed work,
                 // never to report coverage progress through an unrelated save.
                 // Keep debt sticky, but apply proof only to the candidate.
-                store
-                    .accrue(ledger)
-                    .ingest_debt_only(&stamped.report, stamped.generation, now);
+                store.accrue(ledger).ingest_debt_only(stamped, now);
             }
+            // In claim order, with identities: a sighting a folded prefix or
+            // a replayed receipt already admitted is not admitted again while
+            // open or after its repair, and one an earlier proof of this
+            // claim closed is re-admitted at its own position.
             for stamped in &claim.reports {
-                candidate.ingest(&stamped.report, stamped.generation, now);
+                candidate.ingest_stamped(stamped, now);
             }
         }
         ClaimLookup::Replay(reports) => {

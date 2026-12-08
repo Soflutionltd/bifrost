@@ -344,17 +344,25 @@ impl WriterHandle {
         .await
     }
 
+    /// Debt of a report with no claim behind it: no identity.
     pub(crate) async fn record_debt(
         &self,
         report: bifrost_types::InventoryCoverageReport,
         generation: crate::cursor::WalkGeneration,
     ) -> Result<Result<(), Error>, Error> {
-        self.request(|done| WriterRequest::RecordDebt {
-            report,
-            generation,
-            done,
-        })
+        self.record_stamped_debt(crate::cursor::coverage::StampedReport::unidentified(
+            report, generation,
+        ))
         .await
+    }
+
+    /// Debt of a claim report, with its identity.
+    pub(crate) async fn record_stamped_debt(
+        &self,
+        stamped: crate::cursor::coverage::StampedReport,
+    ) -> Result<Result<(), Error>, Error> {
+        self.request(|done| WriterRequest::RecordDebt { stamped, done })
+            .await
     }
 
     pub(crate) async fn scope_barrier_blocked(&self, scope: CursorScope) -> Result<bool, Error> {

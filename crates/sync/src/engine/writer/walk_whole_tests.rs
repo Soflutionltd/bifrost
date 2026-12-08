@@ -66,7 +66,7 @@ async fn a_walk_that_lost_a_page_neither_writes_its_row_nor_proves() {
     );
     let domain = CoverageDomain::full(scope());
     let mut ledger = DebtLedger::default();
-    ledger.accrue().ingest_debt_only(
+    ledger.ingest_debt_only(
         &InventoryCoverageReport::degraded(domain.clone(), vec![owed("owed")]),
         WalkGeneration::for_test(1),
         1,
@@ -145,7 +145,7 @@ async fn a_whole_walk_writes_its_row_and_proves() {
     );
     let domain = CoverageDomain::full(scope());
     let mut ledger = DebtLedger::default();
-    ledger.accrue().ingest_debt_only(
+    ledger.ingest_debt_only(
         &InventoryCoverageReport::degraded(domain.clone(), vec![owed("owed")]),
         WalkGeneration::for_test(1),
         1,

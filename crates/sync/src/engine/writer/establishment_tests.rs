@@ -24,7 +24,7 @@ fn owed_ledger() -> DebtLedger {
     .try_build()
     .expect("valid account error classification");
     let mut ledger = DebtLedger::default();
-    ledger.accrue().ingest_debt_only(
+    ledger.ingest_debt_only(
         &InventoryCoverageReport::degraded(
             CoverageDomain::full(scope()),
             vec![bifrost_types::InventoryObligation::Object {

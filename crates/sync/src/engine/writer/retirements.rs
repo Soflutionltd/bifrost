@@ -104,12 +104,7 @@ impl Writer {
         for scope in &retirement.scopes {
             for &lane in &retirement.lanes {
                 let claim = self.coverage.retire_lane_publications(scope, lane);
-                self.pending_debt.extend(
-                    claim
-                        .reports
-                        .into_iter()
-                        .map(|report| (report.report, report.generation)),
-                );
+                self.pending_debt.extend(claim.reports);
                 if lane == PurgeLane::Backfill {
                     self.backfill_permits.revoke_scope(scope);
                     self.completed_backfills.remove(scope);

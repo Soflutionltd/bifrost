@@ -545,9 +545,12 @@ pub(crate) enum WriterRequest {
     /// never persisted, so it may not discharge anything. Over-reporting debt
     /// costs a scope that stays degraded until something re-reads it;
     /// under-reporting it costs objects nobody ever sees again.
+    ///
+    /// The report keeps its claim identity when it has one (a refused
+    /// publication's debt), so the ledger can tell it from a copy another
+    /// door admits.
     RecordDebt {
-        report: bifrost_types::InventoryCoverageReport,
-        generation: crate::cursor::WalkGeneration,
+        stamped: crate::cursor::coverage::StampedReport,
         done: oneshot::Sender<Result<(), Error>>,
     },
     /// Publish one scope's recovered ids and apply that scope's resolutions.
@@ -788,9 +791,9 @@ impl std::fmt::Debug for WriterRequest {
                 .field("scope", &end.scope)
                 .finish(),
             Self::ReevaluateRebaseline { .. } => f.write_str("ReevaluateRebaseline"),
-            Self::RecordDebt { generation, .. } => f
+            Self::RecordDebt { stamped, .. } => f
                 .debug_struct("RecordDebt")
-                .field("generation", generation)
+                .field("generation", &stamped.generation)
                 .finish(),
             Self::RecordBarrier { incident, .. } => f
                 .debug_struct("RecordBarrier")
@@ -825,10 +828,7 @@ impl WriterRequest {
     pub(super) async fn reject_unloaded(
         self,
         error: Error,
-        pending_debt: &mut Vec<(
-            bifrost_types::InventoryCoverageReport,
-            crate::cursor::WalkGeneration,
-        )>,
+        pending_debt: &mut Vec<crate::cursor::coverage::StampedReport>,
     ) {
         match self {
             // `Writer::dispatch` answers an Ack itself, since a valid one must
@@ -889,12 +889,8 @@ impl WriterRequest {
             WriterRequest::AcknowledgePublication { done, .. } => {
                 let _ = done.send(Err(Error::AckStore(Box::new(error))));
             }
-            WriterRequest::RecordDebt {
-                report,
-                generation,
-                done,
-            } => {
-                pending_debt.push((report, generation));
+            WriterRequest::RecordDebt { stamped, done } => {
+                pending_debt.push(stamped);
                 let _ = done.send(Err(error));
             }
             WriterRequest::CrossWaivedBarriers { done, .. }

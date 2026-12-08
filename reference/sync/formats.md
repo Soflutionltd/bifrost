@@ -227,6 +227,7 @@ the older per-entry counters, which disagreed for a split lineage.
 | 31 | `InventorySighting` rebaseline reason | unchanged |
 | 32 | directive restart intent table | empty |
 | 33 | shared vocabulary version 33 (IMAP UID coverage with its message view, coordinate tag 5) | tag 2 decodes as `LegacyUidRange` with unknown view. Legacy UID proofs cannot discharge debt, and only a full walk can discharge legacy UID coverage debt. |
+| 34 | sighting identities: per observation after its error, and the entry's repaired history after its first sighting | none, so each sighting reads as fresh evidence to a later copy |
 
 The payload sections follow the proofs in this order: discharge audits,
 lineage budgets, the backfill then change purge tables, the backfill then
@@ -272,6 +273,13 @@ Notes the table cannot hold:
   would read such a row as corrupt, and attach clears a corrupt ledger with
   every checkpoint of the account.
 - **Versions 30 and 32**: duplicate scopes are corrupt.
+- **Version 34**: each list is a `u32` count then 16-byte report origins with
+  `u32` ordinals, at most `SIGHTING_HISTORY_CAP` long. A list above the cap,
+  one identity listed twice, or two observations of one entry sharing one is
+  corrupt. Acknowledgement tokens nest per-report ledger rows, so tokens carry
+  identities with no token version change; an older binary refuses the
+  nested row as too new, as it does any (see
+  "Sighting identity" in [coverage.md](coverage.md)).
 
 The cursor envelope needed no bump for qualified DAV collections: its
 `FolderType` encoding already represents them. `bifrost_types::wire::ledger`

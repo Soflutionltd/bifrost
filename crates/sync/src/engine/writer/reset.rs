@@ -300,9 +300,7 @@ impl Writer {
         let (debt, outdated) = coverage.invalidate_account_taking_discards();
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
-            store
-                .accrue(ledger)
-                .ingest_debt_only(&stamped.report, stamped.generation, now);
+            store.accrue(ledger).ingest_debt_only(stamped, now);
         }
         // Pass 1 made every request it took stale, and a stale request is
         // refused wherever it is delivered. If the clear fails, the rows past
@@ -361,9 +359,7 @@ impl Writer {
         let carried = !debt.reports.is_empty();
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
-            store
-                .accrue(ledger)
-                .ingest_debt_only(&stamped.report, stamped.generation, now);
+            store.accrue(ledger).ingest_debt_only(stamped, now);
         }
         // Requests recorded during the clear's await, taken with pass 2's raise
         // and stale. After a committed clear their rows are gone and nothing
@@ -487,9 +483,7 @@ impl Writer {
         };
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
-            store
-                .accrue(ledger)
-                .ingest_debt_only(&stamped.report, stamped.generation, now);
+            store.accrue(ledger).ingest_debt_only(stamped, now);
         }
         if !delete_backfill {
             carry_backfill_loss(
@@ -614,9 +608,7 @@ impl Writer {
         if !debt.reports.is_empty() || owes_loss {
             let now = jiff::Timestamp::now().as_second();
             for stamped in &debt.reports {
-                store
-                    .accrue(ledger)
-                    .ingest_debt_only(&stamped.report, stamped.generation, now);
+                store.accrue(ledger).ingest_debt_only(stamped, now);
             }
             if let Err(error) = persist_ledger_only(&account_id, &store, ledger).await {
                 tracing::warn!(
@@ -845,9 +837,7 @@ pub(super) async fn discard_backfill(
     let mut debt = coverage.invalidate_scope_backfill(scope, through);
     let now = jiff::Timestamp::now().as_second();
     for stamped in &debt.reports {
-        store
-            .accrue(ledger)
-            .ingest_debt_only(&stamped.report, stamped.generation, now);
+        store.accrue(ledger).ingest_debt_only(stamped, now);
     }
     let result = async {
         persist_ledger_only(account_id, store, ledger).await?;
@@ -883,9 +873,7 @@ pub(super) async fn discard_backfill(
     if !debt.reports.is_empty() {
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
-            store
-                .accrue(ledger)
-                .ingest_debt_only(&stamped.report, stamped.generation, now);
+            store.accrue(ledger).ingest_debt_only(stamped, now);
         }
         if let Err(error) = persist_ledger_only(account_id, store, ledger).await {
             tracing::warn!(
