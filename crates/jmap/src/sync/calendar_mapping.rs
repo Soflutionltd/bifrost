@@ -330,11 +330,10 @@ pub(super) fn classify_overrides(
     Ok(out)
 }
 
-/// Whether the stored series holds a `recurrenceOverrides` or `excludedDates`
-/// key the read had to drop. A recurrence write replaces both maps from the
-/// shared lists, so it would delete the entry the reader could not carry: an
-/// Outlook-style user who only changed the repeat rule would see the meeting
-/// they cancelled come back. The update refuses such a write.
+/// Whether the stored series holds recurrence date keys or an excluded date
+/// container the read could not project. A recurrence write replaces both
+/// maps from the shared lists. Refuse to discard unreadable data so an
+/// Outlook user keeps their cancelled meetings excluded.
 pub(super) fn stored_keys_unreadable(event: &JmapCalendarEvent) -> bool {
     let unreadable = |key: &String| key.parse::<LocalDateTime>().is_err();
     let overrides = raw_overrides(event)
@@ -342,9 +341,10 @@ pub(super) fn stored_keys_unreadable(event: &JmapCalendarEvent) -> bool {
         .flatten()
         .is_some_and(|map| map.keys().any(unreadable));
     overrides
-        || event
-            .excluded_dates()
-            .is_some_and(|dates| dates.keys().any(unreadable))
+        || match event.excluded_dates() {
+            Err(_) => true,
+            Ok(dates) => dates.is_some_and(|dates| dates.keys().any(unreadable)),
+        }
 }
 
 /// The shared recurrence key a JSCalendar override key names. The key is a
@@ -647,8 +647,14 @@ fn master_from_jmap(
                     .into(),
             ))
         })?;
-    let mut incomplete = false;
-    if let Some(dates) = event.excluded_dates() {
+    let dates = event.excluded_dates();
+    // Keep the readable schedule visible and flag the missing exclusions so
+    // an Outlook user can tell that the occurrence list may be incomplete.
+    let mut incomplete = dates.is_err();
+    if let Err(message) = dates {
+        tracing::warn!("{message}");
+    }
+    if let Ok(Some(dates)) = dates {
         for key in dates.keys() {
             match shared_key(key, is_all_day) {
                 // `excludedDates` and an excluded override can name the same
@@ -824,16 +830,23 @@ fn wall_clock_loses_instant(time: &EventTime) -> bool {
     known_zone(time.timezone()).is_some_and(|zone| resolve_wall(local, Some(&zone)) != Some(at))
 }
 
+// An Outlook user expects exclusions to stay attached to their series.
+// A malformed container gives us no basis to treat those exclusions as empty.
+fn has_excluded_rules(event: &JmapCalendarEvent) -> bool {
+    match event.property("excludedRecurrenceRules") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(rules)) => !rules.is_empty(),
+        Some(_) => true,
+    }
+}
+
 pub(super) fn recurrence_from_jmap(
     event: &JmapCalendarEvent,
     start: &str,
     is_all_day: bool,
     timezone: Option<&str>,
 ) -> Result<EventRecurrence, &'static str> {
-    if event
-        .excluded_recurrence_rules()
-        .is_some_and(|rules| !rules.is_empty())
-    {
+    if has_excluded_rules(event) {
         return Err(
             "JMAP excludedRecurrenceRules cannot be represented by the shared recurrence model",
         );
@@ -1266,26 +1279,23 @@ fn validate_partial_recurrence<'a>(
             "JMAP partial recurrence edits require a stored event",
         )
     })?;
-    let property = |name| stored.property(name).filter(|value| !value.is_null());
     let unsupported_shape =
         || unsupported(operation, "JMAP event contains unmodelled recurrence data");
     // A split-off row (`recurrenceId`) is refused for every recurrence edit
     // in `update`, before this runs.
-    if property("excludedRecurrenceRules")
-        .is_some_and(|value| value.as_array().is_none_or(|rules| !rules.is_empty()))
-    {
+    if has_excluded_rules(stored) {
         return Err(unsupported_shape());
     }
     let rule = single_stored_rule(stored)
         .map_err(|message| unsupported(operation, message))?
         .map(|rule| rule.as_object().ok_or_else(unsupported_shape))
         .transpose()?;
-    let mut has_dates = false;
-    for name in ["recurrenceOverrides", "excludedDates"] {
-        if let Some(value) = property(name) {
-            has_dates |= !value.as_object().ok_or_else(unsupported_shape)?.is_empty();
-        }
-    }
+    let overrides = raw_overrides(stored).map_err(|_| unsupported_shape())?;
+    let excluded = stored.excluded_dates().map_err(|_| unsupported_shape())?;
+    let has_dates = [overrides, excluded]
+        .into_iter()
+        .flatten()
+        .any(|map| !map.is_empty());
     let end = patch.end_edit().is_some();
     if (patch.start.is_some() || patch.is_all_day.is_some()) && (end || has_dates) {
         return Err(unsupported(
@@ -3056,11 +3066,10 @@ pub(super) fn refuse_rekeyed_overrides(
             }
         }
     }
-    let has_keys = |name| {
-        stored
-            .property(name)
-            .and_then(Value::as_object)
-            .is_some_and(|keys| !keys.is_empty())
+    let excluded = match stored.excluded_dates() {
+        // Unreadable exclusions may name occurrences on the stored clock.
+        Err(_) => true,
+        Ok(dates) => dates.is_some_and(|keys| !keys.is_empty()),
     };
     let kept_rule_unsafe = || {
         stored_repeat_rules(stored).any(|rule| {
@@ -3068,13 +3077,18 @@ pub(super) fn refuse_rekeyed_overrides(
                 || (start.is_some_and(start_clock_moves) && decoded_stored_rule(rule).is_none())
         })
     };
-    let keyed = stored
-        .excluded_recurrence_rules()
-        .is_some_and(|rules| !rules.is_empty())
-        || (supplied.is_none()
-            && (has_keys("recurrenceOverrides")
-                || has_keys("excludedDates")
-                || kept_rule_unsafe()));
+    if has_excluded_rules(stored) {
+        return Err(unsupported(
+            operation,
+            "JMAP cannot move the series clock while the event retains unprojectable excludedRecurrenceRules",
+        ));
+    }
+    let keyed = supplied.is_none()
+        && (stored
+            .recurrence_overrides()
+            .is_some_and(|keys| !keys.is_empty())
+            || excluded
+            || kept_rule_unsafe());
     if keyed {
         return Err(unsupported(
             operation,

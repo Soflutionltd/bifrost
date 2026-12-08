@@ -10,7 +10,7 @@
 //!    message is not edited by saving a draft over it. A body or attachment
 //!    edit is planned on that read (removals resolved, the stored side of
 //!    the new body built and checked) before the staging cleanup and any
-//!    upload, so every refusal the stored draft can cause has no effect.
+//!    upload. A header edit checks the source blob on that same read.
 //! 3. Write the replacement guarded by that exact state (`draft_edit` decides
 //!    how), with the stored keywords and mailboxes and a fresh Message-ID. A
 //!    `stateMismatch` re-reads and re-checks from step 2, a bounded number of
@@ -35,7 +35,7 @@ use super::drafts::apply_draft_identity;
 use super::submission::write_leg_error;
 use super::{MailAccount, SubmissionAccount, to_acct_err};
 use crate::core::SetCreate;
-use crate::core::id::ObjectState;
+use crate::core::id::{BlobId, ObjectState};
 use crate::email::{BodyProperty, DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Property};
 use crate::sync::error::{finish_partial, is_state_mismatch, unsupported_error};
 use crate::sync::mail_set::{Guard, execute};
@@ -100,6 +100,7 @@ pub(crate) fn draft_update(
         let saved_at = jiff::Timestamp::now();
         let mut message_id = None;
         let mut added_parts = None;
+        let mut spliced_blob = None;
         let mut attempt = 0;
         let written = loop {
             attempt += 1;
@@ -110,10 +111,30 @@ pub(crate) fn draft_update(
             // the removals resolve against this tree and the rebuilt body is
             // planned and checked. Repeated on every attempt, so a retry
             // never writes a plan made from an earlier read.
-            let plan = if header_only {
-                None
+            let (source_blob, plan) = if header_only {
+                let blob = if empty {
+                    None
+                } else {
+                    // An Outlook user whose draft content is missing expects
+                    // the failed save to leave any staging copy intact.
+                    Some(
+                        stored
+                            .email
+                            .blob_id()
+                            .filter(|blob| !blob.as_str().is_empty())
+                            .ok_or_else(|| {
+                                refused(
+                                    &mail,
+                                    &source,
+                                    UnsupportedReason::DataRepresentation,
+                                    "the server did not return the stored draft's blob",
+                                )
+                            })?,
+                    )
+                };
+                (blob, None)
             } else {
-                Some(plan_rebuilt(&mail, &stored, &patch, &removals)?)
+                (None, Some(plan_rebuilt(&mail, &stored, &patch, &removals)?))
             };
             // Reject stale attachment selections before removing a staging
             // draft or transferring bytes. A retry that already transferred
@@ -139,19 +160,23 @@ pub(crate) fn draft_update(
                 OP,
             )
             .await?;
-            if empty {
-                // Nothing to write, but the handle was proved a live,
-                // editable draft before success is claimed for it.
-                return Ok(DraftUpdated::in_place(DraftHandle(
-                    mail.public_id(source.as_str()),
-                )));
-            }
             // Each writer mints from the From it will emit. Keep the id
             // across retries: a state mismatch created no replacement, and
             // we re-read the same Email, whose headers are immutable.
-            let outcome = match plan {
-                None => write_spliced(&mail, &stored, &patch, &mut message_id, saved_at).await,
-                Some(plan) => {
+            let outcome = match (source_blob, plan) {
+                (Some(blob), _) => {
+                    write_spliced(
+                        &mail,
+                        &source,
+                        blob,
+                        &stored,
+                        &patch,
+                        &mut spliced_blob,
+                        saved_at,
+                    )
+                    .await
+                }
+                (None, Some(plan)) => {
                     // A state mismatch invalidates the stored body plan, but
                     // the caller's attachments have already been transferred.
                     // Reuse them so one save doesn't transfer the same bytes twice.
@@ -170,6 +195,12 @@ pub(crate) fn draft_update(
                     let body = plan.finish(added.clone());
                     write_rebuilt(&mail, &stored, &patch, body, &mut message_id, saved_at).await
                 }
+                (None, None) => {
+                    // The no-op still proves the handle names a live, editable draft.
+                    return Ok(DraftUpdated::in_place(DraftHandle(
+                        mail.public_id(source.as_str()),
+                    )));
+                }
             };
             match outcome {
                 Ok(written) => break written,
@@ -186,7 +217,7 @@ pub(crate) fn draft_update(
         let mut updated = retire(&mail, &source, written).await;
         // Every replacement reports the Message-ID it was written with: an
         // unidentified one can be found by it, and only by it.
-        if let Some(message_id) = message_id {
+        if let Some(message_id) = spliced_blob.map(|splice| splice.message_id).or(message_id) {
             updated = updated.written_with(message_id);
         }
         Ok(if verified {
@@ -474,58 +505,38 @@ fn data_refusal(mail: &MailAccount, id: &EmailId, message: &'static str) -> Writ
     ))
 }
 
+struct Spliced {
+    source_blob: BlobId,
+    uploaded_blob: BlobId,
+    message_id: String,
+}
+
 /// Header-only edit: the stored message with its top-level header block
 /// rewritten, imported as a new Email. Every body octet is kept.
 async fn write_spliced(
     mail: &MailAccount,
+    id: &EmailId,
+    blob: &BlobId,
     stored: &Stored,
     patch: &DraftPatch,
-    message_id: &mut Option<String>,
+    spliced_blob: &mut Option<Spliced>,
     saved_at: jiff::Timestamp,
 ) -> Result<Written, Write> {
-    let id = stored
-        .email
-        .id()
-        .cloned()
-        .unwrap_or_else(|| EmailId::new(""));
-    let blob = stored.email.blob_id().ok_or_else(|| {
-        data_refusal(
-            mail,
-            &id,
-            "the server did not return the stored draft's blob",
-        )
-    })?;
-    let raw = mail
-        .client()
-        .download(&crate::blob::BlobRef::new(mail.id().clone(), blob.clone()))
-        .await
-        .map_err(|error| Write::Failed(to_acct_err(OP)(error)))?;
-    let message_id = message_id.get_or_insert_with(|| {
-        mint_message_id(patch, || {
-            let headers =
-                bifrost_mime::HeaderMap::parse(bifrost_mime::split_header_block(&raw).header);
-            if headers.get_all("From").count() != 1 {
-                return None;
-            }
-            single_author(headers.addresses_checked("From").ok()?)
-        })
-    });
-    let date = bifrost_mime::format_rfc5322_date(jiff::Timestamp::now())
-        .and_then(|date| draft_edit::written_header_fields(patch, message_id, &date))
-        .map_err(|error| Write::Failed(protocol_stamped(error)))?;
-    let mut dropped = draft_edit::patched_header_names(patch);
-    dropped.extend(["Date", "Message-ID"]);
-    let spliced = draft_edit::splice_headers(&raw, &dropped, &date)
-        .map_err(|message| data_refusal(mail, &id, message))?;
-    let upload = mail
-        .upload(spliced, Some("message/rfc822"))
-        .await
-        .map_err(|error| Write::Failed(to_acct_err(OP)(error)))?;
+    // The Email's octets are immutable. An Outlook user saving a header
+    // edit should transfer them once even when the account state moves.
+    let spliced = match spliced_blob.take() {
+        Some(spliced) if &spliced.source_blob == blob => spliced,
+        previous => {
+            let message_id = previous.as_ref().map(|spliced| spliced.message_id.as_str());
+            upload_spliced(mail, id, blob, patch, message_id).await?
+        }
+    };
+    let spliced = spliced_blob.insert(spliced);
 
     let mut import =
         crate::email::import::EmailImportRequest::new().if_in_state(stored.state.clone());
     let create_id = {
-        let entry = import.email(upload.blob_id.clone());
+        let entry = import.email(spliced.uploaded_blob.clone());
         entry.mailbox_ids(stored_mailboxes(&stored.email));
         entry.keywords(stored_keywords(&stored.email));
         entry.received_at(saved_at);
@@ -534,7 +545,7 @@ async fn write_spliced(
     let mut response = match mail.call(import).await {
         Ok(response) => response,
         Err(error) if is_state_mismatch(&error) => return Err(Write::Moved(Box::new(error))),
-        Err(error) => return Err(write_failed(error, mail, &id, message_id)),
+        Err(error) => return Err(write_failed(error, mail, id, &spliced.message_id)),
     };
     mail.email_states
         .observe_set(state_cache::set_transition(
@@ -545,10 +556,10 @@ async fn write_spliced(
     let new_state = Some(response.new_state().clone());
     let email = response
         .created(&create_id)
-        .map_err(|error| write_failed(error, mail, &id, message_id))?;
+        .map_err(|error| write_failed(error, mail, id, &spliced.message_id))?;
     // RFC 8621 section 4.8: a server that repaired the message reports a
     // different blob. That copy is not verified as the edit we wrote.
-    let verified = email.blob_id() == Some(&upload.blob_id);
+    let verified = email.blob_id() == Some(&spliced.uploaded_blob);
     Ok(Written {
         created: crate::sync::error::created_or_unidentified(
             email.id().map(EmailId::as_str),
@@ -557,6 +568,49 @@ async fn write_spliced(
         ),
         new_state,
         verified,
+    })
+}
+
+async fn upload_spliced(
+    mail: &MailAccount,
+    id: &EmailId,
+    blob: &BlobId,
+    patch: &DraftPatch,
+    message_id: Option<&str>,
+) -> Result<Spliced, Write> {
+    let raw = mail
+        .client()
+        .download(&crate::blob::BlobRef::new(mail.id().clone(), blob.clone()))
+        .await
+        .map_err(|error| Write::Failed(to_acct_err(OP)(error)))?;
+    let message_id = message_id.map_or_else(
+        || {
+            mint_message_id(patch, || {
+                let headers =
+                    bifrost_mime::HeaderMap::parse(bifrost_mime::split_header_block(&raw).header);
+                if headers.get_all("From").count() != 1 {
+                    return None;
+                }
+                single_author(headers.addresses_checked("From").ok()?)
+            })
+        },
+        str::to_owned,
+    );
+    let date = bifrost_mime::format_rfc5322_date(jiff::Timestamp::now())
+        .and_then(|date| draft_edit::written_header_fields(patch, &message_id, &date))
+        .map_err(|error| Write::Failed(protocol_stamped(error)))?;
+    let mut dropped = draft_edit::patched_header_names(patch);
+    dropped.extend(["Date", "Message-ID"]);
+    let spliced = draft_edit::splice_headers(&raw, &dropped, &date)
+        .map_err(|message| data_refusal(mail, id, message))?;
+    let upload = mail
+        .upload(spliced, Some("message/rfc822"))
+        .await
+        .map_err(|error| Write::Failed(to_acct_err(OP)(error)))?;
+    Ok(Spliced {
+        source_blob: blob.clone(),
+        uploaded_blob: upload.blob_id,
+        message_id,
     })
 }
 

@@ -871,7 +871,12 @@ fixed zone, including fractional offsets, the write is refused
 An offset echo of the same wall time and instant keeps a stored fixed zone
 when the recurrence is kept, cleared or replaced. A UTC series keeps its
 clock when the default offset encoding lands on the stored pair. A recurrence
-restated with that start uses the stored UTC clock for its rule and keys. A stored split-off's midnight `recurrenceId` is typed by the row's own `showWithoutTime`: draft-26 section 1.4.1 lets same-`uid` objects share an account only when each carries a distinct non-null `recurrenceId`, so no base is in the account to consult, and an instance that changed all-day mode gets a different key type from its original series slot (an accepted limit, `reference/types.md`). Patched overrides use the base's mode. A date key is written as midnight, a key both added and excluded is refused, a repeated key is written once, an RDATE period is refused `Unsupported` (an override with a `duration` reads back as an edited occurrence, not a period), and a recurrence replacement also writes `excludedDates: null`, since the read folded those into `exdate`. Unsupported outbound RRULE parts are rejected before Set construction, and the payload builders reject a failed conversion again on their own - a rule that does not convert is an error, never a cleared or omitted recurrence - so the refusal does not depend on `validate_shared_recurrence` having run first. Multiple rules, excluded rules, and unrecognized inbound recurrence components return `Unsupported` rather than being silently discarded. A patch's recurrence is read through `EventPatch::recurrence_write` (`reference/types.md`): `RecurrenceEdit::Clear` writes the rule property and `recurrenceOverrides` as `null`, and a `RecurrenceEdit::Set` with no rule and no dates (a copied read) is no edit, dropped by `update` before it plans its read. A `Set` carrying a schedule and marked `incomplete` (copied from a read that dropped a key or aliased two) is refused `Unsupported` before any I/O: its dates are what the read kept, and replayed after the stored keys were repaired, or onto another series, it would delete the rest; the read-time guard sees only the state being written over. `create` refuses a recurrence marked `incomplete` the same way before any I/O, even one with no rule and no dates (`reference/types.md`, "Recurrence on create").
+restated with that start uses the stored UTC clock for its rule and keys. A stored split-off's midnight `recurrenceId` is typed by the row's own `showWithoutTime`: draft-26 section 1.4.1 lets same-`uid` objects share an account only when each carries a distinct non-null `recurrenceId`, so no base is in the account to consult, and an instance that changed all-day mode gets a different key type from its original series slot (an accepted limit, `reference/types.md`). Patched overrides use the base's mode. A date key is written as midnight, a key both added and excluded is refused, a repeated key is written once, an RDATE period is refused `Unsupported` (an override with a `duration` reads back as an edited occurrence, not a period), and a recurrence replacement also writes `excludedDates: null`, since the read folded those into `exdate`. Unsupported outbound RRULE parts are rejected before Set construction, and the payload builders reject a failed conversion again on their own - a rule that does not convert is an error, never a cleared or omitted recurrence - so the refusal does not depend on `validate_shared_recurrence` having run first. Multiple rules, excluded rules, and unrecognized inbound recurrence components return `Unsupported` rather than being silently discarded. A patch's recurrence is read through `EventPatch::recurrence_write` (`reference/types.md`): `RecurrenceEdit::Clear` writes the rule property and `recurrenceOverrides` as `null`, and a `RecurrenceEdit::Set` with no rule and no dates (a copied read) is no edit, dropped by `update` before it plans its read. A `Set` carrying a schedule and marked `incomplete` is refused `Unsupported` before any I/O: its dates are what the read kept, and replayed after the stored keys were repaired, or onto another series, it would delete the rest; the read-time guard sees only the state being written over. `create` refuses a recurrence marked `incomplete` the same way before any I/O, even one with no rule and no dates (`reference/types.md`, "Recurrence on create").
+
+A non-null, non-object `excludedDates` marks the readable recurrence
+`incomplete`. Updates refuse to overwrite that container or move the
+series clock while retaining it. An Outlook user can still see the series
+and tell that its list of cancelled meetings may be incomplete.
 
 The mapper accepts the draft-26 `recurrenceRule` object and the legacy
 one-element `recurrenceRules` array. Edits use the stored spelling so that
@@ -879,6 +884,12 @@ the repeat pattern the user sees is the one the write changes. When both
 spellings contain a rule, hydration and recurrence edits return `Unsupported`.
 Creates and edits with neither spelling on the stored row use the singular
 property. The Calendars capability has no dialect flag.
+
+Only an absent, null or empty array of legacy `excludedRecurrenceRules` means
+no exclusions. A malformed container or nonempty array makes hydration
+unsupported and blocks moves to a different series clock, even with a
+replacement recurrence. An Outlook user expects cancelled occurrences to
+stay excluded when the series moves.
 
 **Rule-only and end-only recurrence edits.** Both read the native event and
 guard the write with its state. The patch writes only the rule property for
@@ -1675,14 +1686,19 @@ The flow:
    one part twice refuses the whole edit; nothing is ever skipped. Removals
    apply first, then the full-list and Content-ID rules to what remains.
    The body plan and removal checks run after each read and eligibility
-   check. The attachment preflight decodes uploaded handles and checks their
+   check. A header splice requires a nonempty source `blobId` before
+   staging cleanup. An Outlook user expects a save that fails for missing
+   source content to leave their staging copy intact. The attachment
+   preflight decodes uploaded handles and checks their
    source accounts in the current session before staging cleanup or any
    upload. A stale attachment selection can then fail without changing the
    draft's staging Emails. Cross-account `Blob/copy` runs after cleanup, with
    a live route check at use. A `stateMismatch` re-reads and re-checks the
    draft within the attempt limit. The new body plan reuses the transferred
    attachment blobs for that save, avoiding duplicate transfers when cleanup
-   or concurrent mail activity advances the Email state.
+   or concurrent mail activity advances the Email state. A header-only edit
+   reuses its spliced upload for the same source blob. Each import uses the
+   latest Email state, keywords and mailboxes after checking eligibility again.
 3. Retire the original only when the replacement is identified, distinct
    from the original, and stored as written (an import whose answered
    `blobId` differs was repaired by the server, RFC 8621 section 4.8, and is

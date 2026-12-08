@@ -340,7 +340,7 @@ pub(crate) fn update(
         if patch.recurrence_write().is_some() && stored_keys_unreadable(&current) {
             return Err(unsupported(
                 operation,
-                "this JMAP series holds a recurrence date key the shared model cannot carry; replacing its recurrence would delete it",
+                "replacing this JMAP series' recurrence would discard unreadable recurrence date data",
             ));
         }
         let jmap_patch = jmap_patch_from_event_patch(&patch, &context, operation)?;

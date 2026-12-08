@@ -112,12 +112,14 @@ impl CalendarEvent {
         self.properties.get("recurrenceOverrides")?.as_object()
     }
 
-    pub(crate) fn excluded_recurrence_rules(&self) -> Option<&Vec<serde_json::Value>> {
-        self.properties.get("excludedRecurrenceRules")?.as_array()
-    }
-
-    pub(crate) fn excluded_dates(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
-        self.properties.get("excludedDates")?.as_object()
+    pub(crate) fn excluded_dates(
+        &self,
+    ) -> Result<Option<&serde_json::Map<String, serde_json::Value>>, &'static str> {
+        match self.property("excludedDates") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Object(dates)) => Ok(Some(dates)),
+            Some(_) => Err("JMAP excludedDates is not an object"),
+        }
     }
 
     pub(crate) fn priority(&self) -> Option<u64> {

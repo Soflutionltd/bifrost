@@ -1259,6 +1259,108 @@ fn a_named_zone_series_move_over_kept_keys_is_refused() {
 }
 
 #[test]
+fn malformed_excluded_rules_fail_hydration_and_clock_moves() {
+    let start =
+        |wall: &str| EventTime::from_observed(wall.to_string(), Some("Europe/Paris".into()));
+    let restated = EventRecurrence {
+        rrule: Some("FREQ=DAILY".into()),
+        ..Default::default()
+    };
+    for (rules, supported) in [
+        (Value::Null, true),
+        (json!([]), true),
+        (json!({}), false),
+        (json!(false), false),
+        (json!("weekly"), false),
+    ] {
+        let event = jmap_event(json!({
+            "id": "e1",
+            "start": "2026-06-01T09:00:00",
+            "timeZone": "Europe/Paris",
+            "duration": "PT1H",
+            "recurrenceRule": { "frequency": "daily" },
+            "excludedRecurrenceRules": rules,
+        }));
+        let read = series_from_jmap(event.clone(), AccountOperation::EventGet);
+        if supported {
+            assert!(read.is_ok(), "{rules}");
+        } else {
+            let error = read.expect_err("unprojectable exclusions");
+            assert_eq!(
+                *error.kind(),
+                AccountErrorKind::Unsupported(AccountOperation::EventGet),
+            );
+        }
+        for recurrence in [None, Some(&restated)] {
+            let moved = rekey_gate(&start("2026-06-01T10:00:00"), recurrence, &event);
+            assert_eq!(moved.is_ok(), supported, "{rules}");
+            assert!(rekey_gate(&start("2026-06-01T09:00:00"), recurrence, &event).is_ok());
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_excluded_dates_are_incomplete_and_block_schedule_writes() {
+    for (dates, malformed) in [
+        (Value::Null, false),
+        (json!({}), false),
+        (json!([]), true),
+        (json!(false), true),
+    ] {
+        let properties = json!({
+            "start": "2026-06-01T09:00:00",
+            "duration": "PT1H",
+            "recurrenceRule": {"frequency": "daily"},
+            "excludedDates": dates,
+        });
+        let mut event = properties.clone();
+        event["id"] = json!("one");
+        let series = series_from_jmap(jmap_event(event), AccountOperation::EventGet)
+            .expect("readable master");
+        assert_eq!(series.master.recurrence.incomplete, malformed, "{dates}");
+        if !malformed {
+            continue;
+        }
+        let mut transport = ScriptedQueryTransport::new(Vec::new()).with_origin();
+        transport.event_properties = serde_json::from_value(properties).expect("properties");
+        for patch in [
+            EventPatch {
+                start: Some(time("2026-06-01T10:00:00")),
+                end: Some(time("2026-06-01T11:00:00")),
+                ..Default::default()
+            },
+            EventPatch {
+                recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+                    rrule: Some("FREQ=WEEKLY".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            EventPatch {
+                recurrence: Some(RecurrenceEdit::Clear),
+                ..Default::default()
+            },
+        ] {
+            let error = update(transport.account(), EventId("one".into()), patch)
+                .await
+                .expect_err("unsafe schedule write");
+            assert_eq!(
+                *error.kind(),
+                AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            );
+        }
+        assert_eq!(
+            transport
+                .calls()
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>(),
+            ["CalendarEvent/get"; 3]
+        );
+    }
+}
+
+#[test]
 fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
     let monday = time("2026-06-01T00:30:00+01:00");
     let rule = |rrule: &str| EventRecurrence {

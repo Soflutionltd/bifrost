@@ -19,7 +19,9 @@ Content-Type: multipart/related; type=\"text/html\"; boundary=\"r\"\r\n\
 struct DraftServer {
     calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     uploads: Arc<Mutex<Vec<Vec<u8>>>>,
+    downloads: Arc<AtomicUsize>,
     stored: serde_json::Value,
+    stored_after_cleanup: Option<serde_json::Value>,
     raw: String,
     pending: bool,
     /// Writes to answer `stateMismatch` before one is accepted.
@@ -51,7 +53,9 @@ impl DraftServer {
         Self {
             calls: Arc::default(),
             uploads: Arc::default(),
+            downloads: Arc::default(),
             stored,
+            stored_after_cleanup: None,
             raw: RAW.into(),
             pending: false,
             mismatches: Arc::default(),
@@ -202,10 +206,17 @@ impl crate::test_wire::ServerDouble for DraftServer {
                         "notFound": if missing { json!(["d1"]) } else { json!([]) }
                     }, call[2]])
                 }
-                "Email/get" => json!([method, {
-                    "accountId": "primary", "state": self.read_state(), "list": [self.stored.clone()],
-                    "notFound": []
-                }, call[2]]),
+                "Email/get" => {
+                    let stored = if self.staging_destroyed.load(Ordering::SeqCst) {
+                        self.stored_after_cleanup.as_ref().unwrap_or(&self.stored)
+                    } else {
+                        &self.stored
+                    };
+                    json!([method, {
+                        "accountId": "primary", "state": self.read_state(),
+                        "list": [stored], "notFound": []
+                    }, call[2]])
+                }
                 "Email/import" => self.write_answer(&method, &args, call)?,
                 "Email/set" if args["create"].is_object() => {
                     self.write_answer(&method, &args, call)?
@@ -249,6 +260,7 @@ impl crate::test_wire::ServerDouble for DraftServer {
     }
 
     fn download(&self, _url: &str) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+        self.downloads.fetch_add(1, Ordering::SeqCst);
         Ok(bytes::Bytes::copy_from_slice(self.raw.as_bytes()))
     }
 }
@@ -668,38 +680,44 @@ async fn a_survival_read_naming_the_original_in_both_lanes_is_not_a_removal() {
 
 #[tokio::test]
 async fn a_moved_state_rereads_and_rechecks_before_writing_again() {
-    let server = DraftServer::new(stored_header_only());
-    server.mismatches.store(1, Ordering::SeqCst);
-    let _updated = update(&server, subject_only()).await.unwrap();
-    assert_eq!(
-        server.methods(),
-        [
-            "Email/get",
-            "EmailSubmission/query",
-            "Email/query",
-            "Email/import",
-            "Email/get",
-            "EmailSubmission/query",
-            "Email/query",
-            "Email/import",
-            "Email/set"
-        ]
-    );
-    // One logical edit keeps one Message-ID across its attempts.
-    let message_ids = server
-        .uploads
-        .lock()
-        .unwrap()
+    let mut server = DraftServer::new(stored_header_only());
+    server.stagings = vec!["st1"];
+    let mut latest = stored_header_only();
+    latest["mailboxIds"] = json!({"other-drafts": true});
+    latest["keywords"] = json!({"$draft": true});
+    server.stored_after_cleanup = Some(latest);
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert!(updated.stored_as_written);
+    assert!(matches!(updated.original, OriginalDraft::Replaced));
+    assert_eq!(server.args("Email/get").len(), 2);
+    let source_checks = server
+        .args("EmailSubmission/query")
+        .into_iter()
+        .filter(|args| args["filter"]["conditions"][0]["emailIds"] == json!(["d1"]))
+        .count();
+    assert_eq!(source_checks, 2);
+    let imports = server.args("Email/import");
+    assert_eq!(imports.len(), 2);
+    assert_eq!(imports[0]["ifInState"], "s1");
+    assert_eq!(imports[1]["ifInState"], "s-after-cleanup");
+    let entries: Vec<_> = imports
         .iter()
-        .map(|raw| {
-            String::from_utf8_lossy(raw)
-                .lines()
-                .find(|line| line.starts_with("Message-ID:"))
-                .map(str::to_string)
+        .map(|import| {
+            import["emails"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()
         })
-        .collect::<Vec<_>>();
-    assert_eq!(message_ids.len(), 2);
-    assert_eq!(message_ids[0], message_ids[1]);
+        .collect();
+    assert_eq!(entries[0]["blobId"], "up1");
+    assert_eq!(entries[1]["blobId"], entries[0]["blobId"]);
+    assert_eq!(entries[1]["receivedAt"], entries[0]["receivedAt"]);
+    assert_eq!(entries[1]["mailboxIds"], json!({"other-drafts": true}));
+    assert_eq!(entries[1]["keywords"], json!({"$draft": true}));
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(server.uploads.lock().unwrap().len(), 1);
 
     let server = DraftServer::new(stored_header_only());
     server.mismatches.store(ATTEMPTS, Ordering::SeqCst);
@@ -1255,6 +1273,31 @@ async fn draft_attachment_preflight_refuses_before_cleanup_or_upload() {
         assert_eq!(error.kind(), &expected);
         assert!(server.args("Email/set").is_empty());
         assert!(server.uploads.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn header_edit_needs_source_blob_before_staging_cleanup() {
+    for blob in [None, Some("")] {
+        let mut stored = stored_header_only();
+        if let Some(blob) = blob {
+            stored["blobId"] = json!(blob);
+        } else {
+            stored.as_object_mut().unwrap().remove("blobId");
+        }
+        let mut server = DraftServer::new(stored);
+        server.stagings = vec!["st1"];
+        let error = update(&server, subject_only()).await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(
+                bifrost_types::AccountOperation::DraftUpdate
+            )
+        );
+        assert!(server.args("Email/set").is_empty());
+        assert_eq!(server.downloads.load(Ordering::SeqCst), 0);
+        assert!(server.uploads.lock().unwrap().is_empty());
+        assert!(server.args("Email/import").is_empty());
     }
 }
 
