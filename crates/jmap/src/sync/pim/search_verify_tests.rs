@@ -369,13 +369,62 @@ async fn a_thread_matches_once_across_pages() {
         let page = search(registry(&fixture), request)
             .await
             .expect("verified thread search succeeds");
-        threads.extend(page.items);
-        cursor = page.next_cursor;
+        assert!(page.unplaced.is_empty());
+        threads.extend(page.page.items);
+        cursor = page.page.next_cursor;
         if cursor.is_none() {
             break;
         }
     }
     assert_eq!(threads, vec![thread("T1"), thread("T4")]);
+}
+
+/// A matching candidate the server answered without a `threadId` is
+/// verified like any other and reported unplaced, once, by its qualified
+/// email id, while the walk goes on to later threads; a thread-less
+/// candidate that does not match is not reported; and a message search
+/// never needed the thread at all.
+#[tokio::test]
+async fn a_thread_less_match_is_reported_unplaced_and_the_walk_goes_on() {
+    let mut mails = mailbox();
+    mails[2].thread = "";
+    mails[3].thread = "";
+    let fixture = Fixture::new(mails);
+    let mut threads = Vec::new();
+    let mut unplaced = Vec::new();
+    let mut cursor = None;
+    for _ in 0..20 {
+        let mut request = SearchRequest::filter(name("invoice"));
+        request.limit = Some(1);
+        request.page_cursor = cursor;
+        let page = search(registry(&fixture), request)
+            .await
+            .expect("a thread-less match does not fail the page");
+        assert!(
+            page.page.items.len() + page.unplaced.len() <= 1,
+            "the limit bounds unplaced hits too"
+        );
+        threads.extend(page.page.items);
+        unplaced.extend(page.unplaced);
+        cursor = page.page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(threads, vec![thread("T1"), thread("T4")]);
+    assert_eq!(
+        unplaced
+            .iter()
+            .map(|hit| hit.id.clone())
+            .collect::<Vec<_>>(),
+        vec![object("M3")]
+    );
+    assert_eq!(
+        *unplaced[0].error.kind(),
+        AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::ContractViolation)
+    );
+    let hits = walk_messages(&fixture, name("invoice"), 50).await;
+    assert_eq!(hits, vec![object("M1"), object("M3"), object("M5")]);
 }
 
 /// A multipart part without its children is missing evidence, never "no

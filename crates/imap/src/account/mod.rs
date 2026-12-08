@@ -1483,8 +1483,10 @@ impl Account for ImapAccount {
     fn search(
         &self,
         request: SearchRequest,
-    ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
-        search::search(self.clone(), request)
+    ) -> AccountFuture<Result<bifrost_types::ThreadSearchPage, AccountError>> {
+        // IMAP threads are built from member UIDs, so every hit is placed.
+        let page = search::search(self.clone(), request);
+        Box::pin(async move { page.await.map(bifrost_types::ThreadSearchPage::placed) })
     }
 
     fn search_messages(

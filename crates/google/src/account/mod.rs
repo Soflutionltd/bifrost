@@ -1018,10 +1018,13 @@ impl Account for GoogleAccount {
     fn search(
         &self,
         request: SearchRequest,
-    ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ThreadSearchPage, AccountError>> {
+        // Gmail searches threads directly (`threads.list`), so every hit
+        // arrives with its thread id and none is unplaced.
+        let page = pim::search(Arc::clone(&self.client), self.page_owner.clone(), request);
         self.shutdown_future(
             AccountOperation::Search,
-            pim::search(Arc::clone(&self.client), self.page_owner.clone(), request),
+            Box::pin(async move { page.await.map(bifrost_types::ThreadSearchPage::placed) }),
         )
     }
 

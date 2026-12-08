@@ -1070,6 +1070,15 @@ directory gateways use this signal for collection-level 507 truncation and
 local overflow beyond the global caller limit. A skipped gateway uses
 `ErrorScope::DirectoryGateway { url }`, so its omission is identifiable.
 
+Thread search answers a `ThreadSearchPage`, which adds one lane beside its
+`Page<ThreadId>`: `unplaced`, the confirmed matches the provider could not
+place in a thread, each its owner-qualified message id plus a
+`Protocol(ContractViolation)` scoped to that message. It is advisory, like
+`skipped_scopes`: the page and its continuation stand, and an unplaced hit
+is a known match (shown as a lone message), not a scope whose results are
+unknown. A page whose every hit is unplaced has empty `items` and is still a
+success.
+
 ## Caller mutation preconditions
 
 A supplied shared patch or bulk target `expected_version` must either reach a native atomic

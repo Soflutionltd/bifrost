@@ -229,7 +229,7 @@ impl Account for Stub {
         draft_send(_d: crate::DraftHandle, _s: Option<bool>, _t: Option<std::time::SystemTime>, _date: Option<std::time::SystemTime>) -> crate::SendReceipt;
         cancel_scheduled_send(_h: crate::ScheduledSendHandle) -> crate::CancelSendReceipt;
         reschedule_send(_h: crate::ScheduledSendHandle, _s: std::time::SystemTime) -> crate::ScheduledSendHandle;
-        search(_r: crate::SearchRequest) -> crate::Page<crate::ThreadId>;
+        search(_r: crate::SearchRequest) -> crate::ThreadSearchPage;
         search_messages(_r: crate::SearchRequest) -> crate::Page<crate::ObjectId>;
         containers_list() -> crate::ContainerList;
         container_create(

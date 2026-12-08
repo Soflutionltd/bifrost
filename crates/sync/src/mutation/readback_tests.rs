@@ -270,7 +270,7 @@ impl Account for ScriptAccount {
     fn search(
         &self,
         _request: SearchRequest,
-    ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ThreadSearchPage, AccountError>> {
         unreachable!("unexpected account door")
     }
     fn search_messages(

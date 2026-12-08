@@ -216,7 +216,7 @@ macro_rules! dav_unsupported_account_methods {
     fn search(
         &self,
         _request: SearchRequest,
-    ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ThreadSearchPage, AccountError>> {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_future(AccountOperation::Search)
     }
 

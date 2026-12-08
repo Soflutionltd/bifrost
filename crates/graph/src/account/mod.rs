@@ -1242,7 +1242,7 @@ impl Account for GraphAccount {
     fn search(
         &self,
         request: SearchRequest,
-    ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ThreadSearchPage, AccountError>> {
         let account = self.clone();
         Box::pin(async move { pim::search(account, request).await })
     }

@@ -7,6 +7,7 @@
 //! treat `OpaqueProgressBytes` in the inventory pipeline.
 
 use crate::error::{AccountError, ErrorScope};
+use crate::ids::{ObjectId, ThreadId};
 
 /// Opaque continuation for one caller-owned page walk.
 ///
@@ -125,6 +126,60 @@ pub struct SkippedScope {
     /// recovery classification and diagnostics (for a revoked shared
     /// mailbox: terminal `NoPermission` plus the provider's native
     /// code). Advisory here - the walk continued - so it never rides
+    /// the call's `Err` arm.
+    pub error: AccountError,
+}
+
+/// One page of a thread-shaped search (`Account::search`).
+///
+/// A thread search is a message query projected onto threads, and a hit can
+/// be a confirmed match whose thread the provider did not report (a JMAP
+/// email without the mandatory `threadId`, a Graph message without a usable
+/// `conversationId`). Such a hit cannot ride `page.items` (its thread is
+/// exactly what is unknown, and a stand-in id would name a thread no thread
+/// door can open) nor `page.failed_ids` (that lane is in the item, i.e.
+/// thread, namespace), and failing the page for it would withhold the
+/// page's good threads and its continuation, so a server that keeps
+/// returning the hit would block the rest of the walk. An enterprise user
+/// expects the match to stay visible as a lone message and the search to go
+/// on, so it rides `unplaced`.
+///
+/// A separate envelope rather than a `Page` lane: the question never arises
+/// for any other paged surface, and every other `Page` constructor would
+/// have to answer it. Not `#[non_exhaustive]`, for the same reason as
+/// `Page`.
+#[derive(Debug, Clone)]
+pub struct ThreadSearchPage {
+    /// The placed threads, continuation, total estimate and the walk's own
+    /// loss lanes, exactly as for any other page.
+    pub page: Page<ThreadId>,
+    /// Confirmed matches this page consumed that could not be placed in a
+    /// thread, deduplicated by message id, in walk order. Independent of
+    /// `page.items`: a page whose every hit is unplaced has empty `items`
+    /// and still carries whatever continuation the walk earned.
+    pub unplaced: Vec<UnplacedHit>,
+}
+
+impl ThreadSearchPage {
+    /// A page whose every hit was placed.
+    #[must_use]
+    pub fn placed(page: Page<ThreadId>) -> Self {
+        Self {
+            page,
+            unplaced: Vec::new(),
+        }
+    }
+}
+
+/// A thread-search hit the provider matched but could not place in a
+/// thread. Not `#[non_exhaustive]`: protocol Account impls construct it.
+#[derive(Debug, Clone)]
+pub struct UnplacedHit {
+    /// The matched message, owner-qualified exactly as `search_messages`
+    /// would return it, so every message door can open it.
+    pub id: ObjectId,
+    /// Why it could not be placed (a `Protocol(ContractViolation)` scoped
+    /// to the message). Advisory: the walk continued, so it never rides
     /// the call's `Err` arm.
     pub error: AccountError,
 }

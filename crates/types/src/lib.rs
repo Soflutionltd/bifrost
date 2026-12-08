@@ -217,7 +217,7 @@ pub use mutation::{
 };
 
 // Pagination.
-pub use page::{Page, PageCursor, SkippedScope};
+pub use page::{Page, PageCursor, SkippedScope, ThreadSearchPage, UnplacedHit};
 
 // Search request AST.
 pub use search::{

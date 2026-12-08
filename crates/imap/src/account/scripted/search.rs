@@ -221,6 +221,8 @@ async fn folder_search_missing_response_keeps_healthy_results() {
             )));
             if op == AccountOperation::Search {
                 let page = account.search(request).await.unwrap();
+                assert!(page.unplaced.is_empty());
+                let page = page.page;
                 assert_eq!(
                     page.items,
                     [crate::account::encode_thread_id(

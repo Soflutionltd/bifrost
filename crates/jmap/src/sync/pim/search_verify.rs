@@ -203,7 +203,8 @@ fn part_names(part: &EmailBodyPart, out: &mut Vec<String>) -> Result<(), crate::
 #[derive(Debug, Clone)]
 struct Candidate {
     id: EmailId,
-    thread: String,
+    /// `None` when the server answered without the mandatory `threadId`.
+    thread: Option<String>,
     received: i64,
     names: Vec<String>,
 }
@@ -244,13 +245,16 @@ fn universe_query(
 
 /// Answer one search page by client verification. Items are native email
 /// ids (`Messages`) or native thread ids (`Threads`); the caller qualifies.
+/// The second list holds, for `Threads` only, the native email ids of
+/// matched candidates this page consumed that carry no `threadId`, in walk
+/// order and once each (see `ThreadSearchPage::unplaced`).
 pub(super) async fn search(
     mail: &MailAccount,
     request: SearchRequest,
     surface: Surface,
     owner: Option<&str>,
     op: AccountOperation,
-) -> Result<Page<String>, AccountError> {
+) -> Result<(Page<String>, Vec<String>), AccountError> {
     let cursor =
         crate::sync::page_cursor::decode_verified(request.page_cursor.as_deref(), owner, op)?;
     let declined = request.limit == Some(0);
@@ -288,7 +292,7 @@ pub(super) async fn search(
     // a universe that is empty by construction (a `Name` that every branch
     // needs to be absent and present at once) holds no mail to search.
     if declined || empty_universe {
-        return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+        return Ok((Page::single(Vec::new(), Vec::new(), Vec::new()), Vec::new()));
     }
 
     let (mut position, mut pinned, emitted) = match cursor {
@@ -298,9 +302,12 @@ pub(super) async fn search(
     let mut seen: HashSet<String> = emitted.iter().cloned().collect();
     let mut emitted = emitted;
     let mut items = Vec::new();
+    let mut unplaced_seen = HashSet::new();
+    let mut unplaced = Vec::new();
     let mut scanned = 0usize;
     let mut exhausted = false;
-    'walk: while scanned < SCAN_BUDGET && items.len() < limit {
+    // `limit` bounds the hits a page returns, unplaced ones included.
+    'walk: while scanned < SCAN_BUDGET && items.len() + unplaced.len() < limit {
         let want = CHUNK.min(SCAN_BUDGET - scanned).min(max_get).max(1);
         let response = mail
             .call(universe_query(universe.as_ref(), position, want, op)?)
@@ -330,12 +337,23 @@ pub(super) async fn search(
             if let (Some(candidate), true) = (candidate, matched) {
                 match surface {
                     Surface::Messages => items.push(candidate.id.as_str().to_string()),
-                    Surface::Threads => {
-                        if seen.insert(candidate.thread.clone()) {
-                            emitted.push(candidate.thread.clone());
-                            items.push(candidate.thread.clone());
+                    Surface::Threads => match &candidate.thread {
+                        Some(thread) => {
+                            if seen.insert(thread.clone()) {
+                                emitted.push(thread.clone());
+                                items.push(thread.clone());
+                            }
                         }
-                    }
+                        // Matched, and this page consumed its position, but
+                        // the server gave it no thread: reported, not
+                        // placed, and the walk goes on.
+                        None => {
+                            let id = candidate.id.as_str().to_string();
+                            if unplaced_seen.insert(id.clone()) {
+                                unplaced.push(id);
+                            }
+                        }
+                    },
                 }
             }
             // The end of a known list ends the walk even when this
@@ -346,7 +364,7 @@ pub(super) async fn search(
                 exhausted = true;
                 break 'walk;
             }
-            if items.len() >= limit {
+            if items.len() + unplaced.len() >= limit {
                 break 'walk;
             }
         }
@@ -369,21 +387,27 @@ pub(super) async fn search(
         ),
         _ => None,
     };
-    Ok(Page {
-        truncated: false,
-        items,
-        next_cursor,
-        estimated_total: None,
-        failed_ids: Vec::new(),
-        skipped_scopes: Vec::new(),
-    })
+    Ok((
+        Page {
+            truncated: false,
+            items,
+            next_cursor,
+            estimated_total: None,
+            failed_ids: Vec::new(),
+            skipped_scopes: Vec::new(),
+        },
+        unplaced,
+    ))
 }
 
 /// Hydrate one universe chunk, in query order. `None` marks an email the
 /// server declares deleted between the query and the get: an Outlook user
-/// expects it gone from the results. Any other unplaceable id fails the
-/// page, as on the thread projection, since a missing observation could
-/// read as a match under `Not(Name)`.
+/// expects it gone from the results. A missing `threadId` is carried as
+/// `None`: it decides no part of the predicate, so the candidate is still
+/// verified and, if it matches, reported unplaced on a thread search (a
+/// message search never needs the thread). Any other unanswerable id, or a
+/// missing `receivedAt` or `bodyStructure`, fails the page, since a missing
+/// observation could read as a match under `Not(Name)`.
 async fn hydrate(
     mail: &MailAccount,
     ids: &[EmailId],
@@ -422,8 +446,7 @@ async fn hydrate(
             let thread = email
                 .thread_id()
                 .map(ToString::to_string)
-                .filter(|thread| !thread.is_empty())
-                .ok_or(crate::Error::MissingResponseField("Email/get.threadId"))?;
+                .filter(|thread| !thread.is_empty());
             let received = email
                 .received_at()
                 .ok_or(crate::Error::MissingResponseField("Email/get.receivedAt"))?;

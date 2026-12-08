@@ -390,7 +390,7 @@ impl Account for RecorderAccount {
     fn search(
         &self,
         _request: SearchRequest,
-    ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ThreadSearchPage, AccountError>> {
         Box::pin(async { Err(unsupported(AccountOperation::Search)) })
     }
 

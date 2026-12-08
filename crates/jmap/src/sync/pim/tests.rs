@@ -607,7 +607,7 @@ fn project(
     requested: &[&str],
     not_found: &[&str],
     rows: Vec<serde_json::Value>,
-) -> crate::Result<Vec<ThreadId>> {
+) -> crate::Result<(Vec<ThreadId>, Vec<EmailId>)> {
     let requested: Vec<_> = requested.iter().copied().map(EmailId::new).collect();
     let not_found: Vec<_> = not_found.iter().copied().map(EmailId::new).collect();
     reconcile_search_threads(
@@ -640,28 +640,61 @@ fn search_thread_projection_drops_deleted_hits_and_dedups_threads() {
         ],
     )
     .expect("a deleted hit is not a failure");
-    assert_eq!(items, vec![ThreadId("T1".to_string())]);
+    assert_eq!(items, (vec![ThreadId("T1".to_string())], Vec::new()));
 }
 
-/// BITES the projection's failure rule: an email the projection cannot
-/// place fails the page, because no `Page` lane can name the thread that
-/// is unknown. A row without the mandatory `threadId`, an id in neither
-/// list, an id carried by two rows naming different threads and an id
-/// carried by a row beside `notFound` each fail; the first failure in
-/// query order names the error.
+/// BITES the unplaced lane: a row without the mandatory `threadId` (absent
+/// or empty) is a confirmed match with no thread, returned by its requested
+/// id in query order beside the placed threads instead of failing the page.
 #[test]
-fn search_thread_projection_fails_on_an_unplaceable_email() {
-    let ok = serde_json::json!({"id": "M1", "threadId": "T1"});
-    let err = project(
-        &["M1", "M3"],
+fn search_thread_projection_reports_a_thread_less_email_as_unplaced() {
+    let (items, unplaced) = project(
+        &["M3", "M1", "M5"],
         &[],
-        vec![ok.clone(), serde_json::json!({"id": "M3"})],
+        vec![
+            serde_json::json!({"id": "M1", "threadId": "T1"}),
+            serde_json::json!({"id": "M3"}),
+            serde_json::json!({"id": "M5", "threadId": ""}),
+        ],
     )
-    .expect_err("a thread-less row fails");
-    assert!(matches!(
-        err,
-        crate::Error::MissingResponseField("Email/get.threadId")
-    ));
+    .expect("a thread-less row does not fail the page");
+    assert_eq!(items, vec![ThreadId("T1".to_string())]);
+    assert_eq!(unplaced, vec![EmailId::new("M3"), EmailId::new("M5")]);
+}
+
+/// An unplaced hit names its email in the owner-qualified object namespace
+/// `search_messages` uses, and carries a contract violation scoped to it.
+#[test]
+fn an_unplaced_search_hit_is_owner_qualified() {
+    let hits = unplaced_hits(
+        Some("shared"),
+        vec!["M3".to_string()],
+        bifrost_types::AccountOperation::Search,
+    );
+    let qualified = super::super::foreign::encode_object("shared", "M3");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, ObjectId(qualified.clone()));
+    assert_eq!(
+        *hits[0].error.kind(),
+        bifrost_types::AccountErrorKind::Protocol(
+            bifrost_types::ProtocolErrorKind::ContractViolation
+        )
+    );
+    assert_eq!(
+        hits[0].error.scope(),
+        Some(&bifrost_types::ErrorScope::Message {
+            id: qualified.into()
+        })
+    );
+}
+
+/// BITES the projection's failure rule for an answer that contradicts
+/// itself: an id in neither list, an id carried by two rows naming
+/// different threads and an id carried by a row beside `notFound` each
+/// fail the page; the first failure in query order names the error.
+#[test]
+fn search_thread_projection_fails_on_a_self_contradicting_answer() {
+    let ok = serde_json::json!({"id": "M1", "threadId": "T1"});
     let err = project(&["M1", "M4"], &[], vec![ok.clone()]).expect_err("an unanswered id fails");
     assert!(matches!(err, crate::Error::IdUnanswered { ref id, .. } if id == "M4"));
     // An empty id names no email, so a row carrying one answers nothing,
@@ -1307,11 +1340,12 @@ async fn a_foreign_thread_search_qualifies_its_thread_ids() {
         "the follow-up get sends native ids to the owner"
     );
     assert_eq!(
-        page.items,
+        page.page.items,
         vec![ThreadId(super::super::foreign::encode_object(
             "shared", "T1"
         ))]
     );
+    assert!(page.unplaced.is_empty());
 }
 
 #[tokio::test]

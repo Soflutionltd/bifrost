@@ -3824,15 +3824,19 @@ Message and thread ids from shared mailboxes are owner-qualified, while
 primary ids remain bare; thread search dedups `conversationId` within each
 page. A thread-search hit without a usable `conversationId` (null, which
 Graph's CSDL permits though Exchange is not known to send it, a non-string,
-or empty before owner qualification) fails the page as
-`Protocol(ContractViolation)` scoped to that message, mirroring JMAP's
-unplaceable-hit rule: no `Page` lane can name it (`failed_ids` is in the
-thread namespace, which is exactly what is unknown), dropping it makes a
-match read as no match, and its message id is not a conversation, so
-every thread door would address a conversation that does not exist. The
-cost: that page's other threads and its continuation are withheld, and a
-server that keeps returning the hit blocks the walk at that position;
-`search_messages` still returns it. Graph forbids `$search`+`$filter` together and
+or empty before owner qualification) rides `ThreadSearchPage::unplaced`
+by its message id (the same id `search_messages` returns), once per page,
+with a `Protocol(ContractViolation)` scoped to that message, as on JMAP;
+the page keeps its other threads, its continuation, `truncated` and its
+skipped scopes. `failed_ids` cannot carry it (it is in the thread
+namespace, which is exactly what is unknown), dropping it makes a match
+read as no match, its message id is not a conversation, so every thread
+door would address a conversation that does not exist, and failing the
+page would let a server that keeps returning the hit block the rest of the
+walk; an Outlook user expects the match visible as a lone message. A
+message a page also placed through another row is not reported unplaced,
+and a hit with an empty message id fails the page on both search doors,
+since no door could open it. Graph forbids `$search`+`$filter` together and
 rejects `$filter` `contains()` on sender/recipient (400), so a request sends
 one or the other, never both: any KQL-only leaf (`filter_requires_search`:
 `From`, `To`, `Attachment(Name)`, `ProviderQuery`, at any depth including

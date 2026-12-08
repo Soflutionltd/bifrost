@@ -1409,12 +1409,15 @@ pub trait Account: Send + Sync {
     // Search primitives (S1-W1)
     // ------------------------------------------------------------
 
-    /// Thread-shaped search. Returns a page of `ThreadId`. Each
-    /// call's page cursor is opaque; pass the previous page's
-    /// `next_cursor` back to fetch the next page.
+    /// Thread-shaped search. Returns a page of `ThreadId` plus the
+    /// matched messages the provider could not place in a thread
+    /// (`ThreadSearchPage::unplaced`). Each call's page cursor is opaque;
+    /// pass the previous page's `next_cursor` back to fetch the next page.
     #[admission(Search)]
-    fn search(&self, request: SearchRequest)
-    -> AccountFuture<Result<Page<ThreadId>, AccountError>>;
+    fn search(
+        &self,
+        request: SearchRequest,
+    ) -> AccountFuture<Result<crate::page::ThreadSearchPage, AccountError>>;
 
     /// Message-shaped search using the same request AST.
     #[admission(SearchMessages)]

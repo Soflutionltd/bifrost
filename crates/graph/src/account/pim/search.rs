@@ -10,7 +10,7 @@ use crate::types::ODataCollection;
 use bifrost_types::{
     AccessErrorKind, AccountError, AccountErrorKind, AccountOperation, AttachmentFilter,
     ContainerId, ErrorScope, LabelId, ObjectId, Page, SearchFilter, SearchRequest, SkippedScope,
-    ThreadId, embeddable_raw_query,
+    ThreadId, ThreadSearchPage, UnplacedHit, embeddable_raw_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,51 +21,64 @@ use super::common::*;
 pub(crate) async fn search(
     account: GraphAccount,
     request: SearchRequest,
-) -> Result<Page<ThreadId>, AccountError> {
+) -> Result<ThreadSearchPage, AccountError> {
     let page = search_message_rows(&account, request, AccountOperation::Search).await?;
     let mut seen = HashSet::new();
     let mut threads = Vec::new();
+    let mut unplaced_seen = HashSet::new();
+    let mut unplaced = Vec::new();
+    let mut placed_ids = HashSet::new();
     for row in page.items {
         // A hit with no usable `conversationId` (null, a non-string, or
-        // empty) fails the page rather than being placed. Graph's CSDL leaves
-        // the property nullable, though Exchange computes one for every item
-        // and none has been observed missing. Each other option is worse for
-        // a user: standing the message id in for the thread hands out a
-        // thread every thread door then addresses as `conversationId eq
-        // <message id>` (hydration can answer an empty thread, so the bogus
-        // hit need not even surface as an error); dropping the row makes a
-        // matched message read as no match; `failed_ids` names ids in the
-        // THREAD namespace, which is exactly what is unknown; and a
-        // singleton thread id would name a thread that hydration and
-        // inventory (which report this message with no thread) say does not
-        // exist. The cost is stated in reference/graph.md: the page's good
-        // rows and its continuation are withheld, and a server that keeps
-        // returning the hit blocks the walk at that position, while
-        // `search_messages` still returns it.
+        // empty) is reported in the unplaced lane, by its message id, and
+        // the walk goes on. Graph's CSDL leaves the property nullable,
+        // though Exchange computes one for every item and none has been
+        // observed missing. Every other option is worse for a user: standing
+        // the message id in for the thread hands out a thread every thread
+        // door then addresses as `conversationId eq <message id>`; dropping
+        // the row makes a matched message read as no match; `failed_ids`
+        // names ids in the THREAD namespace, which is exactly what is
+        // unknown; a singleton thread id would name a thread hydration and
+        // inventory say does not exist; and failing the page would withhold
+        // its good threads and continuation, so a server that keeps
+        // returning the hit would block the rest of the walk. An Outlook
+        // user expects the match to stay visible as a lone message.
         let Some(thread) = row.thread_id else {
-            return Err(pim_protocol_error(
-                AccountOperation::Search,
-                Some(ErrorScope::Message {
-                    id: row.id.0.clone().into(),
-                }),
-                acknowledged(),
-                format!(
-                    "Graph search hit {} carried no usable conversationId to place it in a thread",
-                    row.id.0
-                ),
-            ));
+            if unplaced_seen.insert(row.id.0.clone()) {
+                let error = pim_protocol_error(
+                    AccountOperation::Search,
+                    Some(ErrorScope::Message {
+                        id: row.id.0.clone().into(),
+                    }),
+                    acknowledged(),
+                    format!(
+                        "Graph search hit {} carried no usable conversationId to place it in a \
+                         thread",
+                        row.id.0
+                    ),
+                );
+                unplaced.push(UnplacedHit { id: row.id, error });
+            }
+            continue;
         };
+        placed_ids.insert(row.id.0);
         if seen.insert(thread.0.clone()) {
             threads.push(thread);
         }
     }
-    Ok(Page {
-        truncated: page.truncated,
-        items: threads,
-        next_cursor: page.next_cursor,
-        estimated_total: page.estimated_total,
-        failed_ids: page.failed_ids,
-        skipped_scopes: page.skipped_scopes,
+    // A message one row of this page placed is not also a lone match
+    // because a repeated row of it lacked the conversation.
+    unplaced.retain(|hit| !placed_ids.contains(&hit.id.0));
+    Ok(ThreadSearchPage {
+        page: Page {
+            truncated: page.truncated,
+            items: threads,
+            next_cursor: page.next_cursor,
+            estimated_total: page.estimated_total,
+            failed_ids: page.failed_ids,
+            skipped_scopes: page.skipped_scopes,
+        },
+        unplaced,
     })
 }
 
@@ -479,6 +492,18 @@ pub(super) async fn search_message_rows(
     let mut rows = Vec::new();
     for value in page.value {
         let id = object_id_from_value(&value, operation, None, acknowledged())?;
+        // An empty native id names no message any door can open, on either
+        // search surface or in the unplaced lane, so it fails the page as an
+        // absent one does. Judged before owner qualification, which would
+        // make it look non-empty.
+        if id.0.is_empty() {
+            return Err(pim_protocol_error(
+                operation,
+                None,
+                acknowledged(),
+                "Graph search hit carried an empty message id",
+            ));
+        }
         let id = ObjectId(crate::account::foreign::qualify_with_owner(
             owner.as_deref(),
             &id.0,

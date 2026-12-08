@@ -1548,7 +1548,7 @@ impl Account for JmapAccount {
     fn search(
         &self,
         request: SearchRequest,
-    ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ThreadSearchPage, AccountError>> {
         pim::search(Arc::clone(&self.registry), request)
     }
 

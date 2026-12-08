@@ -6,8 +6,8 @@ use crate::core::query;
 use crate::email::{Email, EmailGet, EmailId, Property as EmailProperty};
 use crate::mailbox::MailboxId;
 use bifrost_types::{
-    AccountError, AccountFuture, AccountOperation, AttachmentFilter, LabelId, ObjectId, Page,
-    SearchFilter, SearchRequest, ThreadId,
+    AccountError, AccountFuture, AccountOperation, AttachmentFilter, ErrorScope, LabelId, ObjectId,
+    Page, SearchFilter, SearchRequest, ThreadId, ThreadSearchPage, UnplacedHit,
 };
 use std::sync::Arc;
 
@@ -230,28 +230,30 @@ pub(super) fn validate_search_filter(
 pub(crate) fn search(
     foreign_mail: Arc<crate::sync::registry::Registry>,
     request: SearchRequest,
-) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
+) -> AccountFuture<Result<ThreadSearchPage, AccountError>> {
     Box::pin(async move {
         let op = AccountOperation::Search;
         validate_search_filter(request.filter.as_ref(), op)?;
         let (routed, owner) = route_search(&foreign_mail, request.filter.as_ref(), op)?;
         let owner = Some(owner.as_str());
         if verify::applies(routed, request.filter.as_ref()) {
-            let page = verify::search(routed, request, verify::Surface::Threads, owner, op).await?;
-            return Ok(qualify_page(page, |thread| {
-                ThreadId(qualify(owner, thread))
-            }));
+            let (page, unplaced) =
+                verify::search(routed, request, verify::Surface::Threads, owner, op).await?;
+            return Ok(ThreadSearchPage {
+                page: qualify_page(page, |thread| ThreadId(qualify(owner, thread))),
+                unplaced: unplaced_hits(owner, unplaced, op),
+            });
         }
         let page = search_email_ids(routed, request, true, owner, op).await?;
         if page.items.is_empty() {
-            return Ok(Page {
+            return Ok(ThreadSearchPage::placed(Page {
                 truncated: false,
                 items: Vec::new(),
                 next_cursor: page.next_cursor,
                 estimated_total: page.estimated_total,
                 failed_ids: Vec::new(),
                 skipped_scopes: Vec::new(),
-            });
+            }));
         }
         let requested = page.items.clone();
         let response = routed
@@ -264,8 +266,9 @@ pub(crate) fn search(
             .map_err(to_acct_err(AccountOperation::Search))?;
         let not_found = response.not_found().to_vec();
         let context = response.answer_context;
-        let items = reconcile_search_threads(&requested, &not_found, response.into_list(), context)
-            .map_err(to_acct_err(AccountOperation::Search))?;
+        let (items, unplaced) =
+            reconcile_search_threads(&requested, &not_found, response.into_list(), context)
+                .map_err(to_acct_err(AccountOperation::Search))?;
         // Thread ids ride the object namespace, exactly as inventory and
         // hydration mint them: a thread id that does not name its account
         // would leave every thread-keyed door unable to route it.
@@ -273,15 +276,54 @@ pub(crate) fn search(
             .into_iter()
             .map(|thread| ThreadId(qualify(owner, thread.0)))
             .collect();
-        Ok(Page {
-            truncated: false,
-            items,
-            next_cursor: page.next_cursor,
-            estimated_total: page.estimated_total,
-            failed_ids: Vec::new(),
-            skipped_scopes: Vec::new(),
+        let unplaced = unplaced
+            .into_iter()
+            .map(|id| id.as_str().to_string())
+            .collect();
+        // `estimated_total` stays the server's collapsed-threads count
+        // (`collapseThreads: true`): an estimate of threads, which an
+        // unplaced hit (an email the server itself failed to thread) may
+        // also be counted in. It is reported as that estimate, never
+        // adjusted, since nothing here knows how the server counted it.
+        Ok(ThreadSearchPage {
+            page: Page {
+                truncated: false,
+                items,
+                next_cursor: page.next_cursor,
+                estimated_total: page.estimated_total,
+                failed_ids: Vec::new(),
+                skipped_scopes: Vec::new(),
+            },
+            unplaced: unplaced_hits(owner, unplaced, op),
         })
     })
+}
+
+/// The unplaced lane for native email ids, in walk order: each id
+/// owner-qualified exactly as `search_messages` returns it, carrying the
+/// contract violation that kept it out of a thread.
+pub(super) fn unplaced_hits(
+    owner: Option<&str>,
+    unplaced: Vec<String>,
+    op: AccountOperation,
+) -> Vec<UnplacedHit> {
+    unplaced
+        .into_iter()
+        .map(|native| {
+            let id = qualify(owner, native);
+            let error = crate::sync::error::contract_violation(
+                op,
+                Some(ErrorScope::Message {
+                    id: id.clone().into(),
+                }),
+                format!("Email/get answered email {id} without the mandatory threadId"),
+            );
+            UnplacedHit {
+                id: ObjectId(id),
+                error,
+            }
+        })
+        .collect()
 }
 
 /// Project a thread-id search answer, accounting for every submitted
@@ -292,16 +334,19 @@ pub(crate) fn search(
 /// between the query and the get: the hit no longer exists, and an Outlook
 /// user expects it simply gone from the results, so it is dropped.
 ///
-/// Any other email the projection cannot place - an id answered in neither
-/// list, an id answered twice, or a row WITHOUT the `threadId` RFC 8621
-/// makes mandatory - fails the page, first failure in query order. The
-/// page has no honest lane for it: `Page::failed_ids` names resources in
-/// the item namespace and the missing thread is exactly what is unknown
-/// (an email id there would send a consumer looking for a thread that
-/// does not exist), `truncated` means cut short without a continuation,
-/// and a silently short page would make the hole read as no match. These
-/// are server defects, not transients, so no in-search retry is made; the
-/// error's own recovery class tells the caller whether to retry.
+/// An email answered by a row WITHOUT the `threadId` RFC 8621 makes
+/// mandatory (absent or empty) is a confirmed match with no thread: it is
+/// returned in the second list, by its requested id, deduplicated, in
+/// query order, for `ThreadSearchPage::unplaced`. Failing the page instead
+/// would withhold its good threads and its continuation, so a server that
+/// keeps returning the hit would block the rest of the walk; an Outlook
+/// user expects the match to stay visible as a lone message.
+///
+/// An id answered in neither list or answered twice is the answer
+/// contradicting itself rather than a hit without a thread, so it still
+/// fails the page, first failure in query order. These are server
+/// defects, not transients, so no in-search retry is made; the error's own
+/// recovery class tells the caller whether to retry.
 ///
 /// Thread ids are deduplicated: a query that hits several messages of one
 /// thread describes one thread, and `collapseThreads` is not guaranteed
@@ -318,7 +363,7 @@ pub(super) fn reconcile_search_threads(
     not_found: &[EmailId],
     list: Vec<Email>,
     context: crate::core::answer::AnswerContext,
-) -> crate::Result<Vec<ThreadId>> {
+) -> crate::Result<(Vec<ThreadId>, Vec<EmailId>)> {
     let rows = list
         .into_iter()
         .map(|email| {
@@ -338,17 +383,24 @@ pub(super) fn reconcile_search_threads(
 
     let mut seen_threads = std::collections::HashSet::new();
     let mut items = Vec::new();
+    let mut unplaced_seen = std::collections::HashSet::new();
+    let mut unplaced = Vec::new();
     for (id, answer) in answers {
         let thread = match answer {
             crate::core::answer::IdAnswer::NotFound(_) => continue,
             answer => answer.into_result(id.as_str(), context)?.1,
         };
-        let thread = thread.ok_or(crate::Error::MissingResponseField("Email/get.threadId"))?;
+        let Some(thread) = thread else {
+            if unplaced_seen.insert(id.clone()) {
+                unplaced.push(id);
+            }
+            continue;
+        };
         if seen_threads.insert(thread.clone()) {
             items.push(ThreadId(thread));
         }
     }
-    Ok(items)
+    Ok((items, unplaced))
 }
 
 pub(crate) fn search_messages(
@@ -361,7 +413,9 @@ pub(crate) fn search_messages(
         let (routed, owner) = route_search(&foreign_mail, request.filter.as_ref(), op)?;
         let owner = Some(owner.as_str());
         if verify::applies(routed, request.filter.as_ref()) {
-            let page =
+            // A message surface places nothing in a thread, so it has no
+            // unplaced hits to report.
+            let (page, _) =
                 verify::search(routed, request, verify::Surface::Messages, owner, op).await?;
             return Ok(qualify_page(page, |id| ObjectId(qualify(owner, id))));
         }

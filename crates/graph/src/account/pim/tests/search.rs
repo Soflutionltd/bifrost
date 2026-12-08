@@ -34,33 +34,45 @@ fn shared_clients_for_tests(mailboxes: &[&str]) -> HashMap<String, GraphClient> 
         .collect()
 }
 
-/// A thread-search hit without a usable `conversationId` fails the page as
-/// the hit's contract violation instead of standing its message id in for
-/// a thread; the same hit stays reachable through message search.
+/// A thread-search hit without a usable `conversationId` rides the unplaced
+/// lane by its message id, once, as the hit's contract violation, instead
+/// of standing its message id in for a thread or failing the page; the
+/// page's placed threads and its continuation survive, and the same hit
+/// stays reachable through message search.
 #[tokio::test]
-async fn thread_search_refuses_a_hit_without_a_usable_conversation_id() {
+async fn thread_search_reports_a_hit_without_a_usable_conversation_id_as_unplaced() {
     for conversation in [json!(null), json!(""), json!(7)] {
         let primary = GraphClient::new("token");
-        let page = json!({ "value": [
-            { "id": "placed", "conversationId": "thread" },
-            { "id": "loose", "conversationId": conversation },
-        ] });
+        let page = json!({
+            "value": [
+                { "id": "placed", "conversationId": "thread" },
+                { "id": "placed", "conversationId": conversation },
+                { "id": "loose", "conversationId": conversation },
+                { "id": "loose", "conversationId": conversation },
+            ],
+            "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages?$skiptoken=next"
+        });
         primary.script_rest([
             ScriptedRestResponse::json(reqwest::StatusCode::OK, page.clone()),
             ScriptedRestResponse::json(reqwest::StatusCode::OK, page),
         ]);
         let account = GraphAccount::new_for_tests(primary, PushMode::GraphSubscriptions);
 
-        let error = search(account.clone(), SearchRequest::default())
+        let found = search(account.clone(), SearchRequest::default())
             .await
-            .expect_err("an unplaceable hit fails the thread page");
+            .expect("an unplaceable hit does not fail the thread page");
+        assert_eq!(found.page.items, vec![ThreadId("thread".to_string())]);
+        assert!(found.page.next_cursor.is_some(), "{conversation}");
+        assert_eq!(found.unplaced.len(), 1, "{conversation}");
+        let hit = &found.unplaced[0];
+        assert_eq!(hit.id, ObjectId("loose".to_string()));
         assert_eq!(
-            *error.kind(),
+            *hit.error.kind(),
             AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation),
             "{conversation}"
         );
         assert_eq!(
-            error.scope(),
+            hit.error.scope(),
             Some(&ErrorScope::Message {
                 id: "loose".to_string().into()
             })
@@ -70,13 +82,33 @@ async fn thread_search_refuses_a_hit_without_a_usable_conversation_id() {
             .await
             .expect("message search still returns the hit");
         assert_eq!(
-            messages.items,
-            vec![
+            messages.items[..3],
+            [
+                ObjectId("placed".to_string()),
                 ObjectId("placed".to_string()),
                 ObjectId("loose".to_string())
             ]
         );
     }
+}
+
+/// A hit with an empty message id names nothing any door can open, so it
+/// fails the page rather than riding the unplaced lane as an empty id.
+#[tokio::test]
+async fn thread_search_refuses_a_hit_with_an_empty_message_id() {
+    let primary = GraphClient::new("token");
+    primary.script_rest([ScriptedRestResponse::json(
+        reqwest::StatusCode::OK,
+        json!({ "value": [{ "id": "", "conversationId": null }] }),
+    )]);
+    let account = GraphAccount::new_for_tests(primary, PushMode::GraphSubscriptions);
+    let error = search(account, SearchRequest::default())
+        .await
+        .expect_err("an empty message id fails the page");
+    assert_eq!(
+        *error.kind(),
+        AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
+    );
 }
 
 #[tokio::test]
