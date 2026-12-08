@@ -504,7 +504,8 @@ fn domain_rank(domain: ContentTransferEncoding) -> u8 {
 /// is added: a signature covers the signed part's MIME headers, so the gate
 /// must not rewrite them, and the caller declares the encoding before
 /// signing. The signed multipart's own header block is outside the
-/// signature and may still be given its declaration.
+/// signature and may still be given its declaration. The signed data itself
+/// must be 7bit (see `signed_data_is_seven_bit`).
 ///
 /// A `SinglePart`'s body is judged by its declared encoding, not its bytes:
 /// those are opaque caller-encoded payload. A part's own header section is
@@ -561,13 +562,22 @@ fn settle_body_domain(
         }
         Part::Multi(multi) => multi,
     };
+    let (signed, encrypted) = multi
+        .headers
+        .get::<ContentType>()
+        .map_or((false, false), |ct| {
+            let media_type = ct.media_type();
+            (
+                media_type.is("multipart", "signed"),
+                media_type.is("multipart", "encrypted"),
+            )
+        });
+    if signed {
+        signed_data_is_seven_bit(multi)?;
+    }
     // The signature covers the children, not the signed multipart's own
     // header block, so that multipart may still be given its declaration.
-    let children_protected = protected
-        || multi.headers.get::<ContentType>().is_some_and(|ct| {
-            let media_type = ct.media_type();
-            media_type.is("multipart", "signed") || media_type.is("multipart", "encrypted")
-        });
+    let children_protected = protected || signed || encrypted;
     let mut needed = ContentTransferEncoding::SevenBit;
     for child in &mut multi.parts {
         let domain = settle_domain(child, children_protected)?;
@@ -593,6 +603,42 @@ fn settle_body_domain(
             Ok(needed)
         }
     }
+}
+
+/// The signed data of a `multipart/signed` (its first part, MIME headers
+/// included) must be 7bit on the wire: RFC 3156 sections 3 and 5 for
+/// PGP/MIME and RFC 8551 section 3.1.3 for S/MIME over SMTP, because a hop
+/// that downgrades 8bit rewrites the signed bytes and the recipient sees a
+/// broken signature. This is the composition door: a user signing a message
+/// expects the recipient's client to show it as signed, and the composer can
+/// still re-encode and sign again, so the gate refuses rather than sends
+/// something that will fail verification. A raw message body is the
+/// forwarding door and stays verbatim.
+///
+/// Checked on the part's serialized bytes before any child is settled, since
+/// nothing below a signed multipart is rewritten: those bytes are final, a
+/// pre-encoded body labelled 7bit is judged by what it holds, and no
+/// generic "declare 8bit" error can pre-empt this one. The enclosing
+/// delimiter supplies the CRLF after the part, so an unterminated last line
+/// is fine. The signature part is control data and is not checked here.
+fn signed_data_is_seven_bit(multi: &MultiPart) -> Result<(), crate::error::Error> {
+    use bifrost_mime::entity::{EncodingInput, OutboundEncoding, encoding_fits};
+
+    let Some(first) = multi.parts.first() else {
+        return Ok(());
+    };
+    let mut bytes = Vec::new();
+    write_entity(first, &mut bytes);
+    let mut first = first.clone();
+    let domain = settle_domain(&mut first, true).unwrap_or(ContentTransferEncoding::Binary);
+    if domain_rank(domain) == 0
+        && encoding_fits(EncodingInput::Bytes(&bytes), OutboundEncoding::SevenBit)
+    {
+        return Ok(());
+    }
+    Err(crate::error::Error::InvalidInput(
+        "the signed part of a multipart/signed must be 7bit (RFC 3156, RFC 8551), but it holds a raw non-ASCII header octet, an 8bit or binary body, raw 8bit octets under a 7bit label, a NUL, a bare CR or LF, or a line past 998 octets; before signing, encode eligible bodies as quoted-printable or base64, keep raw UTF-8 header fields out of the signed part, and fix malformed or overlong lines".to_owned(),
+    ))
 }
 
 /// Multipart builder

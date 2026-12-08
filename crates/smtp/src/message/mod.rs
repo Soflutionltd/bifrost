@@ -2081,14 +2081,48 @@ mod test {
                 )
                 .is_err()
         );
+        // The signed data itself must be 7bit (RFC 3156, RFC 8551): an 8bit
+        // or binary signed part is refused, while an 8bit signature sibling
+        // only widens the signed multipart's own declaration.
+        for signed_part in [eight(), binary()] {
+            assert!(
+                addressed()
+                    .multipart(
+                        signed()
+                            .singlepart(signed_part)
+                            .singlepart(SinglePart::plain("sig".to_owned())),
+                    )
+                    .is_err()
+            );
+        }
         let message = addressed()
             .multipart(
                 signed()
-                    .singlepart(eight())
-                    .singlepart(SinglePart::plain("sig".to_owned())),
+                    .singlepart(part(QuotedPrintable, b"caf=C3=A9\r\n"))
+                    .singlepart(eight()),
             )
             .unwrap();
         assert_eq!(cte(&root(&message)), Some(EightBit));
+        // Raw 8bit octets under a 7bit label are judged by what they are.
+        let mislabelled = SinglePart::builder()
+            .header(header::ContentType::parse("application/octet-stream").unwrap())
+            .unwrap()
+            .header(SevenBit)
+            .unwrap()
+            .body(crate::message::Body::dangerous_pre_encoded(
+                b"caf\xc3\xa9\r\n".to_vec(),
+                SevenBit,
+            ))
+            .unwrap();
+        assert!(
+            addressed()
+                .multipart(
+                    signed()
+                        .singlepart(mislabelled)
+                        .singlepart(SinglePart::plain("sig".to_owned())),
+                )
+                .is_err()
+        );
 
         // A child's header section is octets of its parent's body: a raw
         // UTF-8 address there puts the parent in the 8bit domain even when
@@ -2124,16 +2158,18 @@ mod test {
             .unwrap()
             .singlepart(utf8_headed());
         assert!(addressed().multipart(declared).is_err());
-        // Below a signed multipart the child's own header needs no edit of
-        // its own, but a protected multipart holding it cannot gain one.
-        let message = addressed()
-            .multipart(
-                signed()
-                    .singlepart(utf8_headed())
-                    .singlepart(SinglePart::plain("sig".to_owned())),
-            )
-            .unwrap();
-        assert_eq!(cte(&root(&message)), Some(EightBit));
+        // Raw UTF-8 header octets in the signed data are refused whatever
+        // the tree shape, since RFC 3156 signs the MIME headers as 7bit; in
+        // a protected nested multipart as well as directly.
+        assert!(
+            addressed()
+                .multipart(
+                    signed()
+                        .singlepart(utf8_headed())
+                        .singlepart(SinglePart::plain("sig".to_owned())),
+                )
+                .is_err()
+        );
         assert!(
             addressed()
                 .multipart(

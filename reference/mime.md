@@ -245,10 +245,25 @@ recipient reads, and is written back in canonical spelling. A declared `name`
 is the caller's and is kept (in `message/external-body` it names the file to
 retrieve); the file name is added as `name` only when none is declared. A `multipart/*` attachment must
 carry one plain legal boundary and no `boundary*` form, the framing rule
-bifrost-smtp's opaque multipart doors apply too; as there, the bytes are the
-caller's pre-assembled entity and are not walked, so whether they use that
-boundary and declare consistent nested encodings is the caller's.
+bifrost-smtp's opaque multipart doors apply too. Unlike those doors, the
+renderer then walks the bytes (`wire::opaque_entity_sendable`, at a depth
+that reserves room for the renderer's wrappers) before sending them natively:
+under the one conforming RFC 2045 / 2046 reading every exposed entity has at
+most one Content-Type (parsing under the outbound grammar) and one
+Content-Transfer-Encoding (exactly one of the five tokens, permitted by its
+media type, and within 7bit; base64 and quoted-printable entities are opaque);
+every exposed multipart opens at least one part, closes, and has no line in a
+part that starts with its delimiter; a `multipart/signed` has two parts, a
+`micalg` and a second part typed as its `protocol`, a `multipart/encrypted`
+two parts with the first typed as its `protocol` (RFC 1847); and the DATA
+gate's own union scan finds no `binary`, no raw UTF-8 header and no exceeded
+bound. The promise is structural, not cryptographic. The entity bound is per
+attachment, so many attachments that each pass can still exceed the message
+bound, and that message is refused at DATA. A recipient keeps a natively
+readable forward or a verifiable attached signature when the bytes support
+one, and the file otherwise.
 Otherwise, and whenever the declared type does not parse, lacks that framing,
+fails that walk,
 or cannot be written beside its `name` within 998 octets, the part goes as
 `application/octet-stream`, base64, filename kept: a user forwarding a
 saved message expects the recipient to get the same file, which neither a

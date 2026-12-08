@@ -25,6 +25,7 @@
 
 use std::collections::HashSet;
 
+use crate::entity::{MediaTypeEncodings, OutboundEncoding};
 use crate::header::HeaderMap;
 use crate::media_type::MediaType;
 use crate::params::{boundary_spellings, decode_rfc2231_params, parse_content_type, tokenize};
@@ -153,13 +154,19 @@ struct Scan {
 
 impl Scan {
     fn read(raw: &[u8], validate_headers: bool) -> Result<Self, Unclassifiable> {
+        Self::read_at(raw, validate_headers, 0)
+    }
+
+    /// Scan `raw` as an entity that sits `depth` levels down in the
+    /// message, so the depth bound counts the levels above it.
+    fn read_at(raw: &[u8], validate_headers: bool, depth: usize) -> Result<Self, Unclassifiable> {
         let mut scan = Self {
             requirements: WireRequirements::default(),
             entities: 0,
             validate_headers,
             header_error: None,
         };
-        scan.entity(raw, Implicit::Text, 0)?;
+        scan.entity(raw, Implicit::Text, depth)?;
         Ok(scan)
     }
 
@@ -359,6 +366,184 @@ impl Framing {
             }
         }
     }
+}
+
+/// Whether a caller's pre-assembled entity (header section, blank line, body)
+/// can travel as its own bytes inside a 7bit container, `depth` levels down
+/// in the finished message, with its MIME structure intact for a conforming
+/// receiver. The renderer asks this before sending a `multipart/*` or
+/// identity-only `message/*` attachment natively instead of as an
+/// `application/octet-stream` file.
+///
+/// Two walks must both pass. The conforming walk reads each exposed entity
+/// the one way RFC 2045 and 2046 allow and refuses anything else (see
+/// [`conforming_entity`]). The union scan the DATA gate runs must find no
+/// `binary` declaration, no raw UTF-8 header and no bound exceeded, starting
+/// at the same depth, so nothing cleared here is refused at DATA for its own
+/// structure. The entity bound is per attachment: several attachments that
+/// each pass can together exceed the whole message's entity bound, and that
+/// message is refused by the DATA gate rather than cleared.
+///
+/// The promise is structural only: a `multipart/signed` that passes has the
+/// shape a verifier needs, not a signature anyone checked.
+pub(crate) fn opaque_entity_sendable(raw: &[u8], depth: usize) -> bool {
+    let mut entities = 0;
+    conforming_entity(raw, Implicit::Text, depth, &mut entities)
+        && Scan::read_at(raw, false, depth)
+            .is_ok_and(|scan| !scan.requirements.binary && !scan.requirements.utf8_headers)
+}
+
+/// One entity under the conforming reading, inside a 7bit container:
+///
+/// - at most one Content-Type and one Content-Transfer-Encoding field; a
+///   present Content-Type must parse under the outbound grammar, and a
+///   present Content-Transfer-Encoding must be exactly one of the five RFC
+///   2045 tokens, since a receiver resolves anything else its own way;
+/// - the encoding must be one the media type permits (no base64 multipart)
+///   and within the 7bit domain (RFC 2045 section 6.4);
+/// - a quoted-printable or base64 entity is opaque and ends the walk;
+/// - a multipart names one plain boundary, opens at least one part and
+///   closes, and no line inside any part begins with its delimiter (RFC 2046
+///   section 5.1.1: such a line splits the part for a prefix-matching
+///   reader). A `multipart/signed` has exactly two parts, a `micalg`, and a
+///   second part whose type is its `protocol`; a `multipart/encrypted` has
+///   exactly two parts, the first typed as its `protocol` (RFC 1847
+///   section 2);
+/// - an identity `message/rfc822` or `message/global` is walked inside.
+fn conforming_entity(raw: &[u8], default: Implicit, depth: usize, entities: &mut usize) -> bool {
+    *entities += 1;
+    if depth > MAX_DEPTH || *entities > MAX_ENTITIES {
+        return false;
+    }
+    let split = crate::split_header_block(raw);
+    let headers = HeaderMap::parse(split.header);
+    let Some(media_type) = declared_media_type(&headers, default) else {
+        return false;
+    };
+    let encoding = {
+        let mut fields = headers.get_all("content-transfer-encoding");
+        let first = fields.next();
+        if fields.next().is_some() {
+            return false;
+        }
+        match first {
+            None => OutboundEncoding::SevenBit,
+            Some(value) => match single_encoding_token(value) {
+                Some(encoding) => encoding,
+                None => return false,
+            },
+        }
+    };
+    if !MediaTypeEncodings::for_media_type(media_type.type_(), media_type.subtype())
+        .allows(encoding)
+    {
+        return false;
+    }
+    match encoding {
+        OutboundEncoding::Base64 | OutboundEncoding::QuotedPrintable => return true,
+        OutboundEncoding::EightBit | OutboundEncoding::Binary => return false,
+        _ => {}
+    }
+    let body = split.body;
+    if media_type.type_() == "multipart" {
+        let Ok(boundary) = media_type.multipart_boundary() else {
+            return false;
+        };
+        let (parts, closed) = split_body(body, boundary.as_bytes(), Delimiters::Strict);
+        if !closed || parts.is_empty() {
+            return false;
+        }
+        let mut prefix = b"--".to_vec();
+        prefix.extend_from_slice(boundary.as_bytes());
+        if parts.iter().any(|part| {
+            part.split(|byte| *byte == b'\n')
+                .any(|line| line.starts_with(&prefix))
+        }) {
+            return false;
+        }
+        if !security_shape(&media_type, &parts) {
+            return false;
+        }
+        // Checked before descending, so a body of many empty parts hits the
+        // bound without being walked.
+        if *entities + parts.len() > MAX_ENTITIES {
+            return false;
+        }
+        let child_default = if media_type.subtype() == "digest" {
+            Implicit::Rfc822
+        } else {
+            Implicit::Text
+        };
+        return parts
+            .iter()
+            .all(|part| conforming_entity(part, child_default, depth + 1, entities));
+    }
+    if media_type.is("message", "rfc822") || media_type.is("message", "global") {
+        return conforming_entity(body, Implicit::Text, depth + 1, entities);
+    }
+    true
+}
+
+/// The entity's one declared media type under the outbound grammar, or its
+/// RFC 2045 / 2046 default when it declares none.
+fn declared_media_type(headers: &HeaderMap, default: Implicit) -> Option<MediaType> {
+    let mut fields = headers.get_all("content-type");
+    let first = fields.next();
+    if fields.next().is_some() {
+        return None;
+    }
+    match (first, default) {
+        (Some(value), _) => MediaType::parse(value).ok(),
+        (None, Implicit::Text) => MediaType::parse("text/plain; charset=us-ascii").ok(),
+        (None, Implicit::Rfc822) => MediaType::parse("message/rfc822").ok(),
+    }
+}
+
+/// A Content-Transfer-Encoding value that is exactly one RFC 2045 token,
+/// comments aside.
+fn single_encoding_token(value: &str) -> Option<OutboundEncoding> {
+    if value.contains(';') {
+        return None;
+    }
+    let (token, params) = tokenize(value);
+    if !params.is_empty() {
+        return None;
+    }
+    match token.to_ascii_lowercase().as_str() {
+        "7bit" => Some(OutboundEncoding::SevenBit),
+        "8bit" => Some(OutboundEncoding::EightBit),
+        "binary" => Some(OutboundEncoding::Binary),
+        "quoted-printable" => Some(OutboundEncoding::QuotedPrintable),
+        "base64" => Some(OutboundEncoding::Base64),
+        _ => None,
+    }
+}
+
+/// RFC 1847 section 2 shape of a security multipart; any other multipart
+/// passes.
+fn security_shape(media_type: &MediaType, parts: &[&[u8]]) -> bool {
+    let control = if media_type.is("multipart", "signed") {
+        if media_type.param("micalg").is_none_or(str::is_empty) {
+            return false;
+        }
+        1
+    } else if media_type.is("multipart", "encrypted") {
+        0
+    } else {
+        return true;
+    };
+    if parts.len() != 2 {
+        return false;
+    }
+    let Some(protocol) = media_type
+        .param("protocol")
+        .and_then(|protocol| MediaType::parse(protocol).ok())
+    else {
+        return false;
+    };
+    let headers = HeaderMap::parse(crate::split_header_block(parts[control]).header);
+    declared_media_type(&headers, Implicit::Text)
+        .is_some_and(|declared| declared.essence() == protocol.essence())
 }
 
 /// The body parts of a multipart body, between its delimiter lines (RFC 2046

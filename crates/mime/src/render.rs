@@ -485,7 +485,8 @@ fn text_entity(mime: &str, body: &str) -> RenderEntity {
 /// - `multipart/*` and ordinary `message/*` (a forwarded `.eml` is
 ///   `message/rfc822`) permit only identity encodings; a 7bit-only type such
 ///   as `message/delivery-status` permits only 7bit. Their original bytes
-///   are emitted as 7bit when they are already legal 7bit on the wire.
+///   are emitted as 7bit when they are already legal 7bit on the wire and
+///   their MIME structure survives intact (see [`native_entity_sendable`]).
 ///   8bit is never chosen: a draft rendered here may later be submitted
 ///   through a relay without 8BITMIME, so payloads stay 7bit-clean (a raw
 ///   UTF-8 Content-ID widens the wrapper instead; see `multipart_entity`).
@@ -566,7 +567,8 @@ struct DeclaredType {
 /// parameter or folding white space classifies by the essence a recipient
 /// reads; a value that grammar refuses is not trusted to classify. A
 /// `multipart/*` attachment must carry framing a reader can use (one plain
-/// legal boundary), since the renderer cannot frame opaque bytes itself.
+/// legal boundary that its bytes actually use), since the renderer cannot
+/// frame opaque bytes itself.
 fn attachment_encoding(declared: &str, data: &[u8]) -> (DeclaredType, OutboundEncoding) {
     let fallback = || {
         (
@@ -580,11 +582,6 @@ fn attachment_encoding(declared: &str, data: &[u8]) -> (DeclaredType, OutboundEn
     let Ok(media_type) = MediaType::parse(declared) else {
         return fallback();
     };
-    // Only the framing metadata is checked, as on bifrost-smtp's opaque
-    // multipart doors: the bytes are the caller's pre-assembled entity, and
-    // whether they use the boundary and declare consistent nested encodings
-    // is the caller's. A partial byte scan would promise a validation this
-    // renderer cannot keep without a full MIME walk.
     if media_type.type_() == "multipart" && media_type.multipart_boundary().is_err() {
         return fallback();
     }
@@ -597,11 +594,34 @@ fn attachment_encoding(declared: &str, data: &[u8]) -> (DeclaredType, OutboundEn
         (spelled, OutboundEncoding::Base64)
     } else if encodings.allows(OutboundEncoding::SevenBit)
         && encoding_fits(EncodingInput::Bytes(data), OutboundEncoding::SevenBit)
+        && native_entity_sendable(&spelled.spelled, data)
     {
         (spelled, OutboundEncoding::SevenBit)
     } else {
         fallback()
     }
+}
+
+/// Depth an attachment is checked at. Attachments sit one level down, under
+/// the `multipart/mixed` root; the reserve keeps a future wrapper (related,
+/// alternative) from pushing an attachment that cleared here past the DATA
+/// gate's depth bound.
+const ATTACHMENT_DEPTH: usize = 3;
+
+/// Whether a composite attachment's own bytes, under its declared type and
+/// 7bit, form an entity whose MIME structure survives intact. The renderer
+/// sends such bytes natively so the recipient can still open a forwarded
+/// message inline or verify an attached `multipart/signed`; bytes whose
+/// structure a conforming receiver would read as empty, split differently,
+/// or that the DATA gate would refuse (a nested `binary` declaration) go as
+/// an `application/octet-stream` file instead, so the user's file still
+/// arrives. The walk is the shared one in `wire`, beside the DATA gate's own
+/// scan, so the renderer promises nothing that gate does not hold.
+fn native_entity_sendable(declared: &str, data: &[u8]) -> bool {
+    let mut entity =
+        format!("Content-Type: {declared}\r\nContent-Transfer-Encoding: 7bit\r\n\r\n").into_bytes();
+    entity.extend_from_slice(data);
+    crate::wire::opaque_entity_sendable(&entity, ATTACHMENT_DEPTH)
 }
 
 fn push_address_header(
@@ -1187,6 +1207,53 @@ mod tests {
                 "multipart/mixed; boundary=b",
                 "7bit",
             ),
+            // The body never uses its boundary, or closes before opening.
+            (
+                "multipart/mixed; boundary=b",
+                &b"just text\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "multipart/mixed; boundary=b",
+                &b"--b--\r\n--b\r\n\r\nx\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            // Never closed.
+            (
+                "multipart/mixed; boundary=b",
+                &b"--b\r\n\r\nx\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            // An ASCII child declaring binary or 8bit inside 7bit.
+            (
+                "multipart/mixed; boundary=b",
+                &b"--b\r\nContent-Transfer-Encoding: binary\r\n\r\nx\r\n--b--\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "message/rfc822",
+                &b"Content-Transfer-Encoding: 8bit\r\n\r\nx\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            // A nested boundary the outer delimiter prefixes.
+            (
+                "multipart/mixed; boundary=b",
+                &b"--b\r\nContent-Type: multipart/mixed; boundary=b-in\r\n\r\n--b-in\r\n\r\nx\r\n--b-in--\r\n--b--\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            // A base64 multipart child.
+            (
+                "multipart/mixed; boundary=b",
+                &b"--b\r\nContent-Type: multipart/mixed; boundary=c\r\nContent-Transfer-Encoding: base64\r\n\r\neA==\r\n--b--\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
             (
                 "application/",
                 &b"x"[..],
@@ -1256,6 +1323,57 @@ mod tests {
                 STANDARD.decode(text).expect("base64")
             };
             assert_eq!(decoded, data, "{mime}: bytes survive");
+        }
+    }
+
+    /// An attached `multipart/signed` travels natively, so the recipient can
+    /// verify it, only with the RFC 1847 shape a verifier needs: two parts,
+    /// a `micalg`, and a second part typed as the `protocol`.
+    #[test]
+    fn an_attached_signed_entity_keeps_its_form_only_with_a_verifiable_shape() {
+        let signed = "--b\r\n\r\nx\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\nsig\r\n--b--\r\n";
+        for (mime, data, native) in [
+            (
+                "multipart/signed; boundary=b; micalg=pgp-sha256; protocol=\"application/pgp-signature\"",
+                signed,
+                true,
+            ),
+            (
+                "multipart/signed; boundary=b; protocol=\"application/pgp-signature\"",
+                signed,
+                false,
+            ),
+            (
+                "multipart/signed; boundary=b; micalg=pgp-sha256; protocol=\"application/pkcs7-signature\"",
+                signed,
+                false,
+            ),
+            (
+                "multipart/signed; boundary=b; micalg=pgp-sha256; protocol=\"application/pgp-signature\"",
+                "--b\r\n\r\nx\r\n--b--\r\n",
+                false,
+            ),
+        ] {
+            let request = send_request(|r| {
+                r.to = vec![addr(None, "a@example.com")];
+                r.body_text = Some("hi".to_owned());
+                r.attachments_inline = vec![AttachmentInline {
+                    filename: "signed.eml".to_owned(),
+                    mime: mime.to_owned(),
+                    data: Bytes::copy_from_slice(data.as_bytes()),
+                    inline: false,
+                    content_id: None,
+                }];
+            });
+            let rendered =
+                send_request_to_rfc5322(&request, &addr(None, "me@sender.test")).expect("renders");
+            let raw = String::from_utf8_lossy(&rendered.raw).into_owned();
+            assert_eq!(raw.contains(data), native, "{mime}: {raw}");
+            assert_eq!(
+                raw.contains("Content-Type: application/octet-stream"),
+                !native,
+                "{mime}: {raw}"
+            );
         }
     }
 

@@ -1142,7 +1142,19 @@ refused with the remedy. Below a `multipart/signed` or `multipart/encrypted`
 nothing is added, because the signature covers the signed part's MIME
 headers; such a part is refused instead, and the caller declares the
 encoding before signing. The signed multipart's own header block is outside
-the signature and is given its declaration like any other. Standalone
+the signature and is given its declaration like any other. The signed data
+itself (the first part of a `multipart/signed`, headers included) must be 7bit
+on the wire, per RFC 3156 sections 3 and 5 and RFC 8551 section 3.1.3: the
+gate formats that part before settling anything below it and refuses an 8bit
+or binary declaration anywhere in it, raw UTF-8 header octets, raw high octets
+under a 7bit label, NUL, bare CR or LF, or an overlong line, naming the
+remedies (encode eligible bodies before signing, keep raw UTF-8 header fields
+out of the signed part). A hop that downgrades 8bit rewrites signed bytes, and
+a user signing a message expects the recipient to see it as signed; the
+composer can still re-encode and sign again, so the gate refuses rather than
+sends a signature that will fail. The signature part and `multipart/encrypted`
+children keep only the ordinary domain check, and a raw message body, the
+forwarding door, stays verbatim. Standalone
 `MultiPart::formatted()` emits whatever was assembled and never panics; it
 is assembly output, and may gain that header when the multipart becomes a
 message body, so bytes a caller commits to (a detached hash or signature)
