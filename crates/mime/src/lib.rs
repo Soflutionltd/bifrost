@@ -45,7 +45,10 @@ pub use render::{
 };
 pub use select::{DecodedAttachment, DecodedBody, SelectOptions, select_body, select_body_with};
 pub use transfer::TransferEncoding;
-pub use wire::{Unclassifiable, WireRequirements, scan_wire_requirements};
+pub use wire::{
+    InvalidWireMessage, Unclassifiable, WireRequirements, scan_wire_requirements,
+    validate_wire_message,
+};
 pub use words::decode_encoded_words;
 
 pub use writer::{HeaderValue, format_address, write_header};

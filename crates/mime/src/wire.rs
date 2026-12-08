@@ -69,12 +69,73 @@ impl std::error::Error for Unclassifiable {}
 ///
 /// [`Unclassifiable`] when the exposed structure exceeds the scan bounds.
 pub fn scan_wire_requirements(raw: &[u8]) -> Result<WireRequirements, Unclassifiable> {
-    let mut scan = Scan {
-        requirements: WireRequirements::default(),
-        entities: 0,
-    };
-    scan.entity(raw, Implicit::Text, 0)?;
+    Ok(Scan::read(raw, false)?.requirements)
+}
+
+/// A serialized message that cannot be submitted as provided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidWireMessage {
+    Unclassifiable,
+    HeaderUtf8,
+    Nul,
+    LineEnding,
+    LineTooLong,
+}
+
+impl std::fmt::Display for InvalidWireMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unclassifiable => Unclassifiable.fmt(f),
+            Self::HeaderUtf8 => f.write_str("message contains a header section with invalid UTF-8"),
+            Self::Nul => f.write_str("message contains a NUL octet in text framing"),
+            Self::LineEnding => f.write_str("message contains a bare CR or LF"),
+            Self::LineTooLong => f.write_str("message contains a line longer than 998 octets"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidWireMessage {}
+
+/// Classify a serialized message and check its physical SMTP representation.
+///
+/// A MIME binary declaration or explicit BINARYMIME transport permits arbitrary
+/// body octets. Exposed headers still require valid UTF-8 and text framing.
+/// A final unterminated line is allowed so the transport can supply its CRLF.
+///
+/// # Errors
+///
+/// Returns an error for malformed wire octets or a structure beyond the scan
+/// bounds.
+pub fn validate_wire_message(
+    raw: &[u8],
+    explicit_binary: bool,
+) -> Result<WireRequirements, InvalidWireMessage> {
+    let scan = Scan::read(raw, true).map_err(|_| InvalidWireMessage::Unclassifiable)?;
+    if let Some(error) = scan.header_error {
+        return Err(error);
+    }
+    if !explicit_binary && !scan.requirements.binary {
+        validate_text_lines(raw)?;
+    }
     Ok(scan.requirements)
+}
+
+fn validate_text_lines(raw: &[u8]) -> Result<(), InvalidWireMessage> {
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        let text = line.strip_suffix(b"\r\n").unwrap_or(line);
+        if text.len() > 998 {
+            return Err(InvalidWireMessage::LineTooLong);
+        }
+        for byte in text {
+            match byte {
+                0 => return Err(InvalidWireMessage::Nul),
+                b'\r' | b'\n' => return Err(InvalidWireMessage::LineEnding),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -86,9 +147,33 @@ enum Implicit {
 struct Scan {
     requirements: WireRequirements,
     entities: usize,
+    validate_headers: bool,
+    header_error: Option<InvalidWireMessage>,
 }
 
 impl Scan {
+    fn read(raw: &[u8], validate_headers: bool) -> Result<Self, Unclassifiable> {
+        let mut scan = Self {
+            requirements: WireRequirements::default(),
+            entities: 0,
+            validate_headers,
+            header_error: None,
+        };
+        scan.entity(raw, Implicit::Text, 0)?;
+        Ok(scan)
+    }
+
+    fn header(&mut self, raw: &[u8]) {
+        self.requirements.utf8_headers |= !raw.is_ascii();
+        if self.validate_headers && self.header_error.is_none() {
+            self.header_error = if std::str::from_utf8(raw).is_err() {
+                Some(InvalidWireMessage::HeaderUtf8)
+            } else {
+                validate_text_lines(raw).err()
+            };
+        }
+    }
+
     fn entity(
         &mut self,
         raw: &[u8],
@@ -99,11 +184,10 @@ impl Scan {
         if depth > MAX_DEPTH || self.entities > MAX_ENTITIES {
             return Err(Unclassifiable);
         }
-        let (header, body) = split_entity(raw);
-        if !header.is_ascii() {
-            self.requirements.utf8_headers = true;
-        }
-        let headers = HeaderMap::parse(header);
+        let split = crate::split_header_block(raw);
+        self.header(&raw[..split.header.len() + split.separator.len()]);
+        let headers = HeaderMap::parse(split.header);
+        let body = split.body;
         // Every Content-Transfer-Encoding field, comments read as comments.
         // A duplicate field is resolved by no rule a receiver shares, so the
         // scan honours each: any `binary` needs BINARYMIME, and any identity
@@ -148,8 +232,8 @@ impl Scan {
             self.entity(body, Implicit::Text, depth + 1)?;
         }
         // The whole body is a header section (RFC 6533 section 4.3).
-        if framing.global_headers && !body.is_ascii() {
-            self.requirements.utf8_headers = true;
+        if framing.global_headers {
+            self.header(body);
         }
         Ok(())
     }
@@ -275,16 +359,6 @@ impl Framing {
             }
         }
     }
-}
-
-/// Split an entity through the submission split
-/// ([`crate::split_header_block`]): these are outbound bytes. Without a
-/// separator the entity is all header section; one starting with an empty
-/// line has none. A terminal lone CR stays in the header, where it changes
-/// no verdict: it is ASCII and `HeaderMap::parse` stops at it.
-fn split_entity(raw: &[u8]) -> (&[u8], &[u8]) {
-    let split = crate::split_header_block(raw);
-    (split.header, split.body)
 }
 
 /// The body parts of a multipart body, between its delimiter lines (RFC 2046

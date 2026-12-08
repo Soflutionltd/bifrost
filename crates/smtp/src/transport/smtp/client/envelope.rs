@@ -212,20 +212,24 @@ impl EnvelopeBuilder<'_> {
             .mail_parameters()
             .iter()
             .any(|parameter| matches!(parameter, MailParameter::SmtpUtfEight));
-        let has_body_parameter = options
-            .mail_parameters()
-            .iter()
-            .any(|parameter| matches!(parameter, MailParameter::Body(_)));
+        let body_parameter =
+            options
+                .mail_parameters()
+                .iter()
+                .find_map(|parameter| match parameter {
+                    MailParameter::Body(body) => Some(body),
+                    _ => None,
+                });
 
-        // What the bytes themselves demand of the transaction: raw UTF-8 in
-        // any exposed header section (an EAI Reply-To, an attached message's
-        // headers) needs SMTPUTF8 even with an ASCII envelope, and a
-        // `binary` declaration anywhere needs BODY=BINARYMIME, which only
-        // BDAT carries. Read off the bytes so typed and raw, direct and batch
-        // sends classify a message alike. A structure too large to classify
-        // is refused: the unread part could hide an all-ASCII binary part.
-        let wire = bifrost_mime::scan_wire_requirements(email)
-            .map_err(|unclassifiable| error::invalid_input(unclassifiable.to_string()))?;
+        // Users expect a malformed message to fail before submission rather
+        // than arrive corrupted or be retried as a server failure. Check the
+        // actual octets as well as the MIME requirements, without rewriting
+        // the caller's message or treating malformed text as binary.
+        let wire = bifrost_mime::validate_wire_message(
+            email,
+            matches!(body_parameter, Some(MailBodyParameter::BinaryMime)),
+        )
+        .map_err(|invalid| error::invalid_input(invalid.to_string()))?;
 
         if (has_non_ascii || wire.utf8_headers) && !has_smtputf8 {
             if !self.server_info.supports_feature(Extension::SmtpUtfEight) {
@@ -247,13 +251,7 @@ impl EnvelopeBuilder<'_> {
                     "a message declaring binary content needs BDAT with BODY=BINARYMIME, but the server does not advertise CHUNKING",
                 ));
             }
-            match options
-                .mail_parameters()
-                .iter()
-                .find_map(|parameter| match parameter {
-                    MailParameter::Body(body) => Some(body),
-                    _ => None,
-                }) {
+            match body_parameter {
                 Some(MailBodyParameter::BinaryMime) => {}
                 Some(_) => {
                     return Err(error::invalid_input(
@@ -269,7 +267,7 @@ impl EnvelopeBuilder<'_> {
                     mail_options.push(MailParameter::Body(MailBodyParameter::BinaryMime));
                 }
             }
-        } else if !email.is_ascii() && !has_body_parameter {
+        } else if !email.is_ascii() && body_parameter.is_none() {
             if !self.server_info.supports_feature(Extension::EightBitMime) {
                 return Err(error::feature_unsupported(
                     "Message contains non-ascii chars but server does not support 8BITMIME",
@@ -551,6 +549,71 @@ mod tests {
             assert_eq!(error.attempt(), Some(SmtpTransmissionState::Unsent));
             assert_eq!(progress.recipients.len(), 1);
         }
+    }
+
+    #[test]
+    fn malformed_wire_octets_are_refused_on_every_send_path() {
+        let info = server(
+            "250-smtp.example\r\n250-CHUNKING\r\n250-BINARYMIME\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n",
+        );
+        let options = SendOptions::new();
+        let mut long_line = b"Subject: test\r\n\r\n".to_vec();
+        long_line.extend_from_slice(&[b'.'; 998]);
+        let builder = EnvelopeBuilder {
+            server_info: &info,
+            encrypted: false,
+        };
+        builder
+            .build_envelope(&envelope(), &long_line, &options, false)
+            .unwrap();
+        long_line.push(b'.');
+
+        for (email, reason) in [
+            (b"Subject: test\r\n\r\na\0b".as_slice(), "NUL octet"),
+            (b"Subject: test\r\n\r\na\rb", "bare CR or LF"),
+            (b"Subject: test\r\n\r\na\nb", "bare CR or LF"),
+            (long_line.as_slice(), "longer than 998 octets"),
+            (b"Subject: caf\xe9\r\n\r\nbody", "invalid UTF-8"),
+            (
+                b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+                  --b\r\nContent-Type: message/global-headers\r\n\r\n\
+                  Subject: caf\xe9\r\n--b--\r\n",
+                "invalid UTF-8",
+            ),
+        ] {
+            rejects(&info, &options, email, reason);
+            let error = builder
+                .build_envelope(&envelope(), email, &options, false)
+                .unwrap_err();
+            assert!(error.is_invalid_input(), "{error}");
+        }
+
+        let binary =
+            SendOptions::new().mail_parameter(MailParameter::Body(MailBodyParameter::BinaryMime));
+        rejects(
+            &info,
+            &binary,
+            b"Subject: caf\xe9\r\n\r\n\0",
+            "invalid UTF-8",
+        );
+        builder
+            .build_envelope(
+                &envelope(),
+                b"Subject: caf\xc3\xa9\r\n\r\n\0\n\r",
+                &binary,
+                true,
+            )
+            .unwrap();
+        // An 8bit body may use a legacy charset even though exposed headers
+        // must be UTF-8.
+        builder
+            .build_envelope(
+                &envelope(),
+                b"Content-Transfer-Encoding: 8bit\r\n\r\ncaf\xe9",
+                &options,
+                false,
+            )
+            .unwrap();
     }
 
     #[test]
