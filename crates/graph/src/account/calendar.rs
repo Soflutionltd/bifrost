@@ -3876,32 +3876,48 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn graph_uri_attendee_is_refused_before_any_write() {
-        let attendee = |address| EventAttendee {
-            address,
-            name: Some("Room".to_string()),
+    #[tokio::test]
+    async fn graph_uri_attendee_is_refused_before_any_write() {
+        use bifrost_types::{Account, AccountErrorKind};
+
+        let client = crate::client::GraphClient::new("token");
+        let account =
+            GraphAccount::new_for_tests(client.clone(), super::super::PushMode::GraphSubscriptions);
+        client.script_rest([]);
+        let attendee = EventAttendee {
+            address: CalendarAddress::Uri("urn:uuid:room".into()),
+            name: Some("Room".into()),
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         };
-        assert!(
-            reject_uri_attendees(
-                &[attendee(CalendarAddress::Email(
-                    "a@example.test".to_string()
-                ))],
-                AccountOperation::EventUpdate,
-            )
-            .is_ok()
+        let mut event = recurring_create("FREQ=DAILY;COUNT=3");
+        event.recurrence = EventRecurrence::default();
+        event.attendees.push(attendee.clone());
+        let created = account.event_create(event).await;
+        assert_eq!(client.wire_attempts(), 0, "create reached the transport");
+        assert_eq!(
+            created
+                .expect_err("create must refuse a URI attendee")
+                .kind(),
+            &AccountErrorKind::Unsupported(AccountOperation::EventCreate)
         );
-        let error = reject_uri_attendees(
-            &[attendee(CalendarAddress::Uri("urn:uuid:room".to_string()))],
-            AccountOperation::EventUpdate,
-        )
-        .expect_err("a URI attendee has no Graph representation");
-        assert!(matches!(
-            error.kind(),
-            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
-        ));
+
+        let updated = account
+            .event_update(
+                EventId("calendar::one".into()),
+                EventPatch {
+                    attendees: Some(vec![attendee]),
+                    ..EventPatch::default()
+                },
+            )
+            .await;
+        assert_eq!(client.wire_attempts(), 0, "update reached the transport");
+        assert_eq!(
+            updated
+                .expect_err("update must refuse a URI attendee")
+                .kind(),
+            &AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
     }
 
     #[test]
