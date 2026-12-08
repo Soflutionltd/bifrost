@@ -203,20 +203,19 @@ pub(super) fn holds_patched_occurrences(event: &JmapCalendarEvent) -> bool {
     }
 }
 
-/// Properties an RFC 8984 s4.3.5 override patch must not touch, which the
-/// RFC says to ignore, plus the object-level `id` and `calendarIds`, which
-/// name the master and cannot differ per occurrence. This mapper speaks the
-/// RFC 8984 dialect (plural `recurrenceRules`), so it takes that list rather
-/// than JSCalendarbis's, which ignores different paths.
+// JSCalendarbis-10 section 4.3.4 and JMAP Calendars draft-26. Keep the
+// RFC 8984 exclusions too for the legacy wire properties we still read.
 const IGNORED_OVERRIDE_PROPERTIES: &[&str] = &[
     "@type",
     "excludedRecurrenceRules",
     "method",
+    "organizerCalendarAddress",
     "privacy",
     "prodId",
     "recurrenceId",
     "recurrenceIdTimeZone",
     "recurrenceOverrides",
+    "recurrenceRule",
     "recurrenceRules",
     "relatedTo",
     "replyTo",
@@ -225,6 +224,14 @@ const IGNORED_OVERRIDE_PROPERTIES: &[&str] = &[
     "uid",
     "id",
     "calendarIds",
+    "baseEventId",
+    "isDraft",
+    "isOrigin",
+    "utcStart",
+    "utcEnd",
+    "mayInviteSelf",
+    "mayInviteOthers",
+    "hideAttendees",
 ];
 
 /// Series-level properties an occurrence never inherits from its master.
@@ -238,9 +245,16 @@ const SERIES_ONLY_PROPERTIES: &[&str] = &[
 ];
 
 pub(super) fn ignored_override_pointer(pointer: &str) -> bool {
-    let first = pointer.split('/').next().unwrap_or_default();
-    decode_pointer_token(first)
-        .is_ok_and(|first| IGNORED_OVERRIDE_PROPERTIES.contains(&first.as_str()))
+    let mut tokens = pointer.split('/').map(decode_pointer_token);
+    let Some(Ok(first)) = tokens.next() else {
+        return false;
+    };
+    // Match whole decoded tokens, including escaped participant IDs, so
+    // Outlook users see the same scheduling address the server uses.
+    IGNORED_OVERRIDE_PROPERTIES.contains(&first.as_str())
+        || (first == "participants"
+            && tokens.next().is_some_and(|id| id.is_ok())
+            && matches!(tokens.next(), Some(Ok(property)) if property == "calendarAddress"))
 }
 
 enum OverrideEntry<'a> {
@@ -469,18 +483,6 @@ fn encode_pointer(path: &[String]) -> String {
         .join("/")
 }
 
-/// Whether an override entry patches a participant's `calendarAddress`
-/// (the pointer or anything under it). JSCalendarbis, which JMAP Calendars
-/// draft-26 builds on, tells the server to ignore that path in an override,
-/// so an answer must not pick its identity from a value the server ignores.
-pub(super) fn patches_calendar_address(entry: &Map<String, Value>) -> bool {
-    entry.keys().any(|pointer| {
-        decode_pointer(pointer).is_ok_and(|path| {
-            path.len() >= 3 && path[0] == "participants" && path[2] == "calendarAddress"
-        })
-    })
-}
-
 /// Fold event-relative `edits` into the stored override PatchObject `entry`
 /// (RFC 8984 s1.4.9), producing the entry that replaces it whole. An edit at
 /// the same pointer as a stored one replaces it; an edit above stored
@@ -494,8 +496,15 @@ pub(super) fn compose_override(
     entry: &Map<String, Value>,
     edits: &Map<String, Value>,
 ) -> Result<Map<String, Value>, &'static str> {
+    if edits
+        .keys()
+        .any(|pointer| ignored_override_pointer(pointer))
+    {
+        return Err("this edit writes a property a JMAP override cannot carry; edit the series");
+    }
     let mut stored = entry
         .iter()
+        .filter(|(pointer, _)| !ignored_override_pointer(pointer))
         .map(|(pointer, value)| Ok((decode_pointer(pointer)?, value.clone())))
         .collect::<Result<Vec<(Vec<String>, Value)>, &'static str>>()?;
     for (pointer, value) in edits {
@@ -891,50 +900,6 @@ pub(super) struct EventContext<'a> {
     /// the read, and leaves the stored `start`, `timeZone` and `duration`
     /// alone rather than re-deriving a duration from the two bounds.
     pub(super) stored_times: Option<(EventTime, Option<EventTime>, bool)>,
-}
-
-pub(super) fn rrule_has_until(patch: &EventPatch) -> bool {
-    patch.rule_edit().is_some_and(|rule| rule.until().is_some())
-        || patch
-            .end_edit()
-            .is_some_and(|end| matches!(end.kind(), RecurrenceEndKind::Until(_)))
-        || patch
-            .recurrence_write()
-            .and_then(|recurrence| recurrence.rrule.as_deref())
-            .is_some_and(|rrule| {
-                rrule.split(';').any(|part| {
-                    part.split_once('=')
-                        .is_some_and(|(key, _)| key.eq_ignore_ascii_case("UNTIL"))
-                })
-            })
-}
-
-/// True when the patch cannot supply the conversion context itself. `UNTIL`
-/// needs the start's timezone. The pre-read also supplies stored context when
-/// no explicit conversion is requested; supplied typed bounds override its mode.
-pub(super) fn event_patch_needs_context(patch: &EventPatch) -> bool {
-    let until = rrule_has_until(patch);
-    (until && patch.start.is_none())
-        || (patch.is_all_day.is_none() && (until || patch.start.is_some() || patch.end.is_some()))
-}
-
-/// Whether `update` must read the current event before building its patch:
-/// either the conversion context is missing (`event_patch_needs_context`),
-/// or the patch writes the attendee list, whose whole-map write must carry
-/// the current owner participants over.
-pub(super) fn event_patch_needs_current(patch: &EventPatch) -> bool {
-    event_patch_needs_context(patch) || patch.attendees.is_some()
-}
-
-/// Whether the patch writes a property `patch_disturbs_occurrences` guards,
-/// so `update` must read the stored series to judge it.
-pub(super) fn event_patch_touches_series(patch: &EventPatch) -> bool {
-    patch.start.is_some()
-        || patch.end.is_some()
-        || patch.is_all_day.is_some()
-        || patch.changes_recurrence()
-        || patch.location.is_some()
-        || patch.attendees.is_some()
 }
 
 pub(super) fn event_context_from_patch<'a>(
@@ -2449,20 +2414,18 @@ pub(super) fn organizer(participants: Option<&Map<String, Value>>) -> Option<Eve
         .flat_map(Map::values)
         .filter_map(|value| {
             let object = value.as_object()?;
-            object
-                .get("roles")
-                .and_then(Value::as_object)
-                .is_some_and(|roles| roles.contains_key("owner"))
-                .then(|| EventOrganizer {
-                    email: participant_email(object)
-                        .ok()
-                        .flatten()
-                        .map_or_else(String::new, std::borrow::Cow::into_owned),
-                    name: object
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                })
+            // Outlook users expect the scheduling owner, so a disabled
+            // owner role is treated the same as an absent one.
+            is_owner(object).then(|| EventOrganizer {
+                email: participant_email(object)
+                    .ok()
+                    .flatten()
+                    .map_or_else(String::new, std::borrow::Cow::into_owned),
+                name: object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            })
         })
         .next()
 }

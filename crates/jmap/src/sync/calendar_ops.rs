@@ -302,54 +302,18 @@ pub(crate) fn update(
                 "this JMAP recurrence was copied from an incomplete read; replacing the series from it would drop what the read lost",
             ));
         }
-        let expected = super::mutation::caller_state(
+        let id = CalendarEventId::new(event.0);
+        // The same read supplies origin, conversion context and override
+        // data. Guard the /set with its state so those decisions stay valid.
+        let (current, read_state) = read_event_for_write(
+            &calendars,
+            id.as_str(),
+            id.as_str(),
             patch.expected_version.as_ref(),
             operation,
-            calendars.id().as_str(),
-        )?
-        .map(str::to_owned);
-        let id = CalendarEventId::new(event.0);
-        // A patch that changes only the recurrence rule carries neither the
-        // event start nor its all-day flag, yet `UNTIL` conversion and the
-        // start/duration write both need them. Read the current server state
-        // for exactly the fields the patch leaves unset rather than defaulting
-        // to a timed, floating event and mangling the value. An attendee patch
-        // needs the read too: JSCalendar `participants` holds the owner
-        // participant beside the attendees, so writing the attendee list as a
-        // whole-map replacement without carrying the owner over would silently
-        // delete the organizer from the event.
-        //
-        // A patch that writes the series start, zone, all-day mode,
-        // recurrence, locations or attendees also needs the read to know
-        // whether the stored series holds patched occurrences that write
-        // would rebase or orphan (`patch_disturbs_occurrences`). The decision
-        // rides on what that read saw, so the write is pinned to the read's
-        // state: a caller version that differs is a conflict before any
-        // decision, and without one the read's state guards the /set.
-        let current = if event_patch_needs_current(&patch) || event_patch_touches_series(&patch) {
-            let (raw, version) =
-                get_raw_event(&calendars, id.clone(), id.as_str(), operation).await?;
-            let read_state = version
-                .expected_jmap_state(calendars.id().as_str(), operation)?
-                .to_owned();
-            if let Some(expected) = expected.as_deref()
-                && expected != read_state
-            {
-                return Err(super::error::concurrency_conflict(
-                    operation,
-                    "the event changed since the caller's version; read it again before editing"
-                        .into(),
-                ));
-            }
-            Some((raw, read_state))
-        } else {
-            None
-        };
-        let context = event_context_from_patch(&patch, current.as_ref().map(|(raw, _)| raw));
-        let expected = match &current {
-            Some((_, read_state)) if !read_state.is_empty() => Some(read_state.clone()),
-            _ => expected,
-        };
+        )
+        .await?;
+        let context = event_context_from_patch(&patch, Some(&current));
         // A stored row with a `recurrenceId` (even an unreadable one) is one
         // occurrence split off a series whose base is not in this account
         // (draft-26 s1.4.1), typically a single meeting the user was invited
@@ -360,8 +324,7 @@ pub(crate) fn update(
         // either, so every recurrence edit is refused, scoped to the row;
         // other edits, delete and RSVP of the row stay available.
         if patch.changes_recurrence()
-            && let Some((raw, _)) = &current
-            && raw
+            && current
                 .property("recurrenceId")
                 .is_some_and(|value| !value.is_null())
         {
@@ -374,43 +337,34 @@ pub(crate) fn update(
                 "this JMAP event is a single occurrence of a series held elsewhere; its repeat pattern cannot be changed here",
             ));
         }
-        if patch.recurrence_write().is_some()
-            && let Some((raw, _)) = &current
-            && stored_keys_unreadable(raw)
-        {
+        if patch.recurrence_write().is_some() && stored_keys_unreadable(&current) {
             return Err(unsupported(
                 operation,
                 "this JMAP series holds a recurrence date key the shared model cannot carry; replacing its recurrence would delete it",
             ));
         }
         let jmap_patch = jmap_patch_from_event_patch(&patch, &context, operation)?;
+        check_invitation_edit(&calendars, id.as_str(), &current, &jmap_patch.properties)?;
         // Judged on the encoded patch, after the read: what reaches the
         // server, against the state the write is pinned to. Rule replaces
         // the old cutoff, and its own guard already refuses an authored
         // start whenever dates would be kept on their old clock.
-        if let Some((raw, _)) = &current
-            && patch.rule_edit().is_none()
-        {
+        if patch.rule_edit().is_none() {
             refuse_rekeyed_overrides(
                 &jmap_patch,
                 patch.start.as_ref(),
                 patch.recurrence_write(),
-                raw,
+                &current,
                 operation,
             )?;
         }
-        if let Some((raw, _)) = &current
-            && patch_disturbs_occurrences(&jmap_patch, raw)
-        {
+        if patch_disturbs_occurrences(&jmap_patch, &current) {
             return Err(unsupported(
                 operation,
                 "this JMAP series holds edited occurrences that changing its start, time zone, all-day mode, recurrence, locations or attendees would undo",
             ));
         }
-        let mut set = CalendarEventSet::new();
-        if let Some(state) = expected {
-            set = set.if_in_state(state);
-        }
+        let mut set = CalendarEventSet::new().if_in_state(read_state);
         set.update_item(id.clone(), jmap_patch);
         let mut response = calendars
             .call(set)
@@ -475,9 +429,9 @@ pub(crate) fn delete_if_version(
 // Outlook user declining, retitling or deleting one meeting of a series
 // expects exactly that meeting to change and the rest to stay as they are.
 
-/// Read the master of an occurrence write and the state the write is
-/// pinned to. A caller version that differs from the read is a conflict.
-async fn read_occurrence_master(
+/// Read the stored event and the state the write is pinned to. A caller
+/// version that differs from the read is a conflict.
+async fn read_event_for_write(
     calendars: &CalendarRoute,
     native: &str,
     consumer: &str,
@@ -485,9 +439,8 @@ async fn read_occurrence_master(
     operation: AccountOperation,
 ) -> Result<(JmapCalendarEvent, String), AccountError> {
     let expected =
-        super::mutation::caller_state(expected_version, operation, calendars.id().as_str())?
-            .map(str::to_owned);
-    let (master, version) =
+        super::mutation::caller_state(expected_version, operation, calendars.id().as_str())?;
+    let (event, version) =
         get_raw_event(calendars, CalendarEventId::new(native), consumer, operation).await?;
     let read_state = version
         .expected_jmap_state(calendars.id().as_str(), operation)?
@@ -507,7 +460,7 @@ async fn read_occurrence_master(
             "the event changed since the caller's version; read it again before editing".into(),
         ));
     }
-    Ok((master, read_state))
+    Ok((event, read_state))
 }
 
 /// The series holds no patched occurrence under the key any more: absent as
@@ -528,7 +481,35 @@ fn occurrence_absent(
     )
 }
 
-fn occurrence_refused(
+// Draft-26 sections 5.4 and 5.9. Outlook attendees can change how their
+// invitation appears in their own availability and answer via RSVP. Refuse
+// mixed edits as a whole so the caller cannot mistake partial application
+// for a successful edit of the organizer's meeting.
+fn check_invitation_edit(
+    calendars: &CalendarRoute,
+    consumer: &str,
+    event: &JmapCalendarEvent,
+    edits: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AccountError> {
+    if !event.is_origin()
+        && edits.keys().any(|property| {
+            !matches!(
+                property.as_str(),
+                "freeBusyStatus" | "keywords" | "color" | "useDefaultAlerts" | "alerts"
+            )
+        })
+    {
+        return Err(event_edit_refused(
+            calendars,
+            consumer,
+            AccountOperation::EventUpdate,
+            "JMAP received invitations only allow edits to personal event properties",
+        ));
+    }
+    Ok(())
+}
+
+fn event_edit_refused(
     calendars: &CalendarRoute,
     consumer: &str,
     operation: AccountOperation,
@@ -597,13 +578,13 @@ async fn update_occurrence(
     mut patch: EventPatch,
 ) -> Result<(), AccountError> {
     let operation = AccountOperation::EventUpdate;
-    let refuse = |message| occurrence_refused(calendars, consumer, operation, message);
+    let refuse = |message| event_edit_refused(calendars, consumer, operation, message);
     if patch.changes_recurrence() || patch.recurrence_write().is_some() {
         return Err(refuse(
             "the repeat pattern of one occurrence of a JMAP series cannot be changed; edit the series",
         ));
     }
-    let (master, read_state) = read_occurrence_master(
+    let (master, read_state) = read_event_for_write(
         calendars,
         native,
         consumer,
@@ -656,14 +637,7 @@ async fn update_occurrence(
     if edits.is_empty() {
         return Ok(());
     }
-    if edits
-        .keys()
-        .any(|pointer| ignored_override_pointer(pointer))
-    {
-        return Err(refuse(
-            "this edit writes a property a JMAP override cannot carry; edit the series",
-        ));
-    }
+    check_invitation_edit(calendars, consumer, &master, &edits)?;
     let entry = compose_override(occurrence.entry, &edits).map_err(refuse)?;
     write_occurrence_entry(
         calendars,
@@ -689,7 +663,7 @@ async fn delete_occurrence(
     expected_version: Option<bifrost_types::ServerVersion>,
 ) -> Result<(), AccountError> {
     let operation = AccountOperation::EventDelete;
-    let (master, read_state) = read_occurrence_master(
+    let (master, read_state) = read_event_for_write(
         calendars,
         native,
         consumer,
@@ -728,8 +702,8 @@ async fn rsvp_occurrence(
     expected_version: Option<bifrost_types::ServerVersion>,
 ) -> Result<(), AccountError> {
     let operation = AccountOperation::EventRsvp;
-    let refuse = |message| occurrence_refused(calendars, consumer, operation, message);
-    let (master, read_state) = read_occurrence_master(
+    let refuse = |message| event_edit_refused(calendars, consumer, operation, message);
+    let (master, read_state) = read_event_for_write(
         calendars,
         native,
         consumer,
@@ -739,11 +713,6 @@ async fn rsvp_occurrence(
     .await?;
     let occurrence = stored_occurrence(&master, key, operation)?
         .ok_or_else(|| occurrence_absent(calendars, consumer, operation))?;
-    if patches_calendar_address(occurrence.entry) {
-        return Err(refuse(
-            "this JMAP occurrence patches a participant's calendar address, which the server ignores; the answering participant cannot be chosen",
-        ));
-    }
     let addresses = participant_identity_addresses(calendars, operation).await?;
     let edits =
         jmap_rsvp_patch_from_participants(occurrence.effective.participants(), &addresses, status)

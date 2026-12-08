@@ -1636,8 +1636,15 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
         title: Some(Some("renamed".to_string())),
         ..EventPatch::default()
     };
-    wire.arm(vec![forbidden("CalendarEvent/set", CALENDARS)]);
-    report.judge(
+    wire.arm(vec![
+        ok(
+            "CalendarEvent/get",
+            CALENDARS,
+            json!({"list": [{"id": "e1", "isOrigin": true}], "notFound": []}),
+        ),
+        forbidden("CalendarEvent/set", CALENDARS),
+    ]);
+    let seen = report.judge(
         "event_update",
         wire,
         account
@@ -1646,6 +1653,13 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
                 patch,
             )
             .await,
+    );
+
+    report.check(
+        "event_update",
+        last(&seen, "CalendarEvent/set")
+            .is_some_and(|call| call.args["ifInState"] == json!("CalendarEvent/get-state")),
+        format!("CalendarEvent/set must use the state of the origin read: {seen:?}"),
     );
 
     wire.arm(vec![forbidden("CalendarEvent/set", CALENDARS)]);

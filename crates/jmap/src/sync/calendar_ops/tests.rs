@@ -426,15 +426,14 @@ async fn caller_event_state_is_enforced_without_replacing_it() {
                     .map(str::to_owned)
             })
             .collect();
-        // Update and delete carry the caller's state as given. RSVP picks
-        // its participant from a read, so its write is always guarded by
-        // the state that read saw ("s1"), and a caller version that differs
-        // from it is refused before the write is sent at all.
+        // Update and RSVP pin their snapshot. Delete sends the caller's
+        // version directly, including a stale version for the server to reject.
         let caller = state.map(str::to_owned);
-        let mut expected_guards = vec![caller.clone(), caller];
-        if !stale {
-            expected_guards.push(Some("s1".to_owned()));
-        }
+        let expected_guards = if stale {
+            vec![caller]
+        } else {
+            vec![Some("s1".to_owned()), caller, Some("s1".to_owned())]
+        };
         assert_eq!(guards, expected_guards, "caller state {state:?}");
     }
 }
@@ -2664,7 +2663,6 @@ fn recurrence_only_patch_with_until_demands_the_current_event() {
         })),
         ..EventPatch::default()
     };
-    assert!(event_patch_needs_context(&recurrence_only));
     // Without that read the payload builder refuses the cutoff.
     let error = patch_with_patch_context(&recurrence_only, AccountOperation::EventUpdate)
         .expect_err("no context, no conversion");
@@ -2681,7 +2679,8 @@ fn recurrence_only_patch_with_until_demands_the_current_event() {
         })),
         ..EventPatch::default()
     };
-    assert!(!event_patch_needs_context(&countable));
+    patch_with_patch_context(&countable, AccountOperation::EventUpdate)
+        .expect("no cutoff to convert");
 }
 
 #[test]
@@ -3092,6 +3091,7 @@ fn a_range_admits_a_series_whole() {
 #[tokio::test]
 async fn an_update_that_would_undo_an_exception_is_refused_after_the_read() {
     let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
         .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
     let error = update(
         transport.account(),
@@ -3118,6 +3118,7 @@ async fn an_update_that_would_undo_an_exception_is_refused_after_the_read() {
     assert_eq!(names(&transport), ["CalendarEvent/get"]);
 
     let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
         .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
     // The double answers no update, so the outcome is a partial response;
     // what matters is that the write was sent, and how it was guarded.
@@ -3146,6 +3147,7 @@ async fn an_update_that_would_undo_an_exception_is_refused_after_the_read() {
 #[tokio::test]
 async fn a_recurrence_write_over_an_unreadable_stored_key_is_refused() {
     let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
         .with_overrides(json!({"not a key": {"excluded": true}}));
     let error = update(
         transport.account(),
@@ -3223,9 +3225,11 @@ fn sent_set(transport: &ScriptedQueryTransport) -> Option<Value> {
 /// already patched and leaving the series alone.
 #[tokio::test]
 async fn an_occurrence_update_rewrites_its_override_entry() {
-    let transport = ScriptedQueryTransport::new(Vec::new()).with_overrides(json!({
-        "2026-06-08T09:00:00": {"title": "Swapped", "locations": {"l1": {"name": "A"}}}
-    }));
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
+        .with_overrides(json!({
+            "2026-06-08T09:00:00": {"title": "Swapped", "locations": {"l1": {"name": "A"}}}
+        }));
     let _ = update(
         transport.account(),
         EventId("e1#2026-06-08T09:00:00".into()),
@@ -3264,6 +3268,7 @@ async fn an_occurrence_update_rewrites_its_override_entry() {
 #[tokio::test]
 async fn an_occurrence_echo_writes_nothing_it_did_not_change() {
     let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
         .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
     let id = || EventId("e1#2026-06-08T09:00:00".into());
     let read = get(transport.account(), id()).await.expect("reads");
@@ -3284,6 +3289,7 @@ async fn an_occurrence_echo_writes_nothing_it_did_not_change() {
     assert_eq!(entry, &json!({"title": "Retitled"}));
 
     let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
         .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
     update(
         transport.account(),
@@ -3387,18 +3393,6 @@ async fn occurrence_writes_refuse_what_they_cannot_reach() {
             AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         );
     }
-    assert!(sent_set(&transport).is_none());
-
-    let transport = ScriptedQueryTransport::new(Vec::new()).with_overrides(json!({
-        "2026-06-08T09:00:00": {"participants/p1/calendarAddress": "mailto:x@example.test"}
-    }));
-    let error = rsvp(transport.account(), id(), RsvpStatus::Declined)
-        .await
-        .expect_err("refused");
-    assert_eq!(
-        *error.kind(),
-        AccountErrorKind::Unsupported(AccountOperation::EventRsvp)
-    );
     assert!(sent_set(&transport).is_none());
 }
 
@@ -3798,11 +3792,6 @@ fn an_attendee_patch_preserves_the_owner_participant() {
         }]),
         ..EventPatch::default()
     };
-    // An attendee-only patch needs no conversion context, but it still
-    // has to read the current event for the owner participants.
-    assert!(!event_patch_needs_context(&patch));
-    assert!(event_patch_needs_current(&patch));
-
     let context = event_context_from_patch(&patch, Some(&current));
     let built = jmap_patch_from_event_patch(&patch, &context, AccountOperation::EventUpdate)
         .expect("patch");
@@ -4954,6 +4943,7 @@ async fn partial_recurrence_updates_pin_the_snapshot_and_keep_native_dates() {
         "byHour": [15], "x:serverMember": {"value": true}, "until": "2026-07-01T10:00:00"
     });
     let mut transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
         .with_overrides(json!({"unreadable key": {"excluded": true}}));
     transport.event_properties = serde_json::from_value(json!({
         "recurrenceRules": [native_rule],
@@ -5027,7 +5017,7 @@ async fn partial_recurrence_updates_pin_the_snapshot_and_keep_native_dates() {
 #[tokio::test]
 async fn every_recurrence_edit_on_a_split_off_row_is_refused_before_write() {
     for recurrence_id in [json!("2026-06-01T09:00:00"), json!("not a key")] {
-        let mut transport = ScriptedQueryTransport::new(Vec::new());
+        let mut transport = ScriptedQueryTransport::new(Vec::new()).with_origin();
         transport.event_properties = serde_json::from_value(json!({
             "recurrenceId": recurrence_id,
             "timeZone": "Europe/Oslo"
@@ -5145,7 +5135,9 @@ async fn partial_recurrence_rejects_folds_gaps_and_rebased_occurrences_before_wr
             json!({"2026-06-02T09:00:00": {"title": "Moved"}}),
         ),
     ] {
-        let mut transport = ScriptedQueryTransport::new(Vec::new()).with_overrides(overrides);
+        let mut transport = ScriptedQueryTransport::new(Vec::new())
+            .with_origin()
+            .with_overrides(overrides);
         transport.event_properties = serde_json::from_value(json!({
             "recurrenceRules": [{"frequency": "daily"}], "timeZone": "Europe/Oslo"
         }))
@@ -5215,4 +5207,115 @@ fn partial_recurrence_rule_cutoff_uses_the_authored_clock() {
             "20260703",
         );
     }
+}
+
+#[test]
+fn organizer_requires_an_enabled_owner_role() {
+    let participants = json!({
+        "a": {"roles": {"owner": false}, "email": "disabled@example.test"},
+        "b": {"roles": {"owner": true}, "email": "organizer@example.test"}
+    });
+    assert_eq!(
+        organizer(participants.as_object())
+            .expect("organizer")
+            .email,
+        "organizer@example.test"
+    );
+}
+
+#[tokio::test]
+async fn received_invitation_allows_only_personal_edits() {
+    let key = "2026-06-08T09:00:00";
+    for id in ["one".to_string(), format!("one#{key}")] {
+        let transport = ScriptedQueryTransport::new(Vec::new())
+            .with_overrides(json!({key: {"title": "Original"}}));
+        let patch = EventPatch {
+            title: Some(Some("Renamed".into())),
+            availability: Some(bifrost_types::EventAvailability::Free),
+            ..Default::default()
+        };
+        let error = update(transport.account(), EventId(id.clone()), patch)
+            .await
+            .expect_err("organizer-only field refuses the whole edit");
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        assert_eq!(
+            error.scope(),
+            Some(&bifrost_types::ErrorScope::Event {
+                id: EventId(pq(&id)),
+            })
+        );
+        assert!(sent_set(&transport).is_none());
+
+        update(
+            transport.account(),
+            EventId(id.clone()),
+            EventPatch {
+                availability: Some(bifrost_types::EventAvailability::Free),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("personal availability is writable");
+        let set = sent_set(&transport).expect("guarded update");
+        assert_eq!(set["ifInState"], "s1");
+        let update = &set["update"]["one"];
+        let edits = if id.contains('#') {
+            &update[format!("recurrenceOverrides/{key}")]
+        } else {
+            update
+        };
+        assert_eq!(edits["freeBusyStatus"], "free");
+    }
+}
+
+#[tokio::test]
+async fn ignored_override_address_cannot_change_projection_or_rsvp() {
+    let key = "2026-06-08T09:00:00";
+    let mut transport = ScriptedQueryTransport::new(Vec::new()).with_overrides(json!({
+        key: {
+            "title": "Moved",
+            "participants/p~1~01/calendarAddress": "mailto:wrong@example.test",
+            "participants/p1/calendarAddress": "mailto:wrong@example.test",
+            "participants/p1/calendarAddress/invalid": true,
+            "organizerCalendarAddress": "mailto:wrong@example.test"
+        }
+    }));
+    transport.event_properties.insert(
+        "participants".into(),
+        json!({
+            "p1": {"calendarAddress": "mailto:attendee@example.test", "roles": {"attendee": true}}
+        }),
+    );
+    let id = EventId(format!("one#{key}"));
+    let projected = get(transport.account(), id.clone())
+        .await
+        .expect("occurrence");
+    assert_eq!(projected.title.as_deref(), Some("Moved"));
+    assert_eq!(projected.attendees[0].email, "attendee@example.test");
+    rsvp(transport.account(), id, RsvpStatus::Declined)
+        .await
+        .expect("the inherited participant can answer");
+    let set = sent_set(&transport).expect("reply");
+    assert_eq!(set["sendSchedulingMessages"], true);
+    assert_eq!(
+        set["update"]["one"][format!("recurrenceOverrides/{key}")],
+        json!({
+            "title": "Moved",
+            "participants/p1/participationStatus": "declined"
+        })
+    );
+    assert!(
+        compose_override(
+            &Map::new(),
+            json!({
+                "participants/p~1~01/calendarAddress": "mailto:wrong@example.test"
+            })
+            .as_object()
+            .unwrap()
+        )
+        .is_err()
+    );
 }
