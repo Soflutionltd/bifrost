@@ -727,6 +727,179 @@ mod tests {
             transcript.assert_exhausted();
         }
 
+        mod send_deadline {
+            use std::time::{Duration, Instant};
+
+            use bifrost_types::RecoveryClass;
+            use bifrost_types::error::{AccountError, BatchOutcome};
+
+            use super::*;
+
+            const DEADLINE: Duration = Duration::from_secs(5);
+
+            fn transport_over(transcript: &Transcript, max_size: u32) -> SmtpTransport {
+                let conn =
+                    SmtpConnection::from_transcript(transcript.clone(), &hello(), Dialect::Smtp)
+                        .unwrap();
+                let pool = Pool::new(
+                    PoolConfig::new().max_size(max_size).test_on_checkout(false),
+                    SmtpClient {
+                        info: SmtpInfo::new("transcript.invalid", Dialect::Smtp),
+                    },
+                );
+                pool.park_for_test(conn);
+                SmtpTransport {
+                    marker_: std::marker::PhantomData,
+                    inner: pool,
+                }
+            }
+
+            fn sender() -> crate::address::Address {
+                "sender@example.com".parse().unwrap()
+            }
+
+            fn send(transport: &SmtpTransport) -> Result<BatchOutcome<()>, AccountError> {
+                transport.send_raw_batch_with_options(
+                    Some(sender()),
+                    batch(&["first@example.com"]),
+                    b"body",
+                    &SendOptions::default(),
+                )
+            }
+
+            fn is_reconcile(error: &AccountError) -> bool {
+                matches!(error.recovery(), RecoveryClass::Reconcile(_))
+            }
+
+            /// Nothing was submitted: no recipient succeeded or is uncertain,
+            /// and no error carries reconciliation advice.
+            fn assert_unsent(result: Result<BatchOutcome<()>, AccountError>) {
+                match result {
+                    Err(error) => assert!(!is_reconcile(&error), "{error:?}"),
+                    Ok(outcome) => {
+                        assert!(outcome.succeeded().is_empty(), "{outcome:?}");
+                        assert!(outcome.uncertain().is_empty(), "{outcome:?}");
+                        assert!(
+                            outcome
+                                .failed()
+                                .iter()
+                                .all(|item| !is_reconcile(&item.error)),
+                            "{outcome:?}"
+                        );
+                    }
+                }
+            }
+
+            fn full_transaction() -> Transcript {
+                Transcript::new("220 smtp.example\r\n")
+                    .expect("EHLO client.example\r\n", "250 smtp.example\r\n")
+                    .expect("MAIL FROM:<sender@example.com>\r\n", "250 sender ok\r\n")
+                    .expect("RCPT TO:<first@example.com>\r\n", "250 first ok\r\n")
+                    .expect("DATA\r\n", "354 send body\r\n")
+                    .expect("body", "")
+            }
+
+            /// A deadline already spent at checkout fails the first write
+            /// before a byte reaches the peer, as an unsent timeout. Without
+            /// the ceiling the scripted transaction completes.
+            #[test]
+            fn a_spent_deadline_fails_before_any_write_as_unsent() {
+                let transcript = full_transaction().expect("\r\n.\r\n", "250 queued\r\n");
+                let transport = transport_over(&transcript, 1);
+                let steps = transcript.remaining_steps();
+
+                let result = transport.with_send_deadline(Some(Instant::now()), send);
+
+                assert_unsent(result);
+                assert_eq!(
+                    transcript.remaining_steps(),
+                    steps,
+                    "MAIL FROM must not have reached the peer"
+                );
+            }
+
+            /// Expiry while the RCPT reply is outstanding: an unsent timeout,
+            /// even though the peer's answer was already there to read.
+            #[test]
+            fn a_deadline_expiring_before_data_is_unsent() {
+                let transcript = Transcript::new("220 smtp.example\r\n")
+                    .expect("EHLO client.example\r\n", "250 smtp.example\r\n")
+                    .expect("MAIL FROM:<sender@example.com>\r\n", "250 sender ok\r\n")
+                    .expect_then_advance(
+                        "RCPT TO:<first@example.com>\r\n",
+                        "250 first ok\r\n",
+                        DEADLINE * 2,
+                    )
+                    // Scripted to completion, so only the ceiling can stop
+                    // the send before DATA; without it the send succeeds.
+                    .expect("DATA\r\n", "354 send body\r\n")
+                    .expect("body", "")
+                    .expect("\r\n.\r\n", "250 queued\r\n");
+                let transport = transport_over(&transcript, 1);
+
+                let result = transport.with_send_deadline(Some(Instant::now() + DEADLINE), send);
+
+                assert_unsent(result);
+            }
+
+            /// Expiry after the body's terminator went out: acceptance is
+            /// unknown, so the recipient is uncertain, never failed-unsent.
+            /// Without the read clamp the scripted "250 queued" is read and
+            /// the recipient succeeds.
+            #[test]
+            fn a_deadline_expiring_after_the_terminator_keeps_reconcile() {
+                let transcript = full_transaction().expect_then_advance(
+                    "\r\n.\r\n",
+                    "250 queued\r\n",
+                    DEADLINE * 2,
+                );
+                let transport = transport_over(&transcript, 1);
+
+                let result = transport.with_send_deadline(Some(Instant::now() + DEADLINE), send);
+
+                match result {
+                    Err(error) => assert!(is_reconcile(&error), "{error:?}"),
+                    Ok(outcome) => {
+                        assert!(outcome.succeeded().is_empty(), "{outcome:?}");
+                        assert_eq!(outcome.uncertain().len(), 1, "{outcome:?}");
+                    }
+                }
+            }
+
+            /// With the only slot checked out, a send under a spent deadline
+            /// gives up at pool admission instead of parking on the condvar.
+            /// Without the bound this blocks until the watchdog kills it.
+            #[test]
+            fn a_deadline_bounds_pool_admission() {
+                let transcript = Transcript::new("220 smtp.example\r\n")
+                    .expect("EHLO client.example\r\n", "250 smtp.example\r\n");
+                let transport = transport_over(&transcript, 1);
+                let held = transport.inner.connection().expect("the parked connection");
+
+                let error = transport
+                    .with_send_deadline(Some(Instant::now()), send)
+                    .expect_err("no slot frees before the deadline");
+
+                assert!(!is_reconcile(&error), "{error:?}");
+                drop(held);
+                transcript.assert_exhausted();
+            }
+
+            /// Without a deadline nothing changes: the same transcript sends.
+            #[test]
+            fn no_deadline_sends_as_before() {
+                let transcript = full_transaction().expect("\r\n.\r\n", "250 queued\r\n");
+                let transport = transport_over(&transcript, 1);
+
+                let outcome = transport
+                    .with_send_deadline(None, send)
+                    .expect("the transaction completes");
+
+                assert_eq!(outcome.succeeded().len(), 1);
+                transcript.assert_exhausted();
+            }
+        }
+
         /// A batch whose recipient ids are unusable must be rejected before
         /// checkout. The pool is shut down first, so reaching checkout would
         /// yield a transport-shutdown error instead - and dial nothing either

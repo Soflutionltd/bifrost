@@ -32,8 +32,8 @@ the candidate-address count for connect and by the round trips for the
 handshake. The difference is structural: a blocking connect has no
 cancellation point to hang a shared deadline on, and giving it one would
 need a non-blocking socket and a poll loop, which is not what that half is
-for. A blocking caller who needs a ceiling on setup imposes it outside the
-call.
+for. A blocking caller who needs a ceiling on setup supplies a send ceiling
+(see "Send ceiling"), which clamps each of these budgets as it is armed.
 
 ## Async setup deadline
 
@@ -104,7 +104,9 @@ Blocking resolution is bounded by `resolve_within`. `ToSocketAddrs` has no
 timeout parameter and `getaddrinfo` cannot be cancelled, so with a
 configured timeout the resolution runs on a helper thread and the caller
 waits at most that long; each connect attempt then draws its own budget.
-With `timeout(None)` resolution runs inline, unbounded. The helper thread is
+With `timeout(None)` resolution runs inline, unbounded, unless a send
+ceiling is active: the time left then bounds it and it moves to the helper
+thread like a configured timeout. The helper thread is
 why the blocking connect path requires the address value to be
 `Send + 'static`.
 
@@ -138,6 +140,21 @@ ceiling.
 
 ## Send ceiling
 
+A send ceiling is a caller's overall deadline for one send. It is not a
+timer around the send. Dropping a send future, or abandoning a blocking
+call, discards its transmission evidence, so a caller could no longer tell
+a timeout before submission from an unanswered final reply. Each wait the
+send makes is instead clamped to the time left, or bounded by it where the
+transport otherwise leaves it untimed, and an expiry fails as the ordinary
+timeout of the phase it interrupts. It classifies exactly as a
+per-operation timeout there: before the body's terminating dot nothing was
+submitted, after it acceptance is uncertain and the error keeps `Reconcile`
+(a batch send reports the recipients uncertain). Zero time left is a
+timeout, never a zero socket timeout, which would block forever. Without a
+ceiling every path in both halves behaves as before.
+
+### Async
+
 `Submission::submit_before` takes an optional overall deadline for one
 submission. `within_send_ceiling` (`client/async_net.rs`) scopes it as a
 Tokio task-local, and every wait the async half makes on the calling task
@@ -150,16 +167,63 @@ reads it:
   inbound bandwidth admission under a per-operation budget, pool admission
   (`Pool::connection`), and an OAuth token refresh.
 
-It is not a timer around the send. Dropping a send future from outside
-discards its transmission evidence, so a caller could no longer tell a
-timeout before submission from an unanswered final reply. Clamped waits
-instead fail as the ordinary timeout of the phase they interrupt, and
-classify exactly as a per-operation timeout there: before the body's
-terminating dot nothing was submitted, after it acceptance is uncertain and
-the error keeps `Reconcile`. Pool checkout and dialing run on the calling
-task, so the ceiling reaches them. Work the pool spawns (discard, recycle)
-does not see it, and needs no bound from it. Without a ceiling every path
-behaves as before. The blocking half has no ceiling.
+Pool checkout and dialing run on the calling task, so the ceiling reaches
+them. Work the pool spawns (discard, recycle) does not see it, and needs no
+bound from it.
+
+### Blocking
+
+`Transport::with_send_deadline` (blocking `SmtpTransport` and
+`LmtpTransport`) runs a closure under an optional `std::time::Instant`
+deadline. `within_blocking_send_ceiling` (`client/ceiling.rs`) scopes it as
+a thread-local: a blocking send makes every wait on the calling thread, so
+the thread is the same scope the task is for the async half, and no
+signature between the transport and the socket has to carry the deadline.
+The scope therefore bounds every blocking transport called inside the
+closure, not only the receiver. A nested scope takes the tighter deadline
+and restores the outer one when it ends. Each wait reads it:
+
+- **Address resolution** (`resolve_within`): clamped, and moved to the
+  helper thread even under `timeout(None)`.
+- **Connect**: each candidate address re-reads the time left for its
+  `connect_timeout`, so a run of dead addresses cannot spend past it. The
+  Unix-socket connect is clamped the same way.
+- **TLS handshakes**, implicit and STARTTLS: the handshake bound (the
+  configured timeout, or the default under `timeout(None)`) is clamped when
+  armed, and the configured setting restored after it.
+- **Reads**: before each syscall the per-reply remaining budget is clamped,
+  and an unconfigured read is armed with the time left; the reply reader
+  restores the configured value, unbounded included, when the reply ends.
+- **Writes**: each `write(2)` is armed with the configured `SO_SNDTIMEO`
+  clamped to the time left, and the configured value is put back after it,
+  so a later send without a ceiling never inherits a clamp.
+- **Bandwidth admission** (`WireMetering::blocking_admit_within`): bounded.
+  `BandwidthBudget` has no deadline-aware blocking admission, so under a
+  ceiling the adapter drives reserve, wait and offer over the public
+  reservation API, parking until the slot or the ceiling, whichever is
+  first. A cap lifted mid-wait is noticed when that park ends rather than at
+  once, never later than the ceiling. Without a ceiling `blocking_admit` is
+  called unchanged.
+- **Pool admission** (`Pool::connection`): the condvar wait becomes a
+  `wait_timeout` on the time left, re-read after every wake.
+- **OAuth token resolution** needs nothing: the blocking half only reads the
+  token source's non-refreshing snapshot and never waits.
+
+What the blocking ceiling cannot cut short:
+
+- **One syscall at a time.** Each socket timeout is armed with the time left
+  when the syscall starts. A call that spans several syscalls under one arm
+  can overrun the ceiling by up to that much per further syscall: a TLS
+  handshake (native-tls drives the socket itself, so it is armed once for
+  the whole handshake) and a TLS record read beneath one `read`.
+- **A timed-out resolution's helper thread** stays parked in the system
+  resolver until it returns (see "Blocking address resolution"); the caller
+  is released at the ceiling, the thread is not.
+- **The pool's idle worker** and its replenishing dials run on their own
+  thread and never see a caller's ceiling.
+- **A checkout probe** (`test_on_checkout`) that runs into the ceiling
+  discards the connection it probed, exactly as a per-operation timeout of
+  the probe would.
 
 ## Bandwidth admission and the timeout
 
@@ -215,7 +279,7 @@ remaining peer-time budget for the whole reply:
   admission and spends only syscall time, so several `fill_buf` calls cannot
   reset the reply budget. The configured socket timeout is restored when the
   reply ends. Zero remaining time fails rather than setting a zero socket
-  timeout, which would block forever.
+  timeout, which would block forever. A send ceiling clamps each re-arm.
 
 ## Teardown
 
@@ -262,7 +326,9 @@ rules:
 - Async admission uses a private exhaustive inbound/outbound selector, so
   extending the shared bandwidth vocabulary cannot add a panic fallback.
 - Blocking admission delegates to `BandwidthBudget::blocking_admit`, which
-  parks the thread until its slot is due and needs no Tokio runtime.
+  parks the thread until its slot is due and needs no Tokio runtime; under a
+  send ceiling the adapter's own bounded loop replaces it (see "Send
+  ceiling").
 
 IMAP submission and IMAP connections share the account meter and one
 `BandwidthBudget`, including its inbound and outbound schedules.

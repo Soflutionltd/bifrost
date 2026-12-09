@@ -57,7 +57,13 @@ pub(crate) async fn within_send_ceiling<F: Future>(
     future: F,
 ) -> F::Output {
     match ceiling {
-        Some(ceiling) => SEND_CEILING.scope(ceiling, future).await,
+        // A nested scope may tighten an outer ceiling, never widen it.
+        Some(ceiling) => {
+            let ceiling = SEND_CEILING
+                .try_with(|outer| (*outer).min(ceiling))
+                .unwrap_or(ceiling);
+            SEND_CEILING.scope(ceiling, future).await
+        }
         None => future.await,
     }
 }

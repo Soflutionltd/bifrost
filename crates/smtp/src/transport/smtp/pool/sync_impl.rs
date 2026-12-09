@@ -303,11 +303,23 @@ impl Pool {
                 } else if self.try_reserve() {
                     (None, true)
                 } else {
-                    drop(
-                        self.available
-                            .wait(connections)
-                            .map_err(|_| error::internal("connection pool lock poisoned"))?,
-                    );
+                    // Waiting for a slot is untimed by the pool's own rules,
+                    // but never outlives a caller's send ceiling. Nothing has
+                    // been submitted, so expiry is a plain pre-submission
+                    // timeout; the loop re-reads the ceiling after every wake.
+                    const MESSAGE: &str = "SMTP pool admission timed out";
+                    match crate::transport::smtp::client::ceiling::time_left(MESSAGE)? {
+                        None => drop(
+                            self.available
+                                .wait(connections)
+                                .map_err(|_| error::internal("connection pool lock poisoned"))?,
+                        ),
+                        Some(left) => drop(
+                            self.available
+                                .wait_timeout(connections, left)
+                                .map_err(|_| error::internal("connection pool lock poisoned"))?,
+                        ),
+                    }
                     continue;
                 }
             };

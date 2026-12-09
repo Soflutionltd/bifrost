@@ -74,6 +74,52 @@ impl WireMetering {
         Reservation(self.budget.blocking_admit(direction, len))
     }
 
+    /// [`Self::blocking_admit`], bounded by the calling thread's send ceiling
+    /// when one is active; without one it is `blocking_admit` exactly.
+    ///
+    /// Admission is untimed by the transport's own rules (the wait is the
+    /// consumer's cap, not the peer), but a caller's send ceiling bounds it.
+    /// `BandwidthBudget` has no deadline-aware blocking admission, so this
+    /// drives the same reserve, wait and offer loop over the public
+    /// reservation API: park until the slot is due or the ceiling ends,
+    /// whichever is first, then offer, and reserve again after an epoch
+    /// change. Unlike `blocking_admit` a cap lifted mid-wait is noticed only
+    /// when the park ends, never later than the ceiling. A spent ceiling drops
+    /// the unoffered reservation, which refunds its slot.
+    pub(crate) fn blocking_admit_within(
+        &self,
+        direction: BandwidthDirection,
+        len: usize,
+        message: &'static str,
+    ) -> std::io::Result<Reservation> {
+        use super::ceiling;
+        if !ceiling::is_active() {
+            return Ok(self.blocking_admit(direction, len));
+        }
+        let spent = || std::io::Error::new(std::io::ErrorKind::TimedOut, message);
+        loop {
+            let mut reservation = self.budget.reserve(direction, len);
+            loop {
+                let due = reservation
+                    .ready_at()
+                    .into_std()
+                    .saturating_duration_since(std::time::Instant::now());
+                if due.is_zero() {
+                    break;
+                }
+                let left = ceiling::time_left(message)
+                    .map_err(|_| spent())?
+                    .ok_or_else(spent)?;
+                ceiling::park(due.min(left));
+                ceiling::time_left(message).map_err(|_| spent())?;
+            }
+            if reservation.offer() {
+                return Ok(Reservation(reservation));
+            }
+            ceiling::time_left(message).map_err(|_| spent())?;
+        }
+    }
+
     #[cfg(feature = "tokio")]
     pub(crate) async fn admit(&self, direction: BandwidthDirection, len: usize) -> Reservation {
         Reservation(self.budget.admit(direction, len).await)

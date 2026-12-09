@@ -16,6 +16,7 @@ use native_tls::TlsStream;
 use socket2::SockAddr;
 use socket2::{Domain, Protocol, Type};
 
+use super::ceiling;
 use super::metering::WireMetering;
 use super::{ConnectionState, DEFAULT_TLS_HANDSHAKE_TIMEOUT, TlsParameters};
 use crate::transport::smtp::{Error, error};
@@ -34,6 +35,10 @@ pub(crate) struct NetworkStream {
     /// parks a timer instead.
     metering: WireMetering,
     peer_remaining: Option<Duration>,
+    /// The write timeout last configured through `set_write_timeout`. Under
+    /// a send ceiling each write arms the socket with this clamped to the
+    /// time left, and puts this back afterwards.
+    write_timeout: Option<Duration>,
 }
 
 /// Represents the different types of underlying network streams
@@ -60,6 +65,7 @@ impl NetworkStream {
             state: ConnectionState::Ok,
             metering: WireMetering::disabled(),
             peer_remaining: None,
+            write_timeout: None,
         }
     }
 
@@ -117,6 +123,8 @@ impl NetworkStream {
     /// `timeout` (see `resolve_within`), each candidate address then gets
     /// `timeout` for its own `connect_timeout`, and the implicit-TLS handshake
     /// gets `timeout` per socket read or write (see `upgrade_tls_bounded`).
+    /// Under a send ceiling (`ceiling`) each of those budgets is clamped to
+    /// the time left when it is armed.
     pub(crate) fn connect<T: ToSocketAddrs + Send + 'static>(
         server: T,
         timeout: Option<Duration>,
@@ -146,8 +154,11 @@ impl NetworkStream {
                 .map_err(error::connection_io)?;
                 bind_local_address(&socket, &addr, local_addr)?;
 
-                if let Some(timeout) = timeout {
-                    match socket.connect_timeout(&addr.into(), timeout) {
+                // Each candidate re-reads the ceiling, so a run of dead
+                // addresses cannot spend past it.
+                let budget = ceiling::clamp(timeout, "connection timed out")?;
+                if let Some(budget) = budget {
+                    match socket.connect_timeout(&addr.into(), budget) {
                         Ok(()) => return Ok(socket.into()),
                         Err(err) => last_err = Some(err),
                     }
@@ -189,7 +200,11 @@ impl NetworkStream {
         tls_parameters: &TlsParameters,
         configured: Option<Duration>,
     ) -> Result<(), Error> {
-        let bound = configured.unwrap_or(DEFAULT_TLS_HANDSHAKE_TIMEOUT);
+        let bound = ceiling::clamp(
+            Some(configured.unwrap_or(DEFAULT_TLS_HANDSHAKE_TIMEOUT)),
+            "TLS handshake timed out",
+        )?
+        .unwrap_or(DEFAULT_TLS_HANDSHAKE_TIMEOUT);
         self.set_read_timeout(Some(bound)).map_err(error::network)?;
         self.set_write_timeout(Some(bound))
             .map_err(error::network)?;
@@ -216,7 +231,7 @@ impl NetworkStream {
         let addr = SockAddr::unix(path).map_err(error::connection_io)?;
         let socket =
             socket2::Socket::new(Domain::UNIX, Type::STREAM, None).map_err(error::connection_io)?;
-        if let Some(timeout) = timeout {
+        if let Some(timeout) = ceiling::clamp(timeout, "connection timed out")? {
             socket
                 .connect_timeout(&addr, timeout)
                 .map_err(error::connection_io)?;
@@ -317,6 +332,12 @@ impl NetworkStream {
 
     /// Set write timeout for IO calls
     pub(crate) fn set_write_timeout(&mut self, duration: Option<Duration>) -> io::Result<()> {
+        self.write_timeout = duration;
+        self.arm_write_timeout(duration)
+    }
+
+    /// Arm the socket's write timeout without changing the configured one.
+    fn arm_write_timeout(&mut self, duration: Option<Duration>) -> io::Result<()> {
         match self.inner.as_mut() {
             Some(InnerNetworkStream::Tcp(stream)) => stream.set_write_timeout(duration),
             #[cfg(unix)]
@@ -326,7 +347,13 @@ impl NetworkStream {
                 stream.get_ref().set_write_timeout(duration)
             }
             #[cfg(any(test, feature = "test-support"))]
-            Some(InnerNetworkStream::Transcript(_)) => Ok(()),
+            Some(InnerNetworkStream::Transcript(s)) => {
+                #[cfg(test)]
+                s.record_write_timeout(duration);
+                #[cfg(not(test))]
+                let _ = (s, duration);
+                Ok(())
+            }
             None => Err(not_connected()),
         }
     }
@@ -337,17 +364,17 @@ impl Read for NetworkStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let grant = self
-            .metering
-            .blocking_admit(BandwidthDirection::Inbound, buf.len());
+        const MESSAGE: &str = "SMTP read timed out";
+        let grant =
+            self.metering
+                .blocking_admit_within(BandwidthDirection::Inbound, buf.len(), MESSAGE)?;
         let buf = &mut buf[..grant.granted()];
-        if let Some(left) = self.peer_remaining {
-            if left.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "SMTP read timed out",
-                ));
-            }
+        if self.peer_remaining.is_some_and(|left| left.is_zero()) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, MESSAGE));
+        }
+        // Under a send ceiling an unbounded read is armed with the time left
+        // too; the reply reader restores the configured value afterwards.
+        if let Some(left) = ceiling::clamp_io(self.peer_remaining, MESSAGE)? {
             self.set_read_timeout(Some(left))?;
         }
         let started = std::time::Instant::now();
@@ -372,11 +399,25 @@ impl Read for NetworkStream {
 
 impl Write for NetworkStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let grant = self
-            .metering
-            .blocking_admit(BandwidthDirection::Outbound, buf.len());
+        const MESSAGE: &str = "SMTP write timed out";
+        let grant = self.metering.blocking_admit_within(
+            BandwidthDirection::Outbound,
+            buf.len(),
+            MESSAGE,
+        )?;
         let offer = grant.granted();
         let buf = &buf[..offer];
+        // `SO_SNDTIMEO` stays per `write(2)`, as without a ceiling; under one
+        // each write is armed with the configured value clamped to the time
+        // left, and the configured value goes back afterwards so a later send
+        // without a ceiling never inherits a clamped arm.
+        let clamped = if ceiling::is_active() {
+            let arm = ceiling::clamp_io(self.write_timeout, MESSAGE)?;
+            self.arm_write_timeout(arm)?;
+            true
+        } else {
+            false
+        };
         let written = match self.inner.as_mut() {
             Some(InnerNetworkStream::Tcp(s)) => s.write(buf),
             #[cfg(unix)]
@@ -385,7 +426,11 @@ impl Write for NetworkStream {
             #[cfg(any(test, feature = "test-support"))]
             Some(InnerNetworkStream::Transcript(s)) => s.write(buf),
             None => Err(not_connected()),
-        }?;
+        };
+        if clamped {
+            self.arm_write_timeout(self.write_timeout)?;
+        }
+        let written = written?;
         grant.finish(written);
         if written > 0 {
             self.metering.record_out(written);
@@ -460,7 +505,10 @@ fn resolve_within<F>(resolve: F, timeout: Option<Duration>) -> Result<Vec<Socket
 where
     F: FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
 {
-    let Some(timeout) = timeout else {
+    // A send ceiling bounds resolution even under `timeout(None)`: the
+    // resolution then moves to the helper thread, with the same leak on
+    // expiry.
+    let Some(timeout) = ceiling::clamp(timeout, "address resolution timed out")? else {
         return resolve().map_err(error::connection_io);
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -587,6 +635,55 @@ mod tests {
         let configured = Duration::from_secs(7);
         let armed = implicit_tls_armed_timeouts(Some(configured));
         assert_eq!(armed, vec![Some(configured)], "armed: {armed:?}");
+    }
+
+    /// A send ceiling bounds even an unconfigured resolution: it moves to the
+    /// helper thread instead of running inline and unbounded.
+    #[test]
+    fn a_ceiling_moves_an_unconfigured_resolution_off_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let ceiling = std::time::Instant::now() + Duration::from_secs(30);
+        let resolved = super::ceiling::within_blocking_send_ceiling(Some(ceiling), || {
+            resolve_within(
+                move || {
+                    assert_ne!(std::thread::current().id(), caller);
+                    Ok(Vec::new())
+                },
+                None,
+            )
+        })
+        .expect("a prompt resolver succeeds");
+        assert!(resolved.is_empty());
+    }
+
+    /// A spent ceiling fails resolution as a timeout before the resolver runs.
+    #[test]
+    fn a_spent_ceiling_fails_resolution_without_resolving() {
+        let error =
+            super::ceiling::within_blocking_send_ceiling(Some(std::time::Instant::now()), || {
+                resolve_within(
+                    || -> std::io::Result<Vec<SocketAddr>> { panic!("the resolver must not run") },
+                    None,
+                )
+            })
+            .expect_err("no time is left to resolve in");
+        assert!(error.is_timeout(), "got: {error}");
+    }
+
+    /// The implicit-TLS handshake bound is clamped to the ceiling.
+    #[test]
+    fn the_implicit_tls_handshake_is_clamped_to_the_ceiling() {
+        let left = Duration::from_secs(5);
+        let armed = super::ceiling::within_blocking_send_ceiling(
+            Some(std::time::Instant::now() + left),
+            || implicit_tls_armed_timeouts(None),
+        );
+        assert_eq!(armed.len(), 2, "armed: {armed:?}");
+        assert!(
+            armed[0].is_some_and(|armed| !armed.is_zero() && armed <= left),
+            "armed: {armed:?}"
+        );
+        assert_eq!(armed[1], None, "armed: {armed:?}");
     }
 
     #[test]

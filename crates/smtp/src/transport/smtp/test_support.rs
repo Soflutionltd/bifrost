@@ -45,6 +45,10 @@ struct TranscriptState {
     /// observable hermetically.
     #[cfg(test)]
     read_timeouts: Vec<Option<Duration>>,
+    /// Every write timeout armed on this stream, in order, recorded for the
+    /// same reason as `read_timeouts`.
+    #[cfg(test)]
+    write_timeouts: Vec<Option<Duration>>,
 }
 
 #[derive(Debug)]
@@ -57,6 +61,11 @@ struct TranscriptStep {
     matched: usize,
     #[cfg(test)]
     generated_server: Option<GeneratedServerReply>,
+    /// Virtual time the blocking send ceiling's clock moves forward once
+    /// this step's client bytes are complete. The transcript has no clock,
+    /// so this is how a test makes a ceiling expire at a chosen step.
+    #[cfg(test)]
+    advance: Duration,
 }
 
 #[cfg(test)]
@@ -86,6 +95,8 @@ impl Transcript {
                 shutdown_stalled: false,
                 #[cfg(test)]
                 read_timeouts: Vec::new(),
+                #[cfg(test)]
+                write_timeouts: Vec::new(),
             })),
         }
     }
@@ -111,6 +122,7 @@ impl Transcript {
                 close: false,
                 matched: 0,
                 generated_server: Some(server),
+                advance: Duration::ZERO,
             });
         self
     }
@@ -180,8 +192,30 @@ impl Transcript {
                 matched: 0,
                 #[cfg(test)]
                 generated_server: None,
+                #[cfg(test)]
+                advance: Duration::ZERO,
             });
         self
+    }
+
+    /// `expect`, then move the calling thread's send-ceiling clock forward by
+    /// `by` once the client bytes are complete, before the reply is read.
+    #[cfg(test)]
+    pub(super) fn expect_then_advance(
+        self,
+        client: impl AsRef<[u8]>,
+        server: impl AsRef<[u8]>,
+        by: Duration,
+    ) -> Self {
+        let this = self.expect(client, server);
+        this.shared
+            .lock()
+            .expect("transcript lock")
+            .steps
+            .back_mut()
+            .expect("the step just pushed")
+            .advance = by;
+        this
     }
 
     /// Every read timeout armed on this transcript's stream since the last
@@ -189,6 +223,18 @@ impl Transcript {
     #[cfg(test)]
     pub(super) fn take_read_timeouts(&self) -> Vec<Option<Duration>> {
         std::mem::take(&mut self.shared.lock().expect("transcript lock").read_timeouts)
+    }
+
+    /// Client steps not yet completed. A step a write never reached stays.
+    #[cfg(test)]
+    pub(super) fn remaining_steps(&self) -> usize {
+        self.shared.lock().expect("transcript lock").steps.len()
+    }
+
+    /// Every write timeout armed since the last call, clearing the record.
+    #[cfg(test)]
+    pub(super) fn take_write_timeouts(&self) -> Vec<Option<Duration>> {
+        std::mem::take(&mut self.shared.lock().expect("transcript lock").write_timeouts)
     }
 
     pub(super) fn stream(&self) -> TranscriptStream {
@@ -232,6 +278,17 @@ impl TranscriptStream {
             .lock()
             .expect("transcript lock")
             .read_timeouts
+            .push(duration);
+    }
+
+    /// Records a write timeout the driver armed; see `record_read_timeout`.
+    #[cfg(test)]
+    pub(super) fn record_write_timeout(&self, duration: Option<Duration>) {
+        self.transcript
+            .shared
+            .lock()
+            .expect("transcript lock")
+            .write_timeouts
             .push(duration);
     }
 }
@@ -327,6 +384,10 @@ impl std::io::Write for TranscriptStream {
         state.stalled = step.stall;
         state.coalesced = step.coalesced;
         state.closed = step.close;
+        #[cfg(test)]
+        if !step.advance.is_zero() {
+            super::client::ceiling::advance_clock(step.advance);
+        }
         Ok(count)
     }
 

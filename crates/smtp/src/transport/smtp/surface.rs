@@ -341,6 +341,50 @@ impl<R: Runtime> Transport<Lmtp, R> {
     }
 }
 
+impl<D> Transport<D, Blocking> {
+    /// Run `send` with an overall deadline on every SMTP wait it makes on this
+    /// thread: pool admission, address resolution, connect, the TLS
+    /// handshake, bandwidth admission, every command, the body upload and the
+    /// final reply. `None` runs `send` unbounded, exactly as calling it
+    /// directly would.
+    ///
+    /// ```no_run
+    /// # use bifrost_smtp::{SmtpTransport, Transport, address::Envelope};
+    /// # fn send(transport: &SmtpTransport, envelope: &Envelope, body: &[u8]) {
+    /// let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    /// let _reply = transport.with_send_deadline(Some(deadline), |transport| {
+    ///     transport.send_raw(envelope, body)
+    /// });
+    /// # }
+    /// ```
+    ///
+    /// The deadline does not replace the configured timeout; each wait gets
+    /// whichever of the two ends first. An expiry is reported as the timeout
+    /// of the phase it interrupted, with that phase's transmission evidence,
+    /// so its recovery reads exactly as a per-operation timeout there would:
+    /// before the body's terminating dot went out nothing was submitted, after
+    /// it acceptance is unknown and a batch send reports the recipients
+    /// uncertain. Abandoning the call from another thread instead would
+    /// discard that distinction.
+    ///
+    /// The deadline is scoped to the calling thread, so it bounds every
+    /// blocking SMTP or LMTP transport `send` calls on it, not only `self`; a
+    /// nested call can tighten it but never extend it. Work on other threads
+    /// (the pool's idle worker, an address-resolution helper) does not see
+    /// it. Each blocking syscall is armed with the time left when it starts,
+    /// so a call made of several (a TLS handshake's round trips, a TLS record
+    /// read) can overrun the deadline by up to that much per further syscall,
+    /// and a timed-out address lookup leaves its helper thread running until
+    /// the system resolver returns.
+    pub fn with_send_deadline<T>(
+        &self,
+        deadline: Option<std::time::Instant>,
+        send: impl FnOnce(&Self) -> T,
+    ) -> T {
+        super::client::within_blocking_send_ceiling(deadline, || send(self))
+    }
+}
+
 macro_rules! submission {
     ([], $span:ident, $body:block) => {{
         #[cfg(feature = "tracing")]

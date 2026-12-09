@@ -496,18 +496,25 @@ impl SmtpConnection {
     /// This is a per-read bound, like every other blocking timeout here, not a
     /// shared deadline (see "What the timeout bounds" in
     /// `reference/smtp/timeouts.md`).
+    ///
+    /// Under a send ceiling the bound is clamped to the time left when the
+    /// handshake starts, and the configured setting restored afterwards.
     fn upgrade_tls_bounded(&mut self, tls_parameters: &TlsParameters) -> Result<(), Error> {
-        if self.read_timeout.is_some() {
+        let configured = self.read_timeout;
+        let bound = super::ceiling::clamp(
+            Some(configured.unwrap_or(DEFAULT_TLS_HANDSHAKE_TIMEOUT)),
+            "TLS handshake timed out",
+        )?;
+        if bound == configured {
             return self.stream.get_mut().upgrade_tls(tls_parameters);
         }
 
-        self.set_timeout(Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT))
-            .map_err(error::network)?;
+        self.set_timeout(bound).map_err(error::network)?;
         let result = self.stream.get_mut().upgrade_tls(tls_parameters);
         // Restore even after a failure. A failed handshake has usually taken the
         // socket with it, in which case this fails too and there is nothing to
         // restore; the connection is broken either way.
-        let restored = self.set_timeout(None);
+        let restored = self.set_timeout(configured);
         result?;
         restored.map_err(error::network)
     }
@@ -733,9 +740,10 @@ impl SmtpConnection {
     fn read_response_inner(&mut self, mode: ReplyMode) -> Result<Response, Error> {
         let configured = self.read_timeout;
         let result = self.read_response_until(mode, configured);
-        if configured.is_some() {
+        if configured.is_some() || super::ceiling::is_active() {
             // Restore the full per-operation timeout for the next reply,
-            // whichever way this one ended.
+            // whichever way this one ended. A send ceiling arms even an
+            // unconfigured read, so it is put back to unbounded too.
             let _ = self.stream.get_mut().set_read_timeout(configured);
         }
         result

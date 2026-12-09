@@ -21,12 +21,14 @@ pub use self::tls::{CertificateStore, Tls, TlsParameters, TlsParametersBuilder, 
 mod async_connection;
 #[cfg(feature = "tokio")]
 mod async_net;
+pub(crate) mod ceiling;
 #[cfg(all(test, feature = "tokio", feature = "account-error"))]
 pub(crate) use async_net::AsyncNetworkStream;
 #[cfg(feature = "tokio")]
 pub(crate) use async_net::untimed_within_send_ceiling;
 #[cfg(all(feature = "tokio", feature = "account-error"))]
 pub(crate) use async_net::within_send_ceiling;
+pub(crate) use ceiling::within_blocking_send_ceiling;
 #[cfg(all(test, feature = "account-error"))]
 mod conformance;
 mod connection;
