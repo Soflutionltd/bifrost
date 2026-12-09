@@ -937,6 +937,11 @@ pub enum SentCopyNotFiled {
     /// method that made no change). The warning can report explicit absence
     /// of the Email or that it may remain in Drafts.
     MoveRefused,
+    /// The account's Sent-filing deadline expired before an APPEND was sent
+    /// (while refreshing the Sent folder or waiting for a connection). The
+    /// message itself was sent. An APPEND interrupted after it went out is
+    /// [`SentCopy::Uncertain`] instead.
+    DeadlineExpired,
 }
 
 /// The submitted message's Email after its post-submission filing or removal

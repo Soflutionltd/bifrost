@@ -260,6 +260,9 @@ mod batch;
 #[cfg(feature = "account-error")]
 pub use batch::{SubmissionStatus, submission_status};
 mod client;
+// The submission facade scopes a caller's overall send deadline.
+#[cfg(all(feature = "tokio", feature = "account-error"))]
+pub(crate) use client::within_send_ceiling;
 mod commands;
 mod connection_url;
 pub(crate) mod error;

@@ -31,6 +31,69 @@ use super::net::resolved_address_filter;
 use super::{ConnectionState, TlsParameters};
 use crate::transport::smtp::{Error, error};
 
+tokio::task_local! {
+    /// The caller's overall ceiling for one send, set by [`within_send_ceiling`].
+    static SEND_CEILING: Instant;
+}
+
+/// Run `future` with every SMTP wait it makes bounded by `ceiling`.
+///
+/// The ceiling is not a timer around the send. Each wait the async half
+/// already bounds (setup deadline, per-operation timeout, reply budget) is
+/// clamped to the time left, and each wait it otherwise leaves untimed (pool
+/// admission, bandwidth admission) is bounded by it. An expiry therefore
+/// surfaces as the ordinary timeout of the phase it interrupted, and the
+/// send's transmission evidence classifies it exactly as it classifies a
+/// per-operation timeout there: before DATA's terminator nothing was
+/// submitted, after it acceptance is uncertain. Dropping the send future
+/// from outside would lose that evidence, which is why a caller with a hard
+/// deadline needs this rather than `tokio::time::timeout`.
+///
+/// The ceiling reaches only waits polled on the calling task; pool checkout
+/// and dialing run there. `None` runs `future` unbounded, as before.
+#[cfg_attr(not(feature = "account-error"), allow(dead_code))]
+pub(crate) async fn within_send_ceiling<F: Future>(
+    ceiling: Option<Instant>,
+    future: F,
+) -> F::Output {
+    match ceiling {
+        Some(ceiling) => SEND_CEILING.scope(ceiling, future).await,
+        None => future.await,
+    }
+}
+
+/// Clamp `timeout` to the active send ceiling, if any. `None` (unbounded)
+/// becomes the time left. A spent ceiling is a timeout carrying `message`,
+/// the error the interrupted phase would raise for its own budget.
+pub(super) fn clamp_to_send_ceiling(
+    timeout: Option<Duration>,
+    message: &'static str,
+) -> Result<Option<Duration>, Error> {
+    let Ok(ceiling) = SEND_CEILING.try_with(|ceiling| *ceiling) else {
+        return Ok(timeout);
+    };
+    let left = ceiling
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| error::timeout(message))?;
+    Ok(Some(timeout.map_or(left, |timeout| timeout.min(left))))
+}
+
+/// Await a wait the transport otherwise leaves untimed (an admission the
+/// consumer's own cap or pool size imposes), bounded only by the send
+/// ceiling when one is active.
+pub(crate) async fn untimed_within_send_ceiling<T, F: Future<Output = T>>(
+    message: &'static str,
+    future: F,
+) -> Result<T, Error> {
+    match clamp_to_send_ceiling(None, message)? {
+        None => Ok(future.await),
+        Some(left) => tokio::time::timeout(left, future)
+            .await
+            .map_err(|_| error::timeout(message)),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AsyncDeadline {
     expires_at: Option<Instant>,
@@ -46,14 +109,15 @@ impl AsyncDeadline {
     /// Returns `Ok(None)` for an unbounded operation, `Ok(Some(_))` while
     /// slack remains, and a timeout error once the shared deadline is spent.
     pub(super) fn remaining(self, message: &'static str) -> Result<Option<Duration>, Error> {
-        let Some(expires_at) = self.expires_at else {
-            return Ok(None);
+        let own = match self.expires_at {
+            None => None,
+            Some(expires_at) => Some(
+                expires_at
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| error::timeout(message))?,
+            ),
         };
-
-        expires_at
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| error::timeout(message))
-            .map(Some)
+        clamp_to_send_ceiling(own, message)
     }
 
     pub(super) fn or_bounded(self, default: Duration) -> Self {

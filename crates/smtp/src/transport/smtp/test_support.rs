@@ -155,7 +155,7 @@ impl Transcript {
 
     /// Accept the client bytes, then never answer.
     #[cfg(all(test, feature = "tokio"))]
-    pub(super) fn expect_then_stall(self, client: impl AsRef<[u8]>) -> Self {
+    pub(crate) fn expect_then_stall(self, client: impl AsRef<[u8]>) -> Self {
         self.push(client, b"", true, false, false)
     }
 

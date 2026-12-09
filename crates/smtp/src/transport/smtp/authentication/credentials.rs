@@ -42,7 +42,14 @@ impl SmtpCredentialsExt for Credentials {
                 identity,
                 token_source,
             } => {
-                let token = token_source.current().await.map_err(oauth_token_error)?;
+                // A refresh has no SMTP timeout of its own, but a caller's
+                // send ceiling still bounds it: nothing is submitted yet.
+                let token = crate::transport::smtp::client::untimed_within_send_ceiling(
+                    "OAuth token refresh timed out",
+                    token_source.current(),
+                )
+                .await?
+                .map_err(oauth_token_error)?;
                 Ok((identity.clone(), token.into_zeroizing()))
             }
             _ => Err(error::invalid_input(

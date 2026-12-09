@@ -36,6 +36,24 @@ meter, default From and save-to-Sent policy.
   `ManageSieveTlsMode`, `SubmissionTls` and SMTP `PortTls` name one net type,
   whose `TlsService` port table keeps 993 and 143 for IMAP, 4190 for
   ManageSieve and 465 and 587 for submission.
+- **Deadlines**: `with_submission_deadline` and `with_sent_filing_deadline`
+  are optional overall budgets for the two phases of a send. Without them
+  only the per-command timeouts apply, and pool admission on either protocol
+  waits indefinitely. A caller holding a hard deadline on a send sets both
+  so that their sum fits it, rather than racing the call: an outer timeout
+  drops the future and with it the evidence of how far the send got.
+  - The submission budget starts when `send_message`, `send_raw_message` or
+    `draft_send` is called. It covers `draft_send`'s draft retrieval (dropped
+    on expiry, reported as an unsent `DraftSend` timeout) and the whole SMTP
+    leg through `Submission::submit_before` (see
+    [smtp/timeouts.md "Send ceiling"](../smtp/timeouts.md#send-ceiling)). An
+    expiry before the message went out is a retryable unsent timeout. After
+    the body went out it keeps `Reconcile`.
+  - The Sent-filing budget starts at SMTP acceptance and covers the Sent
+    folder refresh, IMAP pool checkout and the APPEND, whose command timeout
+    is shortened to what is left. The send is already `Ok`, so an expiry is
+    never an error (see "Sent copy").
+  - `draft_send`'s post-send draft discard is bound by neither.
 - **Credentials**: with `credentials` unset, SMTP uses the IMAP `Credentials`
   cloned (the zeroizing password, or the OAuth identity with the same
   `Arc<dyn TokenSource>`); `SubmissionCredentials` is the same type, so no
@@ -121,7 +139,8 @@ re-driven) and is reported in `SendReceipt::sent_copy`
 | `Filed { id }` | tagged OK; `id: None` without a usable APPENDUID |
 | `NotRequested` | `save_to_sent = false` |
 | `NotFiled { NoSentFolder, NoConnection, AppendFailed }` | the copy was not stored |
-| `Uncertain` | the APPEND error's `Application::from_leaf` is `Uncertain`, so appending again may duplicate it |
+| `NotFiled { DeadlineExpired }` | the Sent-filing deadline expired before an APPEND was sent |
+| `Uncertain` | the APPEND error's `Application::from_leaf` is `Uncertain`, so appending again may duplicate it (including an APPEND cut short by the filing deadline after it went out) |
 
 The Sent-leg detail is a `Warning`, not an `AccountError`, since an error
 stamped `Send` on a success would advise re-sending. The SMTP body strips

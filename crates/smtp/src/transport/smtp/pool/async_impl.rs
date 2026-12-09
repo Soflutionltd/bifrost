@@ -296,8 +296,24 @@ impl Pool {
                     ));
                 }
                 None => {
-                    tokio::select! {
-                        permit = Arc::clone(&self.admission).acquire_owned() => {
+                    // Waiting for a pool slot is untimed by the pool's own
+                    // rules, but never outlives a caller's send ceiling;
+                    // nothing has been submitted, so expiry is a plain
+                    // pre-submission timeout. Both arms are cancellation safe:
+                    // an unwon permit and a notification are only dropped.
+                    let admission = async {
+                        tokio::select! {
+                            permit = Arc::clone(&self.admission).acquire_owned() => Some(permit),
+                            () = notified => None,
+                        }
+                    };
+                    let won = crate::transport::smtp::client::untimed_within_send_ceiling(
+                        "SMTP pool admission timed out",
+                        admission,
+                    )
+                    .await?;
+                    match won {
+                        Some(permit) => {
                             let permit = permit.map_err(|_| error::transport_shutdown())?;
 
                             // Winning admission is not permission to dial. The
@@ -307,9 +323,9 @@ impl Pool {
                             // checkout waited. Re-read the pool state under the
                             // lock before touching the network.
                             {
-                                let connections =
-                                    self.connections.lock()
-                                        .map_err(|_| error::internal("connection pool lock poisoned"))?;
+                                let connections = self.connections.lock().map_err(|_| {
+                                    error::internal("connection pool lock poisoned")
+                                })?;
                                 match connections.as_ref() {
                                     None => {
                                         drop(connections);
@@ -328,10 +344,16 @@ impl Pool {
                             #[cfg(feature = "tracing")]
                             tracing::debug!("creating a new connection");
 
-                            let conn = self.client.connection(#[cfg(feature = "tracing")] &self.span).await?;
+                            let conn = self
+                                .client
+                                .connection(
+                                    #[cfg(feature = "tracing")]
+                                    &self.span,
+                                )
+                                .await?;
                             return Ok(PooledConnection::wrap(conn, Arc::clone(self), permit));
                         }
-                        () = notified => continue,
+                        None => continue,
                     }
                 }
             }

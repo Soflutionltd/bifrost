@@ -96,7 +96,10 @@ where
     F: Future<Output = T>,
 {
     let timeout = match budget {
-        TimeoutBudget::PerOperation(timeout) => timeout,
+        // A setup deadline's `remaining` already clamps to the send ceiling.
+        TimeoutBudget::PerOperation(timeout) => {
+            super::async_net::clamp_to_send_ceiling(timeout, message)?
+        }
         TimeoutBudget::SetupDeadline(deadline) => deadline.remaining(message)?,
     };
 
@@ -1003,9 +1006,14 @@ impl AsyncSmtpConnection {
         const MESSAGE: &str = "SMTP write timed out";
 
         match budget {
+            // Outside the peer's budget, but never past a caller's send
+            // ceiling (see `within_send_ceiling`).
             TimeoutBudget::PerOperation(_) => {
-                stream.get_mut().admit_outbound(len).await;
-                Ok(())
+                super::async_net::untimed_within_send_ceiling(
+                    MESSAGE,
+                    stream.get_mut().admit_outbound(len),
+                )
+                .await
             }
             TimeoutBudget::SetupDeadline(deadline) => match deadline.remaining(MESSAGE)? {
                 None => {
@@ -1067,9 +1075,10 @@ impl AsyncSmtpConnection {
         // of message size and link speed, which is precisely the bound that
         // failed healthy multi-megabyte uploads on a domestic uplink and made
         // the re-arming loop necessary. A caller who needs a wall-clock ceiling
-        // on a whole send imposes it above the transport, where the message
-        // size is known. Adding one here is a behaviour change and the
-        // repository owner's call, not this loop's.
+        // on a whole send supplies it, where the message size is known, as a
+        // send ceiling (`within_send_ceiling`): `with_timeout` and the
+        // admission below clamp every arm to it, so the loop ends at the
+        // ceiling while each write keeps its own per-operation bound.
         let mut rest = string;
         while !rest.is_empty() {
             Self::admit_outbound_within(stream, rest.len(), budget).await?;
@@ -1137,7 +1146,13 @@ impl AsyncSmtpConnection {
             if needs_read {
                 let admission = self.stream.get_mut().admit_inbound(8192);
                 match budget {
-                    ReplyBudget::Own(_) => admission.await,
+                    ReplyBudget::Own(_) => {
+                        super::async_net::untimed_within_send_ceiling(
+                            "SMTP read timed out",
+                            admission,
+                        )
+                        .await?;
+                    }
                     ReplyBudget::Setup(deadline) => {
                         with_timeout(
                             TimeoutBudget::SetupDeadline(deadline),

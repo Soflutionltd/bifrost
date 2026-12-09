@@ -77,6 +77,43 @@ impl Submission {
         raw: &[u8],
         hold: Option<std::time::SystemTime>,
     ) -> Result<SubmissionReceipt, AccountError> {
+        self.submit_before(envelope, raw, hold, None).await
+    }
+
+    /// [`Submission::submit`] with an overall deadline for the whole
+    /// submission: pool admission, dialing, TLS, authentication (an OAuth
+    /// token refresh included), bandwidth admission, every command, the body
+    /// upload and the final reply. `None` is [`Submission::submit`].
+    ///
+    /// The deadline does not replace the configured per-operation timeout;
+    /// each wait gets whichever of the two ends first. An expiry is reported
+    /// as the timeout of the phase it interrupted, with that phase's
+    /// transmission evidence, so its recovery reads exactly as a
+    /// per-operation timeout there would. Before the body's terminating dot
+    /// went out, nothing was submitted and the error is a retryable unsent
+    /// timeout. After it, acceptance is unknown and the error keeps its
+    /// reconciliation advice. Wrapping [`Submission::submit`] in
+    /// `tokio::time::timeout` instead would discard that distinction.
+    pub async fn submit_before(
+        &self,
+        envelope: &SubmissionEnvelope,
+        raw: &[u8],
+        hold: Option<std::time::SystemTime>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<SubmissionReceipt, AccountError> {
+        crate::transport::smtp::within_send_ceiling(
+            deadline,
+            self.submit_unbounded(envelope, raw, hold),
+        )
+        .await
+    }
+
+    async fn submit_unbounded(
+        &self,
+        envelope: &SubmissionEnvelope,
+        raw: &[u8],
+        hold: Option<std::time::SystemTime>,
+    ) -> Result<SubmissionReceipt, AccountError> {
         // `None` is the null reverse path (`MAIL FROM:<>`), sent as is.
         let from = envelope
             .from
@@ -331,6 +368,161 @@ fn submission_invalid(detail: &str) -> AccountError {
     .text(DiagnosticText::support_only(detail))
     .try_build()
     .expect("valid submission input error")
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod deadline_tests {
+    use super::*;
+    use crate::transport::smtp::extension::ClientId;
+    use crate::transport::smtp::{PoolConfig, ScriptedConnector, Transcript};
+    use bifrost_types::RecoveryClass;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::{Duration, Instant};
+
+    const BODY: &[u8] = b"Subject: t\r\n\r\nbody\r\n";
+
+    /// A one-connection submission whose every dial plays `script` after
+    /// the greeting and EHLO, counting dials.
+    fn submission(script: fn(Transcript) -> Transcript) -> (Submission, Arc<AtomicUsize>) {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&dials);
+        let connector = ScriptedConnector::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            script(Transcript::new("220 peer\r\n").expect("EHLO client\r\n", "250 peer\r\n"))
+        });
+        let mut config = SubmissionConfig::new("smtp.invalid", SubmissionTls::None).unwrap();
+        config.transport = config
+            .transport
+            .hello_name(ClientId::Domain("client".into()))
+            .pool_config(PoolConfig::new().max_size(1))
+            .scripted_connector(connector);
+        (Submission::from(config), dials)
+    }
+
+    fn envelope() -> SubmissionEnvelope {
+        SubmissionEnvelope {
+            from: Some(bifrost_types::Address::bare("me@example.com")),
+            recipients: vec![bifrost_types::Address::bare("to@example.com")],
+        }
+    }
+
+    fn mail_from(script: Transcript) -> Transcript {
+        script.expect("MAIL FROM:<me@example.com>\r\n", "250 ok\r\n")
+    }
+
+    /// Expired before the message went out: an unsent timeout a sender may
+    /// retry, never reconciliation advice.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_expiring_before_data_is_an_unsent_timeout() {
+        let (submission, _) =
+            submission(|s| mail_from(s).expect_then_stall("RCPT TO:<to@example.com>\r\n"));
+        let started = Instant::now();
+        let error = submission
+            .submit_before(
+                &envelope(),
+                BODY,
+                None,
+                Some(started + Duration::from_secs(3)),
+            )
+            .await
+            .err()
+            .expect("the stalled RCPT runs into the deadline");
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        assert!(
+            !matches!(error.recovery(), RecoveryClass::Reconcile(_)),
+            "nothing was submitted: {:?}",
+            error.recovery()
+        );
+        assert!(
+            matches!(error.kind(), bifrost_types::AccountErrorKind::Transport(_)),
+            "{:?}",
+            error.kind()
+        );
+    }
+
+    /// Expired after the body's terminator went out: acceptance is unknown,
+    /// so the error keeps its reconciliation advice.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_expiring_awaiting_the_final_reply_keeps_reconcile() {
+        let (submission, _) = submission(|s| {
+            mail_from(s)
+                .expect("RCPT TO:<to@example.com>\r\n", "250 ok\r\n")
+                .expect("DATA\r\n", "354 go\r\n")
+                .expect("Subject: t\r\n\r\nbody\r\n", "")
+                .expect_then_stall(".\r\n")
+        });
+        let started = Instant::now();
+        let error = submission
+            .submit_before(
+                &envelope(),
+                BODY,
+                None,
+                Some(started + Duration::from_secs(3)),
+            )
+            .await
+            .err()
+            .expect("the stalled final reply runs into the deadline");
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        assert!(
+            matches!(error.recovery(), RecoveryClass::Reconcile(_)),
+            "{:?}",
+            error.recovery()
+        );
+    }
+
+    /// Pool admission counts against the deadline: with the only slot held
+    /// by a stalled send, a bounded send gives up without dialing.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_bounds_pool_admission() {
+        let (submission, dials) =
+            submission(|s| s.expect_then_stall("MAIL FROM:<me@example.com>\r\n"));
+        let submission = Arc::new(submission);
+        let holder = Arc::clone(&submission);
+        let held = tokio::spawn(async move {
+            let _ = holder.submit(&envelope(), BODY, None).await;
+        });
+        while dials.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let started = Instant::now();
+        let error = submission
+            .submit_before(
+                &envelope(),
+                BODY,
+                None,
+                Some(started + Duration::from_secs(3)),
+            )
+            .await
+            .err()
+            .expect("no pool slot frees before the deadline");
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "the bounded send never dialed"
+        );
+        assert!(!matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+        held.abort();
+    }
+
+    /// Without a deadline nothing changes: the same stalled RCPT runs into
+    /// the configured per-operation timeout, not the would-be 3s deadline.
+    #[tokio::test(start_paused = true)]
+    async fn no_deadline_leaves_the_per_operation_timeout_in_charge() {
+        let (submission, _) =
+            submission(|s| mail_from(s).expect_then_stall("RCPT TO:<to@example.com>\r\n"));
+        let started = Instant::now();
+        let result = submission
+            .submit_before(&envelope(), BODY, None, None)
+            .await;
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() > Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 }
 
 #[cfg(test)]

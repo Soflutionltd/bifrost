@@ -1,4 +1,5 @@
 use super::test_support::*;
+use std::time::Duration;
 
 /// The receipt id IMAP reports when no APPENDUID identifies a Sent copy: a
 /// correlation token, never an `ObjectId` a message door would decode.
@@ -261,6 +262,70 @@ async fn sent_append_cut_off_after_the_write_is_uncertain() {
     );
 }
 
+/// File "HELLO" to Sent under a filing deadline `budget` from now.
+async fn sent_append_within(
+    account: &crate::account::ImapAccount,
+    budget: Duration,
+) -> bifrost_types::SendReceipt {
+    crate::account::compose::append_to_sent_or_fallback(
+        account,
+        bytes::Bytes::from_static(b"HELLO"),
+        true,
+        bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
+        Some(tokio::time::Instant::now() + budget),
+    )
+    .await
+}
+
+/// The filing deadline runs out while the written APPEND awaits its answer:
+/// the copy may be stored, so it is uncertain, never an error.
+#[tokio::test(start_paused = true)]
+async fn sent_filing_deadline_expiring_mid_append_is_uncertain() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 LITERAL+ UIDPLUS")).await;
+    let account = scripted_sync_account(conn, 1, false, None, sent_registry());
+    let script = tokio::spawn(async move {
+        let header = read_line(&mut server).await;
+        assert!(header.contains("APPEND"), "expected APPEND, got {header}");
+        crate::connection::test_support::read_exact(&mut server, 5).await;
+        let _trailer = read_line(&mut server).await;
+        // Hold the connection open and never answer.
+        server
+    });
+    let started = tokio::time::Instant::now();
+    let receipt = sent_append_within(&account, Duration::from_secs(3)).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert!(
+        matches!(receipt.sent_copy, bifrost_types::SentCopy::Uncertain { .. }),
+        "{:?}",
+        receipt.sent_copy
+    );
+    drop(script.await.unwrap());
+}
+
+/// The filing deadline runs out while every connection is busy: no APPEND
+/// was sent, so the gap is known and named.
+#[tokio::test(start_paused = true)]
+async fn sent_filing_deadline_expiring_in_checkout_is_not_filed() {
+    let (conn, _server) = driver_pair(&preauth_greeting("IMAP4rev1 LITERAL+ UIDPLUS")).await;
+    let account = scripted_sync_account(conn, 1, false, None, sent_registry());
+    let _busy = account.pool.checkout_any().await.unwrap();
+    let started = tokio::time::Instant::now();
+    let receipt = sent_append_within(&account, Duration::from_secs(3)).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert!(
+        matches!(
+            receipt.sent_copy,
+            bifrost_types::SentCopy::NotFiled {
+                reason: bifrost_types::SentCopyNotFiled::DeadlineExpired,
+                detail: None,
+            }
+        ),
+        "{:?}",
+        receipt.sent_copy
+    );
+    assert_eq!(receipt.id, correlation("imapmsgid1:m1@example.com"));
+}
+
 #[tokio::test]
 async fn sent_copy_without_a_sent_folder_or_request_writes_nothing() {
     let (conn, _server) = driver_pair(&preauth_greeting("IMAP4rev1 LITERAL+ UIDPLUS")).await;
@@ -271,6 +336,7 @@ async fn sent_copy_without_a_sent_folder_or_request_writes_nothing() {
         raw.clone(),
         true,
         bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
+        None,
     )
     .await;
     assert!(matches!(
@@ -285,6 +351,7 @@ async fn sent_copy_without_a_sent_folder_or_request_writes_nothing() {
         raw,
         false,
         bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
+        None,
     )
     .await;
     assert!(matches!(
@@ -637,6 +704,7 @@ async fn sent_filing_reconciles_the_stale_role_before_appending() {
             bytes::Bytes::from_static(b"HELLO"),
             true,
             bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
+            None,
         ),
         script,
     );

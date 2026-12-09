@@ -154,6 +154,7 @@ where
         + 'static,
 {
     Box::pin(async move {
+        let started = tokio::time::Instant::now();
         let _send_gate = account.send_gate.read().await;
         if account.shutdown.is_cancelled() {
             return Err(bifrost_types::AccountError::account_closed(
@@ -187,7 +188,12 @@ where
         // smtp boundary (kind set there, not here). Re-stamp only the
         // operation; `restamp` cannot change the kind.
         let not_accepted = submission
-            .send_rfc5322(&rendered.envelope, &rendered.raw, request.scheduled)
+            .send_rfc5322_before(
+                &rendered.envelope,
+                &rendered.raw,
+                request.scheduled,
+                submission.submission_deadline_from(started),
+            )
             .await
             .map_err(|err| restamp(err, AccountOperation::Send))?;
         let not_accepted = restamp_recipients(not_accepted, AccountOperation::Send);
@@ -209,6 +215,7 @@ where
             sent_body.into(),
             save,
             correlation(Some(&rendered.message_id)),
+            submission.sent_filing_deadline(),
         )
         .await
         .with_recipients_not_accepted(not_accepted))
@@ -221,6 +228,7 @@ pub(crate) fn send_raw_message(
     save_to_sent: Option<bool>,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
     Box::pin(async move {
+        let started = tokio::time::Instant::now();
         let _send_gate = account.send_gate.read().await;
         if account.shutdown.is_cancelled() {
             return Err(bifrost_types::AccountError::account_closed(
@@ -239,7 +247,12 @@ pub(crate) fn send_raw_message(
         let parsed =
             parse_draft_for_submission(&raw, submission.default_from(), AccountOperation::Send)?;
         let not_accepted = submission
-            .send_rfc5322(&parsed.envelope, &parsed.body, None)
+            .send_rfc5322_before(
+                &parsed.envelope,
+                &parsed.body,
+                None,
+                submission.submission_deadline_from(started),
+            )
             .await
             .map_err(|err| restamp(err, AccountOperation::Send))?;
         let not_accepted = restamp_recipients(not_accepted, AccountOperation::Send);
@@ -253,6 +266,7 @@ pub(crate) fn send_raw_message(
             raw,
             save,
             correlation(parsed.message_id.as_deref()),
+            submission.sent_filing_deadline(),
         )
         .await
         .with_recipients_not_accepted(not_accepted))
@@ -303,6 +317,7 @@ pub(super) fn draft_send_with_clock(
     mint: fn(&[&bifrost_types::Address]) -> String,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
     Box::pin(async move {
+        let started = tokio::time::Instant::now();
         let _send_gate = account.send_gate.read().await;
         if account.shutdown.is_cancelled() {
             return Err(bifrost_types::AccountError::account_closed(
@@ -324,8 +339,25 @@ pub(super) fn draft_send_with_clock(
             })
             .transpose()?;
         let decoded = decode_object_id(&ObjectId(draft.0.clone()), AccountOperation::DraftSend)?;
-        require_draft_folder(&account, &decoded, AccountOperation::DraftSend).await?;
-        let raw = fetch_full_message(&account, &decoded).await?;
+        let deadline = submission.submission_deadline_from(started);
+        // Draft retrieval is submission preflight and counts against the
+        // submission deadline. It is read-only and pool checkout is
+        // cancellation safe, so an expiry here drops it and reports an
+        // unsent timeout: the draft is untouched and the send may be retried.
+        let preflight = async {
+            require_draft_folder(&account, &decoded, AccountOperation::DraftSend).await?;
+            fetch_full_message(&account, &decoded).await
+        };
+        let raw = match deadline {
+            None => preflight.await?,
+            Some(deadline) => tokio::time::timeout_at(deadline, preflight)
+                .await
+                .map_err(|_| {
+                    op_err(AccountOperation::DraftSend)(
+                        crate::Error::timeout().for_unsent_operation(),
+                    )
+                })??,
+        };
         // An outbox replay keeps the time the user pressed Send. Both
         // the transmitted body and the Sent copy derive from these bytes.
         let date = origination_date.unwrap_or_else(now);
@@ -348,7 +380,7 @@ pub(super) fn draft_send_with_clock(
             AccountOperation::DraftSend,
         )?;
         let not_accepted = submission
-            .send_rfc5322(&parsed.envelope, &parsed.body, None)
+            .send_rfc5322_before(&parsed.envelope, &parsed.body, None, deadline)
             .await
             .map_err(|err| restamp(err, AccountOperation::DraftSend))?;
         let not_accepted = restamp_recipients(not_accepted, AccountOperation::DraftSend);
@@ -363,6 +395,7 @@ pub(super) fn draft_send_with_clock(
             raw,
             save,
             correlation(parsed.message_id.as_deref()),
+            submission.sent_filing_deadline(),
         )
         .await
         .with_recipients_not_accepted(not_accepted);
@@ -422,6 +455,7 @@ pub(super) async fn append_to_sent_or_fallback(
     raw: bytes::Bytes,
     save: bool,
     correlation: CorrelationToken,
+    deadline: Option<tokio::time::Instant>,
 ) -> SendReceipt {
     let fallback = || SubmissionRef::Correlation(correlation.clone());
     let not_filed =
@@ -429,10 +463,31 @@ pub(super) async fn append_to_sent_or_fallback(
     if !save {
         return SendReceipt::new(fallback(), SentCopy::NotRequested);
     }
+    // The Sent-filing deadline bounds the refresh and the checkout, both of
+    // which happen before any APPEND, so an expiry there is a known gap: the
+    // message was sent and no copy was filed. Both are cancellation safe
+    // (a read-only refresh, and a checkout whose waiter leaves the queue on
+    // drop). An enterprise user with a deadline expects the send reported as
+    // sent, with the missing Sent copy named, never an error.
+    let expired = || {
+        tracing::warn!(
+            target: "bifrost_imap::send",
+            "message sent but the Sent-filing deadline expired before the APPEND; \
+             no Sent copy was filed"
+        );
+        not_filed(SentCopyNotFiled::DeadlineExpired, None)
+    };
+    let refresh = super::containers::reconcile_if_stale(account, AccountOperation::Send);
+    let refreshed = match deadline {
+        None => refresh.await,
+        Some(deadline) => match tokio::time::timeout_at(deadline, refresh).await {
+            Ok(refreshed) => refreshed,
+            Err(_) => return expired(),
+        },
+    };
     // A sent message stays sent when refreshing the filing target fails.
     // Outlook users expect an explicit filing gap and no repeat submission.
-    if let Err(error) = super::containers::reconcile_if_stale(account, AccountOperation::Send).await
-    {
+    if let Err(error) = refreshed {
         return not_filed(
             SentCopyNotFiled::NoSentFolder,
             Some(sent_copy_warning(
@@ -448,7 +503,15 @@ pub(super) async fn append_to_sent_or_fallback(
         );
         return not_filed(SentCopyNotFiled::NoSentFolder, None);
     };
-    let conn = match account.pool.checkout_any().await {
+    let checkout = account.pool.checkout_any();
+    let checked_out = match deadline {
+        None => checkout.await,
+        Some(deadline) => match tokio::time::timeout_at(deadline, checkout).await {
+            Ok(checked_out) => checked_out,
+            Err(_) => return expired(),
+        },
+    };
+    let conn = match checked_out {
         Ok(conn) => conn,
         Err(err) => {
             tracing::warn!(
@@ -466,11 +529,21 @@ pub(super) async fn append_to_sent_or_fallback(
             );
         }
     };
+    // The APPEND keeps its own command timeout, shortened to what the
+    // deadline leaves; its error evidence then decides `Uncertain` against
+    // `NotFiled` as for any APPEND failure. A spent deadline sends nothing.
+    let append_timeout = match deadline {
+        None => account.command_timeout(),
+        Some(deadline) => match deadline.checked_duration_since(tokio::time::Instant::now()) {
+            Some(left) if !left.is_zero() => left.min(account.command_timeout()),
+            _ => return expired(),
+        },
+    };
     let mut message = crate::types::AppendMessage::new(raw);
     message.flags = vec![Flag::Seen];
     match conn
         .connection()
-        .append_message(&sent, message, account.command_timeout())
+        .append_message(&sent, message, append_timeout)
         .await
     {
         // RFC 4315 forbids APPENDUID for a UIDNOTSTICKY mailbox, so one

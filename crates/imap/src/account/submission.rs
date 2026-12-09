@@ -56,6 +56,13 @@ pub struct SmtpSubmissionConfig {
     /// Append sent messages to the Sent folder unless the caller says
     /// otherwise via `SendRequest::save_to_sent`.
     pub save_to_sent_default: bool,
+    /// Overall budget for getting a send submitted, measured from the call
+    /// (`send_message`, `send_raw_message` or `draft_send`) to SMTP's final
+    /// answer. See [`SmtpSubmissionConfig::with_submission_deadline`].
+    pub submission_deadline: Option<Duration>,
+    /// Overall budget for filing the Sent copy, measured from SMTP
+    /// acceptance. See [`SmtpSubmissionConfig::with_sent_filing_deadline`].
+    pub sent_filing_deadline: Option<Duration>,
     /// Caller-built TLS connector for the submission transport, set with
     /// [`SmtpSubmissionConfig::with_tls_connector`].
     pub(crate) tls_connector: Option<native_tls::TlsConnector>,
@@ -77,8 +84,42 @@ impl SmtpSubmissionConfig {
             pool: None,
             default_from,
             save_to_sent_default: true,
+            submission_deadline: None,
+            sent_filing_deadline: None,
             tls_connector: None,
         }
+    }
+
+    /// Bound the whole submission phase of each send, from the call to
+    /// SMTP's final answer: draft retrieval for `draft_send`, SMTP pool
+    /// admission, dialing, TLS, authentication, bandwidth admission, every
+    /// command and the body upload. The per-command `timeout` still applies
+    /// inside it; each wait ends at whichever comes first.
+    ///
+    /// An expiry keeps the phase's evidence instead of discarding it, the way
+    /// an outer `tokio::time::timeout` on `send_message` would. Before the
+    /// message went out it is a retryable unsent timeout. Once the body was
+    /// sent and the final reply is missing, it is the uncertain submission
+    /// error with its `Reconcile` advice. A caller holding a hard deadline
+    /// on a send sets this and `with_sent_filing_deadline` so that their
+    /// sum fits it, instead of racing the call.
+    #[must_use]
+    pub fn with_submission_deadline(mut self, deadline: Duration) -> Self {
+        self.submission_deadline = Some(deadline);
+        self
+    }
+
+    /// Bound Sent-copy filing after SMTP accepted the message: the Sent
+    /// folder refresh, IMAP pool checkout and the APPEND itself (whose
+    /// command timeout is shortened to what is left). The send has already
+    /// succeeded, so an expiry never turns into an error: the receipt
+    /// reports `SentCopy::NotFiled` with `SentCopyNotFiled::DeadlineExpired`
+    /// when no APPEND went out, or `SentCopy::Uncertain` when one may have
+    /// been filed.
+    #[must_use]
+    pub fn with_sent_filing_deadline(mut self, deadline: Duration) -> Self {
+        self.sent_filing_deadline = Some(deadline);
+        self
     }
 
     /// Use a caller-built `native_tls::TlsConnector` for the submission
@@ -141,9 +182,25 @@ pub(crate) struct SubmissionTransport {
     pub(crate) budget: bifrost_net_core::BandwidthBudget,
     default_from: bifrost_types::Address,
     save_to_sent_default: bool,
+    submission_deadline: Option<Duration>,
+    sent_filing_deadline: Option<Duration>,
 }
 
 impl SubmissionTransport {
+    /// The submission phase's deadline for a send that began at `started`.
+    pub(crate) fn submission_deadline_from(
+        &self,
+        started: tokio::time::Instant,
+    ) -> Option<tokio::time::Instant> {
+        self.submission_deadline.map(|budget| started + budget)
+    }
+
+    /// The Sent-filing deadline, starting now (at SMTP acceptance).
+    pub(crate) fn sent_filing_deadline(&self) -> Option<tokio::time::Instant> {
+        self.sent_filing_deadline
+            .map(|budget| tokio::time::Instant::now() + budget)
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.transport.shutdown().await;
     }
@@ -228,18 +285,33 @@ impl SubmissionTransport {
             budget: bandwidth_budget,
             default_from: cfg.default_from.clone(),
             save_to_sent_default: cfg.save_to_sent_default,
+            submission_deadline: cfg.submission_deadline,
+            sent_filing_deadline: cfg.sent_filing_deadline,
         })
     }
 
-    /// Submit using SMTP's shared envelope and receipt policy.
+    /// Submit with no overall deadline.
+    #[cfg(test)]
     pub(crate) async fn send_rfc5322(
         &self,
         envelope: &SubmissionEnvelope,
         raw: &[u8],
         hold: Option<std::time::SystemTime>,
     ) -> Result<Vec<RecipientNotAccepted>, AccountError> {
+        self.send_rfc5322_before(envelope, raw, hold, None).await
+    }
+
+    /// Submit using SMTP's shared envelope and receipt policy, every wait
+    /// bounded by `deadline` (`Submission::submit_before`).
+    pub(crate) async fn send_rfc5322_before(
+        &self,
+        envelope: &SubmissionEnvelope,
+        raw: &[u8],
+        hold: Option<std::time::SystemTime>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Vec<RecipientNotAccepted>, AccountError> {
         self.transport
-            .submit(envelope, raw, hold)
+            .submit_before(envelope, raw, hold, deadline)
             .await
             .map(|receipt| receipt.recipients_not_accepted)
     }

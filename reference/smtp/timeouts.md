@@ -126,15 +126,40 @@ upload in the body write with every accepted recipient left uncertain. A
 stalled peer still times out; a slow but progressing upload does not. A
 `SetupDeadline` budget still shrinks across the loop.
 
-**There is no total bound on a body upload, by design.** A peer that accepts
-one byte per timeout period keeps a send alive indefinitely, which is the
-rule above, not a hole in it. Bounding the whole transfer would need a
-second, size-aware budget, and any value picked for it would fail exactly
-the healthy slow uploads the loop exists to keep. A reply differs because it
-has a size cap (`MAX_RESPONSE_BYTES`), so a per-reply deadline is
-expressible; a body has no ceiling. A caller who needs a wall-clock ceiling
-on a whole send wraps the send in its own timeout, which is also the only
-place that knows what the message size makes reasonable.
+**The configured timeout puts no total bound on a body upload, by design.**
+A peer that accepts one byte per timeout period keeps a send alive
+indefinitely, which is the rule above, not a hole in it. Bounding the whole
+transfer would need a second, size-aware budget, and any value the transport
+picked would fail exactly the healthy slow uploads the loop exists to keep.
+A reply differs because it has a size cap (`MAX_RESPONSE_BYTES`), so a
+per-reply deadline is expressible; a body has no ceiling. A caller who knows
+what the message size makes reasonable supplies the bound itself, as a send
+ceiling.
+
+## Send ceiling
+
+`Submission::submit_before` takes an optional overall deadline for one
+submission. `within_send_ceiling` (`client/async_net.rs`) scopes it as a
+Tokio task-local, and every wait the async half makes on the calling task
+reads it:
+
+- **Already bounded waits** (`with_timeout`, and every `AsyncDeadline`
+  through `remaining`): clamped to the time left, so each gets whichever of
+  its own budget and the ceiling ends first.
+- **Otherwise untimed waits** (`untimed_within_send_ceiling`): outbound and
+  inbound bandwidth admission under a per-operation budget, pool admission
+  (`Pool::connection`), and an OAuth token refresh.
+
+It is not a timer around the send. Dropping a send future from outside
+discards its transmission evidence, so a caller could no longer tell a
+timeout before submission from an unanswered final reply. Clamped waits
+instead fail as the ordinary timeout of the phase they interrupt, and
+classify exactly as a per-operation timeout there: before the body's
+terminating dot nothing was submitted, after it acceptance is uncertain and
+the error keeps `Reconcile`. Pool checkout and dialing run on the calling
+task, so the ceiling reaches them. Work the pool spawns (discard, recycle)
+does not see it, and needs no bound from it. Without a ceiling every path
+behaves as before. The blocking half has no ceiling.
 
 ## Bandwidth admission and the timeout
 

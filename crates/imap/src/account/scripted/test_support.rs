@@ -114,6 +114,7 @@ pub(super) async fn sent_append_receipt(reply: Option<&'static str>) -> bifrost_
             bytes::Bytes::from_static(b"HELLO"),
             true,
             bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
+            None,
         ),
     )
     .await
