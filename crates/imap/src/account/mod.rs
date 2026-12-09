@@ -576,9 +576,44 @@ impl std::ops::Deref for ImapAccount {
     }
 }
 
+tokio::task_local! {
+    /// An overall deadline for the account work the current task runs inside
+    /// `ImapAccount::within_deadline`. It shortens command timeouts rather
+    /// than dropping futures, so a command cut off by it keeps its
+    /// transmission evidence; a spent deadline sends nothing, since a zero
+    /// command timeout submits no command.
+    static OPERATION_DEADLINE: tokio::time::Instant;
+}
+
 impl ImapAccount {
+    /// The per-command timeout, shortened to what an enclosing
+    /// `within_deadline` leaves.
     pub(crate) fn command_timeout(&self) -> Duration {
-        self.config.imap.command_timeout
+        let limit = self.config.imap.command_timeout;
+        OPERATION_DEADLINE
+            .try_with(|deadline| {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(limit)
+            })
+            .unwrap_or(limit)
+    }
+
+    /// The deadline an enclosing `within_deadline` set, if any. Waits that
+    /// are not commands (pool checkout, a retained selection's mutation
+    /// turn) are bounded by it at sites that may drop them safely.
+    pub(crate) fn operation_deadline() -> Option<tokio::time::Instant> {
+        OPERATION_DEADLINE.try_with(|deadline| *deadline).ok()
+    }
+
+    /// Run `work` with every command timeout it reads through
+    /// `command_timeout` ending by `deadline`. Only this task sees it: a
+    /// task `work` spawns runs unbounded.
+    pub(crate) async fn within_deadline<F: std::future::Future>(
+        deadline: tokio::time::Instant,
+        work: F,
+    ) -> F::Output {
+        OPERATION_DEADLINE.scope(deadline, work).await
     }
 
     /// The message view this open account mints and redeems wire-epoch

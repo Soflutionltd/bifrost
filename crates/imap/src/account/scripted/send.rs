@@ -326,6 +326,136 @@ async fn sent_filing_deadline_expiring_in_checkout_is_not_filed() {
     assert_eq!(receipt.id, correlation("imapmsgid1:m1@example.com"));
 }
 
+/// Everything the IMAP client wrote that the peer has not read yet, up to
+/// EOF or the first read that would wait.
+fn written_since(server: &mut tokio::io::DuplexStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    while let Some(Ok(n)) = futures::FutureExt::now_or_never(server.read(&mut buf)) {
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The draft FETCH stalls past the submission deadline: draft_send answers
+/// at the deadline with a retryable unsent `DraftSend` timeout, never the
+/// `Reconcile` an unanswered submission gets, and SMTP was never dialed.
+#[tokio::test(start_paused = true)]
+async fn draft_send_preflight_stalled_past_the_submission_deadline_is_an_unsent_timeout() {
+    let sent = draft_send_under_deadlines(
+        "IMAP4rev1 UIDPLUS",
+        |cfg| cfg.with_submission_deadline(Duration::from_secs(3)),
+        false,
+        |mut server| async move {
+            let line = read_line(&mut server).await;
+            assert!(line.contains("EXAMINE"), "expected EXAMINE, got {line}");
+            respond(&mut server, &draft_selected(tag_of(&line))).await;
+            let line = read_line(&mut server).await;
+            assert!(line.contains("UID FETCH"), "expected UID FETCH, got {line}");
+            // Never answer the FETCH.
+            server
+        },
+    )
+    .await;
+    let error = sent.outcome.expect_err("nothing was sent");
+    assert_eq!(sent.elapsed, Duration::from_secs(3));
+    assert_eq!(sent.dials, 0, "SMTP was never dialed");
+    assert_eq!(error.operation(), Some(AccountOperation::DraftSend));
+    assert_eq!(
+        error.kind(),
+        &AccountErrorKind::Transport(bifrost_types::TransportErrorKind::Timeout)
+    );
+    assert!(
+        !matches!(error.recovery(), bifrost_types::RecoveryClass::Reconcile(_)),
+        "{:?}",
+        error.recovery()
+    );
+}
+
+/// The receipt's discard failure, asserted to be a `DraftDiscard` timeout on
+/// a send that succeeded without a Sent copy.
+fn discard_timeout(sent: &DeadlineSent<tokio::io::DuplexStream>) -> &bifrost_types::AccountError {
+    let receipt = sent.outcome.as_ref().expect("the message was sent");
+    assert_eq!(sent.dials, 1);
+    let error = assert_discard_failure(receipt);
+    assert_eq!(
+        error.kind(),
+        &AccountErrorKind::Transport(bifrost_types::TransportErrorKind::Timeout)
+    );
+    error
+}
+
+/// The discard waits on IMAP pool checkout past the Sent-filing deadline:
+/// the send is still `Ok`, the discard failure is an unsent `DraftDiscard`
+/// timeout with nothing committed, and no discard command went out.
+#[tokio::test(start_paused = true)]
+async fn draft_discard_waiting_on_checkout_past_the_filing_deadline_rides_the_receipt() {
+    let mut sent = draft_send_under_deadlines(
+        "IMAP4rev1 UIDPLUS",
+        |cfg| cfg.with_sent_filing_deadline(Duration::from_secs(3)),
+        true,
+        |mut server| async move {
+            serve_draft_preflight(&mut server, SAVED_DRAFT, "").await;
+            server
+        },
+    )
+    .await;
+    assert_eq!(sent.elapsed, Duration::from_secs(3));
+    let error = discard_timeout(&sent);
+    assert!(error.partial_commit().is_none(), "nothing was committed");
+    let after = written_since(&mut sent.peer);
+    assert!(
+        !after.contains("SELECT") && !after.contains("STORE"),
+        "no discard command was sent: {after}"
+    );
+}
+
+/// Without UIDPLUS the filing deadline runs out while the guarded fallback's
+/// `UID SEARCH DELETED` awaits its answer: the draft stays marked deleted,
+/// reported as the committed MarkedDeleted step, and the plain EXPUNGE the
+/// unanswered SEARCH would have licensed is never sent.
+#[tokio::test(start_paused = true)]
+async fn draft_discard_cut_short_in_the_guarded_search_never_expunges() {
+    let mut sent = draft_send_under_deadlines(
+        "IMAP4rev1",
+        |cfg| cfg.with_sent_filing_deadline(Duration::from_secs(3)),
+        false,
+        |mut server| async move {
+            serve_draft_preflight(&mut server, SAVED_DRAFT, "").await;
+            let line = read_line(&mut server).await;
+            assert!(line.contains("SELECT"), "expected SELECT, got {line}");
+            respond(&mut server, &draft_selected(tag_of(&line))).await;
+            let line = read_line(&mut server).await;
+            assert!(line.contains("UID STORE"), "expected UID STORE, got {line}");
+            respond(&mut server, &format!("{} OK stored\r\n", tag_of(&line))).await;
+            let line = read_line(&mut server).await;
+            assert!(
+                line.contains("UID SEARCH DELETED"),
+                "expected UID SEARCH DELETED, got {line}"
+            );
+            // Never answer the SEARCH.
+            server
+        },
+    )
+    .await;
+    assert_eq!(sent.elapsed, Duration::from_secs(3));
+    let error = discard_timeout(&sent);
+    assert_eq!(
+        error
+            .partial_commit()
+            .expect("marked deleted is recorded")
+            .steps()[0]
+            .effect(),
+        Some(bifrost_types::StepEffect::MarkedDeleted)
+    );
+    let after = written_since(&mut sent.peer);
+    assert!(!after.contains("EXPUNGE"), "no EXPUNGE was sent: {after}");
+}
+
 #[tokio::test]
 async fn sent_copy_without_a_sent_folder_or_request_writes_nothing() {
     let (conn, _server) = driver_pair(&preauth_greeting("IMAP4rev1 LITERAL+ UIDPLUS")).await;

@@ -275,8 +275,175 @@ pub(super) struct DraftSent {
     pub(super) wakes: Vec<bifrost_types::CursorScope>,
 }
 
-pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
+/// The SMTP session one scripted `draft_send` submits through: `mail_from`,
+/// one accepted RCPT per `rcpts` entry and `wire` byte for byte, accepted.
+pub(super) fn draft_transcript(
+    mail_from: &str,
+    rcpts: &[&str],
+    wire: &[u8],
+) -> bifrost_smtp::transport::smtp::Transcript {
+    use bifrost_smtp::transport::smtp::Transcript;
     use bifrost_smtp::transport::smtp::extension::ClientId;
+
+    let hello = format!("EHLO {}\r\n", ClientId::default());
+    let mut transcript = Transcript::new("220 peer\r\n")
+        .expect(&hello, "250-peer\r\n250 AUTH PLAIN\r\n")
+        .expect("AUTH PLAIN AHVzZXIAcGFzcw==\r\n", "235 authenticated\r\n")
+        .expect(&hello, "250 peer\r\n")
+        .expect(format!("MAIL FROM:<{mail_from}>\r\n"), "250 sender\r\n");
+    for rcpt in rcpts {
+        transcript = transcript.expect(format!("RCPT TO:<{rcpt}>\r\n"), "250 recipient\r\n");
+    }
+    transcript
+        .expect("DATA\r\n", "354 send\r\n")
+        .expect(wire, "")
+        .expect(".\r\n", "250 delivered\r\n")
+}
+
+/// The draft's read-only selection answer, as the scripted peers give it.
+pub(super) fn draft_selected(tag: &str) -> String {
+    format!(
+        "* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Deleted)\r\n\
+         * OK [UIDVALIDITY 7] epoch\r\n{tag} OK selected\r\n"
+    )
+}
+
+/// The Drafts handle every scripted `draft_send` is handed.
+pub(super) fn scripted_draft() -> bifrost_types::DraftHandle {
+    let draft = crate::account::encode_object_id(
+        &crate::types::MailboxName::new("Drafts").unwrap(),
+        crate::types::UidValidity::new(7).expect("nonzero epoch"),
+        crate::types::Uid::new(1).expect("valid protocol test value"),
+    );
+    bifrost_types::DraftHandle(draft.0)
+}
+
+/// What one `draft_send_under_deadlines` produced.
+pub(super) struct DeadlineSent<P> {
+    pub(super) outcome: Result<bifrost_types::SendReceipt, bifrost_types::AccountError>,
+    /// Virtual time from the call to its answer.
+    pub(super) elapsed: Duration,
+    /// How many SMTP sessions were dialed.
+    pub(super) dials: usize,
+    /// What the IMAP peer script returned.
+    pub(super) peer: P,
+}
+
+/// Drive `draft_send` of `SAVED_DRAFT` (no Sent copy) against a scripted IMAP
+/// `peer` and a scripted SMTP peer that accepts it, with the submission
+/// configured by `deadlines`. With `hold_imap_on_dial` the SMTP dial takes the
+/// account's only IMAP session out of the pool and keeps it until the call
+/// answers, so any post-send IMAP work waits on pool checkout. Run it under a
+/// paused clock: a wait no deadline bounds fails the call after five minutes,
+/// well past the 60 s command timeout.
+pub(super) async fn draft_send_under_deadlines<P, F>(
+    greeting_caps: &'static str,
+    deadlines: impl FnOnce(crate::account::SmtpSubmissionConfig) -> crate::account::SmtpSubmissionConfig,
+    hold_imap_on_dial: bool,
+    peer: impl FnOnce(tokio::io::DuplexStream) -> F,
+) -> DeadlineSent<P>
+where
+    F: std::future::Future<Output = P> + Send + 'static,
+    P: Send + 'static,
+{
+    use bifrost_smtp::transport::smtp::ScriptedConnector;
+
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let holder: Arc<std::sync::Mutex<Option<ImapAccount>>> = Arc::default();
+    let held: Arc<std::sync::Mutex<Option<crate::account::PooledConn>>> = Arc::default();
+    let connector = {
+        let dials = Arc::clone(&dials);
+        let holder = Arc::clone(&holder);
+        let held = Arc::clone(&held);
+        ScriptedConnector::new(move || {
+            dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The draft's preflight session is parked by now; take it.
+            if let Some(account) = holder.lock().unwrap().take() {
+                let conn = futures::FutureExt::now_or_never(account.pool.checkout_any())
+                    .expect("the preflight session is parked")
+                    .unwrap();
+                *held.lock().unwrap() = Some(conn);
+            }
+            draft_transcript(
+                "user@example.com",
+                &["to@example.com"],
+                SENT_DRAFT.as_bytes(),
+            )
+        })
+    };
+    let cfg = deadlines(
+        crate::account::SmtpSubmissionConfig::new(
+            "smtp.invalid",
+            crate::account::SubmissionTls::None,
+            bifrost_types::Address::bare("user@example.com"),
+        )
+        .with_save_to_sent_default(false),
+    );
+    let submission = crate::account::submission::SubmissionTransport::build_with_connector(
+        &cfg,
+        &crate::types::Credentials::password("user", "pass"),
+        None,
+        bifrost_net_core::BandwidthBudget::default(),
+        Some(connector),
+    )
+    .unwrap();
+    let (conn, server) = driver_pair(&preauth_greeting(greeting_caps)).await;
+    let mut parts = scripted_account_parts(conn, 1);
+    parts.submission = Some(Arc::new(submission));
+    let account = ImapAccount::new(parts);
+    if hold_imap_on_dial {
+        *holder.lock().unwrap() = Some(account.clone());
+    }
+    let script = tokio::spawn(peer(server));
+    let started = tokio::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(300),
+        crate::account::compose::draft_send_with_clock(
+            account,
+            scripted_draft(),
+            None,
+            None,
+            draft_send_clock,
+            |_| panic!("a draft carrying a Message-ID needs none minted"),
+        ),
+    )
+    .await
+    .expect("every wait of draft_send is bounded");
+    let elapsed = started.elapsed();
+    drop(held.lock().unwrap().take());
+    drop(holder.lock().unwrap().take());
+    DeadlineSent {
+        outcome,
+        elapsed,
+        dials: dials.load(std::sync::atomic::Ordering::SeqCst),
+        peer: script.await.unwrap(),
+    }
+}
+
+/// Answer `draft_send`'s preflight: EXAMINE Drafts, then the draft FETCH
+/// serving `saved`, with `fetch_extra` untagged lines before it.
+pub(super) async fn serve_draft_preflight(
+    server: &mut tokio::io::DuplexStream,
+    saved: &str,
+    fetch_extra: &str,
+) {
+    let line = read_line(server).await;
+    assert!(line.contains("EXAMINE"), "expected EXAMINE, got {line}");
+    respond(server, &draft_selected(tag_of(&line))).await;
+    let line = read_line(server).await;
+    assert!(line.contains("UID FETCH"), "expected UID FETCH, got {line}");
+    respond(
+        server,
+        &format!(
+            "{fetch_extra}* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{saved})\r\n{} OK fetched\r\n",
+            saved.len(),
+            tag_of(&line)
+        ),
+    )
+    .await;
+}
+
+pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
     use bifrost_smtp::transport::smtp::{ScriptedConnector, Transcript};
 
     let DraftScript {
@@ -297,19 +464,7 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
     let transcripts: Arc<std::sync::Mutex<Vec<Transcript>>> = Arc::default();
     let dialed = Arc::clone(&transcripts);
     let connector = ScriptedConnector::new(move || {
-        let hello = format!("EHLO {}\r\n", ClientId::default());
-        let mut transcript = Transcript::new("220 peer\r\n")
-            .expect(&hello, "250-peer\r\n250 AUTH PLAIN\r\n")
-            .expect("AUTH PLAIN AHVzZXIAcGFzcw==\r\n", "235 authenticated\r\n")
-            .expect(&hello, "250 peer\r\n")
-            .expect(format!("MAIL FROM:<{mail_from}>\r\n"), "250 sender\r\n");
-        for rcpt in rcpts {
-            transcript = transcript.expect(format!("RCPT TO:<{rcpt}>\r\n"), "250 recipient\r\n");
-        }
-        let transcript = transcript
-            .expect("DATA\r\n", "354 send\r\n")
-            .expect(wire.as_bytes(), "")
-            .expect(".\r\n", "250 delivered\r\n");
+        let transcript = draft_transcript(mail_from, rcpts, wire.as_bytes());
         dialed.lock().unwrap().push(transcript.clone());
         transcript
     });
@@ -338,26 +493,8 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
     let mut wake_stream =
         bifrost_types::Account::scope_wakes(&account).expect("IMAP always offers scope wakes");
     let script = tokio::spawn(async move {
-        let selected = |tag: &str| {
-            format!(
-                "* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Deleted)\r\n\
-                 * OK [UIDVALIDITY 7] epoch\r\n{tag} OK selected\r\n"
-            )
-        };
-        let line = read_line(&mut server).await;
-        assert!(line.contains("EXAMINE"), "expected EXAMINE, got {line}");
-        respond(&mut server, &selected(tag_of(&line))).await;
-        let line = read_line(&mut server).await;
-        assert!(line.contains("UID FETCH"), "expected UID FETCH, got {line}");
-        respond(
-            &mut server,
-            &format!(
-                "{fetch_extra}* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{saved})\r\n{} OK fetched\r\n",
-                saved.len(),
-                tag_of(&line)
-            ),
-        )
-        .await;
+        let selected = draft_selected;
+        serve_draft_preflight(&mut server, &saved, fetch_extra).await;
         let appended = match sent_append {
             None => None,
             Some(reply) => {
@@ -434,16 +571,11 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
         }
         (server, appended)
     });
-    let draft = crate::account::encode_object_id(
-        &crate::types::MailboxName::new("Drafts").unwrap(),
-        crate::types::UidValidity::new(7).expect("nonzero epoch"),
-        crate::types::Uid::new(1).expect("valid protocol test value"),
-    );
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
         crate::account::compose::draft_send_with_clock(
             account,
-            bifrost_types::DraftHandle(draft.0),
+            scripted_draft(),
             save_to_sent,
             origination_date,
             draft_send_clock,

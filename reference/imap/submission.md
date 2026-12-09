@@ -53,7 +53,17 @@ meter, default From and save-to-Sent policy.
     folder refresh, IMAP pool checkout and the APPEND, whose command timeout
     is shortened to what is left. The send is already `Ok`, so an expiry is
     never an error (see "Sent copy").
-  - `draft_send`'s post-send draft discard is bound by neither.
+  - `draft_send`'s post-send draft discard shares the Sent-filing budget:
+    one post-acceptance cleanup window, not reset between filing and the
+    discard. Only waits that send nothing are dropped on expiry (IMAP pool
+    checkout, a retained selection's mutation turn). Every discard command
+    (SELECT, STORE, `UID EXPUNGE`, or the guarded SEARCH, EXPUNGE and probe)
+    instead runs with its command timeout shortened to what is left, and a
+    spent budget sends nothing, so the guarded fallback never sends an
+    EXPUNGE its SEARCH did not answer for. An expiry is never an error: it
+    is the receipt's `DraftDiscardFailure` like any failed discard, a
+    `DraftDiscard` timeout whose follow-up is `draft_discard`, carrying the
+    MarkedDeleted record when the STORE had landed.
 - **Credentials**: with `credentials` unset, SMTP uses the IMAP `Credentials`
   cloned (the zeroizing password, or the OAuth identity with the same
   `Arc<dyn TokenSource>`); `SubmissionCredentials` is the same type, so no

@@ -766,10 +766,17 @@ async fn open_folder_for_mutation(
     // read-write selection, without a SELECT: reselecting would renumber
     // the folder under them. An expired generation falls back to a fresh
     // selection that admits none of them, so they fail as stale, unsent.
-    let checkout = account
-        .checkout_walk(walk, super::Intent::Redeem(wanted))
-        .await
-        .map_err(|error| FolderOpenFailure { error, bytes_in: 0 })?;
+    // A redeeming checkout sends nothing (pool admission, or a retained
+    // lease taken under a sync lock), and a pool waiter leaves the queue on
+    // drop, so an operation deadline may drop it: the mutation is unsent.
+    let checkout = account.checkout_walk(walk, super::Intent::Redeem(wanted));
+    let checkout = match ImapAccount::operation_deadline() {
+        None => checkout.await,
+        Some(deadline) => tokio::time::timeout_at(deadline, checkout)
+            .await
+            .unwrap_or_else(|_| Err(crate::Error::timeout())),
+    };
+    let checkout = checkout.map_err(|error| FolderOpenFailure { error, bytes_in: 0 })?;
     let (mut conn, held, preselected) = match checkout {
         super::WalkCheckout::Held {
             conn,
@@ -899,7 +906,27 @@ async fn run_folder_mutation_with(
             }
             turn = conn.mutation_turn() => turn,
         },
-        MutationOutput::Result(_) => conn.mutation_turn().await,
+        // The turn is a lock wait before any command of this mutation, so an
+        // operation deadline may drop it: nothing was sent.
+        MutationOutput::Result(_) => match ImapAccount::operation_deadline() {
+            None => conn.mutation_turn().await,
+            Some(deadline) => match tokio::time::timeout_at(deadline, conn.mutation_turn()).await {
+                Ok(turn) => turn,
+                Err(_) => {
+                    return Err(FolderMutationFailure {
+                        error: Box::new(
+                            walk.error(
+                                crate::Error::timeout().for_unsent_operation(),
+                                super::error::ImapErrorContext::operation(operation)
+                                    .with_folder_scope(folder),
+                            ),
+                        ),
+                        unaccounted: submissions.into_iter().map(|(id, _)| id).collect(),
+                        bytes_in: 0,
+                    });
+                }
+            },
+        },
     };
     // While this mutation waited for its turn another lane may have left a
     // command abandoned on the shared session; nothing new is sent on it.
@@ -1958,9 +1985,11 @@ pub(super) async fn expunge_uids_or_fall_back(
     expunge_set: &crate::types::SequenceSet,
     expunge_uids: &[u32],
 ) -> Result<std::collections::HashSet<u32>, crate::Error> {
-    let timeout = account.command_timeout();
+    // Read per command: under an operation deadline each command gets only
+    // what is left when it is sent (`ImapAccount::within_deadline`).
+    let timeout = || account.command_timeout();
     let observer = account.observer(folder, conn.connection());
-    match conn.connection().uid_expunge(expunge_set, timeout).await {
+    match conn.connection().uid_expunge(expunge_set, timeout()).await {
         Ok(removed) => {
             observer.removals(&removed, expunge_set);
             return Ok(std::collections::HashSet::new());
@@ -1972,7 +2001,7 @@ pub(super) async fn expunge_uids_or_fall_back(
     // answer must be complete membership.
     let deleted = conn
         .connection()
-        .uid_search("DELETED", timeout)
+        .uid_search("DELETED", timeout())
         .await?
         .into_membership()?;
     let marked: std::collections::BTreeSet<u32> = expunge_uids.iter().copied().collect();
@@ -1982,9 +2011,9 @@ pub(super) async fn expunge_uids_or_fall_back(
             crate::error::LocalRefusal::MissingCapability("UIDPLUS".into()),
         ));
     }
-    conn.connection().expunge(timeout).await?;
+    conn.connection().expunge(timeout()).await?;
     account.wakes.observed(folder);
-    super::get::still_present(conn.connection(), expunge_uids, timeout)
+    super::get::still_present(conn.connection(), expunge_uids, timeout())
         .await
         .map_err(|err| crate::Error::OperationUnverified(Box::new(err)))
 }

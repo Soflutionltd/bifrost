@@ -390,12 +390,15 @@ pub(super) fn draft_send_with_clock(
         // `Bcc:` header (the sender's record of who was blind copied) -
         // only `parsed.body` (the transmitted bytes) strips it.
         let save = save_to_sent.unwrap_or_else(|| submission.save_to_sent_default());
+        // One post-acceptance cleanup window, started at SMTP acceptance:
+        // Sent filing and the draft discard below share it, never reset.
+        let cleanup_deadline = submission.sent_filing_deadline();
         let receipt = append_to_sent_or_fallback(
             &account,
             raw,
             save,
             correlation(parsed.message_id.as_deref()),
-            submission.sent_filing_deadline(),
+            cleanup_deadline,
         )
         .await
         .with_recipients_not_accepted(not_accepted);
@@ -420,7 +423,22 @@ pub(super) fn draft_send_with_clock(
         // SEARCH-to-EXPUNGE window is the one `expunge_uids_or_fall_back`
         // documents for every removal path. Skipping the discard instead would
         // leave a submitted message live in Drafts, inviting a duplicate send.
-        match delete_messages(&account, vec![decoded], AccountOperation::DraftDiscard).await {
+        //
+        // The Sent-filing deadline bounds the discard too, without dropping
+        // a command mid-flight: pool checkout (and a retained selection's
+        // mutation turn) is dropped on expiry, before anything is sent, and
+        // every command (SELECT, STORE, UID EXPUNGE or the guarded SEARCH,
+        // EXPUNGE and probe) runs with its timeout shortened to what is left,
+        // a spent one sending nothing. The fallback's order is untouched: a
+        // SEARCH cut short or never sent sends no EXPUNGE. An expiry is the
+        // same `DraftDiscardFailure` as any failed discard, and one after the
+        // STORE carries the marked-deleted record.
+        let discard = delete_messages(&account, vec![decoded], AccountOperation::DraftDiscard);
+        let discarded = match cleanup_deadline {
+            None => discard.await,
+            Some(deadline) => ImapAccount::within_deadline(deadline, discard).await,
+        };
+        match discarded {
             Ok(_) => Ok(receipt),
             Err(progress) => {
                 let error = folder_progress_error(progress);
