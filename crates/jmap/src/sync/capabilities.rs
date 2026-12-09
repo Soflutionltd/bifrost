@@ -201,6 +201,7 @@ pub(crate) fn build(
             scheduled_draft_send: support.submission && support.max_delayed_send > 0,
             send_as: support.foreign_submission,
             origination_date: true,
+            caller_message_id: true,
             search: true,
             search_messages: true,
             containers_list: true,

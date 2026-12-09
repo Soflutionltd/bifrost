@@ -99,6 +99,11 @@ patch apply, hydration) and emits `Bcc:` so Gmail learns blind recipients.
 Inline attachments are encoded into the MIME tree; pre-uploaded attachment
 handles are unsupported.
 
+- **Message-ID**: none is rendered; Gmail mints its own. A caller-chosen
+  `SendRequest::message_id` is refused `Unsupported(Send)` before any request
+  (`pim_methods.caller_message_id` is false), because whether
+  `messages.send` keeps a client-supplied id is unverified, and a journal
+  holding an id the delivered message lacks would match nothing.
 - **Date**: `send_message` stamps the requested origination instant, or the
   send second, as a UTC `Date`. An explicit `draft_send` instant fetches the
   raw draft and replaces `Date` in the same `drafts.send`, keeping other bytes

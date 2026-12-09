@@ -353,6 +353,13 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
         account.send_message(SendRequest::default())
     );
     refuses_field!(caps, account.send_message(send_as_request()));
+    // `caller_message_id` gates `SendRequest::message_id`. A recipient-less
+    // request would be `Request(Malformed)` if the gate did not refuse first.
+    refuses!(caps, caller_message_id, AccountOperation::Send, {
+        let mut request = SendRequest::default();
+        request.message_id = Some("<chosen@example.test>".to_string());
+        account.send_message(request)
+    });
     refuses!(
         caps,
         attachment_upload,

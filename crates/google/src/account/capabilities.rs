@@ -83,6 +83,10 @@ pub(crate) fn gmail_capabilities() -> AccountCapabilities {
             scheduled_draft_send: false,
             send_as: false,
             origination_date: true,
+            // Gmail's messages.send is not known to keep a client-chosen
+            // Message-ID; send_message refuses one rather than journal an id
+            // the delivered message may not carry.
+            caller_message_id: false,
             search: true,
             search_messages: true,
             containers_list: true,

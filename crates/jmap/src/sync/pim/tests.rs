@@ -7147,6 +7147,61 @@ async fn send_writes_the_origination_date_as_sent_at_and_leaves_it_to_the_server
 }
 
 #[tokio::test]
+async fn send_writes_a_caller_message_id_bare_and_refuses_a_bad_one_before_the_wire() {
+    for (given, expected) in [
+        (
+            Some("<journal.7@client.test>"),
+            Some("journal.7@client.test"),
+        ),
+        (None, None),
+    ] {
+        let transport = SendTransport::new(false, false, false, false);
+        let mut request = basic_send_request();
+        request.message_id = given.map(str::to_owned);
+        send_message(
+            (crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                send_state_map(),
+            ))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+            3600,
+            None,
+            request,
+        )
+        .await
+        .expect("send");
+        let emails = transport.calls("Email/set");
+        let email_create = emails[0]["create"]
+            .as_object()
+            .and_then(|creates| creates.values().next())
+            .expect("Email/create entry");
+        match expected {
+            Some(id) => assert_eq!(email_create["messageId"], serde_json::json!([id])),
+            None => assert!(email_create.get("messageId").is_none()),
+        }
+    }
+    let transport = SendTransport::new(false, false, false, false);
+    let mut request = basic_send_request();
+    request.message_id = Some("no-at-sign".to_owned());
+    let error = send_message(
+        (crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map()))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        3600,
+        None,
+        request,
+    )
+    .await
+    .expect_err("an id without @ is refused");
+    assert!(matches!(
+        error.kind(),
+        bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+    ));
+    assert!(transport.method_sequence().is_empty());
+}
+
+#[tokio::test]
 async fn send_refuses_an_out_of_range_origination_date_before_any_wire_contact() {
     let transport = SendTransport::new(false, false, false, false);
     let mut request = basic_send_request();

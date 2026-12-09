@@ -195,6 +195,7 @@ pub fn merge_capabilities(
         scheduled_draft_send: primary.pim_methods.scheduled_draft_send,
         send_as: primary.pim_methods.send_as,
         origination_date: primary.pim_methods.origination_date,
+        caller_message_id: primary.pim_methods.caller_message_id,
         search: primary.pim_methods.search,
         search_messages: primary.pim_methods.search_messages,
         containers_list: primary.pim_methods.containers_list,

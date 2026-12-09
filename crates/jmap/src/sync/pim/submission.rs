@@ -1009,6 +1009,12 @@ pub(crate) fn send_message(
         // Refuse an out-of-range origination date before any wire contact;
         // the body build resolves the same instant into `sentAt`.
         request.resolve_origination_date(bifrost_types::Protocol::Jmap)?;
+        // Likewise a malformed caller Message-ID; the body build writes it.
+        bifrost_types::message_id::validate_message_id(
+            request.message_id.as_deref(),
+            bifrost_types::Protocol::Jmap,
+            bifrost_types::AccountOperation::Send,
+        )?;
         let scheduled = request.scheduled;
         if let Some(at) = scheduled {
             // A scheduled request on a relay with no delay window

@@ -417,6 +417,15 @@ pub struct PimMethodSupport {
     /// send path treats the field, so it holds whether or not a submission
     /// route is configured.
     pub origination_date: bool => [],
+    /// `send_message` writes `SendRequest::message_id` verbatim as the
+    /// message's `Message-ID` (IMAP through the shared renderer, JMAP as
+    /// `Email.messageId`). `false` -> a `Some(..)` id is refused as
+    /// `Unsupported(Send)` before any I/O, since the provider would send
+    /// under an id of its own. Gmail and Graph report `false`: neither is
+    /// known to keep a client-chosen id. Describes how the send path
+    /// treats the field, so it holds whether or not a submission route is
+    /// configured.
+    pub caller_message_id: bool => [],
     // Search primitives.
     pub search: bool => [Search],
     pub search_messages: bool => [SearchMessages],

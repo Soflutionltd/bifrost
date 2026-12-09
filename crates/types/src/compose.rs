@@ -423,6 +423,33 @@ pub struct SendRequest {
     /// cause naming `origination_date` before any provider I/O; see
     /// [`SendRequest::resolve_origination_date`].
     pub origination_date: Option<std::time::SystemTime>,
+    /// A caller-chosen `Message-ID` for the message, with or without its
+    /// angle brackets. `None` lets the send path mint one.
+    ///
+    /// This gives a consumer that journals each send a stable identity for
+    /// the message before it leaves. After an ambiguous ending
+    /// (`RecoveryClass::Reconcile`), a later run can look for exactly that
+    /// message instead of asking the user. A match (in Sent, or wherever the
+    /// provider files it) is positive evidence that the message went out. No
+    /// match is never proof that it did not: after an unclear submission no
+    /// Sent copy is filed, and a relay may still replace the id.
+    ///
+    /// Written verbatim where `capabilities().pim_methods.caller_message_id`
+    /// is `true`: IMAP through the shared renderer (the receipt's
+    /// `imapmsgid1:` correlation then carries it), JMAP as
+    /// `Email.messageId`. Where it is `false`, a `Some(..)` request is
+    /// refused as `Unsupported(Send)` before any provider I/O. Silently
+    /// sending under a different id would leave the journal pointing at a
+    /// message that does not exist.
+    ///
+    /// Validated by [`crate::message_id::validate_message_id`] before any
+    /// provider I/O. It accepts one `left@right` id holding no whitespace,
+    /// control character, or `<>()"\` inside its brackets. A bad id is
+    /// refused as `Request(Malformed)`, with an `InvalidArgument` cause
+    /// naming `message_id`. The caller owns the id's uniqueness. Reusing
+    /// one across distinct messages merges them in every reader's
+    /// threading.
+    pub message_id: Option<String>,
 }
 
 impl SendRequest {
@@ -446,6 +473,31 @@ impl SendRequest {
             || Ok(floor_to_second(jiff::Timestamp::now())),
             |at| validate_origination_date(at, protocol, crate::AccountOperation::Send),
         )
+    }
+
+    /// Refuse a caller-chosen [`SendRequest::message_id`] on a provider whose
+    /// `pim_methods.caller_message_id` is `false`, before any provider I/O.
+    /// A `None` id passes.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported(Send)` when `message_id` is `Some`: the provider would
+    /// send under an id of its own, and a journal holding the requested one
+    /// would match nothing.
+    pub fn refuse_caller_message_id(
+        &self,
+        protocol: crate::Protocol,
+    ) -> Result<(), crate::AccountError> {
+        let refuse = || {
+            crate::AccountError::unsupported(crate::AccountOperation::Send, protocol)
+                .into_builder()
+                .text(crate::DiagnosticText::user_safe(
+                    "this provider cannot send under a caller-chosen Message-ID",
+                ))
+                .try_build()
+                .expect("valid Message-ID refusal")
+        };
+        self.message_id.as_ref().map_or(Ok(()), |_| Err(refuse()))
     }
 
     /// Reject a send with no To, Cc or Bcc recipients before provider I/O,

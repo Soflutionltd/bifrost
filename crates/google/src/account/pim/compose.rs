@@ -36,6 +36,8 @@ pub(crate) fn send_message(
         if let Some(err) = send_as_guard(&request) {
             return Err(err);
         }
+        // `pim_methods.caller_message_id` is false on Gmail.
+        request.refuse_caller_message_id(bifrost_types::Protocol::Gmail)?;
         let date = request.resolve_origination_date(bifrost_types::Protocol::Gmail)?;
         bifrost_types::message_id::validate_references(
             &request.references,

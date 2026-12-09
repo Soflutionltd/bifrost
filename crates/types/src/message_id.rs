@@ -88,9 +88,82 @@ pub fn validate_references(
         .map_or(Ok(()), |fault| Err(reject(fault)))
 }
 
+/// Why `id` cannot be written as a caller-chosen `Message-ID`
+/// (`SendRequest::message_id`), or `None` when it can. The References entry
+/// rule applies, and the id must also have the RFC 5322 `id-left "@"
+/// id-right` shape, since a JMAP server or a strict reader refuses an id
+/// without one, and a journal holding it would match nothing.
+#[must_use]
+pub fn message_id_fault(id: &str) -> Option<&'static str> {
+    if reference_entry_fault(id).is_some() {
+        return Some("a Message-ID must be one message id");
+    }
+    match reference_id(id).split_once('@') {
+        Some((left, right)) if !left.is_empty() && !right.is_empty() && !right.contains('@') => {
+            None
+        }
+        _ => Some("a Message-ID must have the form left@right"),
+    }
+}
+
+/// Validate a caller-chosen `Message-ID` and return it without its angle
+/// brackets, ready for a header writer to wrap in one pair or for JMAP's
+/// bare `messageId`. `None` passes through: the send path mints one.
+///
+/// # Errors
+///
+/// `Request(InvalidArgument)` with field `message_id`, stamped with the
+/// calling protocol and operation, when [`message_id_fault`] refuses it.
+pub fn validate_message_id(
+    id: Option<&str>,
+    protocol: Protocol,
+    operation: AccountOperation,
+) -> Result<Option<&str>, AccountError> {
+    let reject = |fault: &'static str| {
+        crate::AccountErrorBuilder::new(crate::PrimaryCause::Request(
+            crate::RequestCause::InvalidArgument {
+                field: Some("message_id"),
+                message: Some(crate::DiagnosticText::user_safe(fault)),
+            },
+        ))
+        .operation(operation)
+        .protocol(protocol)
+        .try_build()
+        .expect("valid Message-ID rejection")
+    };
+    let Some(id) = id else { return Ok(None) };
+    message_id_fault(id).map_or(Ok(Some(reference_id(id))), |fault| Err(reject(fault)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caller_message_id_is_one_left_at_right_id() {
+        for ok in ["<a@b>", "a@b", "<a.1@b.example>", "<\u{e9}@b>"] {
+            assert_eq!(message_id_fault(ok), None, "{ok:?}");
+        }
+        for bad in [
+            "", "<>", "a", "<a>", "@b", "a@", "<a@>", "a@b@c", "<a b@c>", "<a@b",
+        ] {
+            assert!(message_id_fault(bad).is_some(), "{bad:?}");
+        }
+        let op = AccountOperation::Send;
+        assert_eq!(
+            validate_message_id(Some("<a@b>"), Protocol::Imap, op).unwrap(),
+            Some("a@b")
+        );
+        assert_eq!(validate_message_id(None, Protocol::Imap, op).unwrap(), None);
+        let err = validate_message_id(Some("a"), Protocol::Imap, op).unwrap_err();
+        assert!(matches!(
+            err.chain().outermost(),
+            crate::Cause::Request(crate::RequestCause::InvalidArgument {
+                field: Some("message_id"),
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn an_entry_is_one_whole_message_id() {

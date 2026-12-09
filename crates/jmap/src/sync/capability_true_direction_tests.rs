@@ -658,6 +658,7 @@ async fn every_true_pim_flag_reaches_its_milestone() {
         scheduled_draft_send,
         send_as,
         origination_date,
+        caller_message_id,
         search,
         search_messages,
         containers_list,
@@ -747,6 +748,7 @@ async fn every_true_pim_flag_reaches_its_milestone() {
         ("scheduled_draft_send", scheduled_draft_send),
         ("send_as", send_as),
         ("origination_date", origination_date),
+        ("caller_message_id", caller_message_id),
         ("search", search),
         ("search_messages", search_messages),
         ("containers_list", containers_list),
@@ -987,6 +989,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
     request.body_text = Some("b".to_string());
     request.origination_date =
         Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
+    request.message_id = Some("<chosen.1@example.test>".to_string());
     // Two identities, the alias listed first: the account's own address
     // (the configured username) selects the user's identity as the default.
     wire.arm(vec![
@@ -1012,6 +1015,16 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
                 .is_some_and(|email| email["sentAt"] == json!("2023-11-14T22:13:20Z"))
         }),
         format!("the Email create must carry sentAt: {seen:?}"),
+    );
+    report.check(
+        "caller_message_id",
+        last(&seen, "Email/set").is_some_and(|call| {
+            call.args["create"]
+                .as_object()
+                .and_then(|create| create.values().next())
+                .is_some_and(|email| email["messageId"] == json!(["chosen.1@example.test"]))
+        }),
+        format!("the Email create must carry the caller's messageId: {seen:?}"),
     );
     let submission = check_send_batch(report, "send_message", &seen);
     report.check(

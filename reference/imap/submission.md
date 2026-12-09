@@ -26,7 +26,13 @@ meter, default From and save-to-Sent policy.
   587, None 587, the RFC 6409 submission defaults from
   `default_submission_port` rather than relay port 25), optional port,
   timeout and pool, default From, `save_to_sent_default`, optional
-  `SubmissionCredentials`. `Clone`, not `Eq` or serde. `TlsMode`,
+  `SubmissionCredentials`, and an optional `native_tls::TlsConnector`
+  (`with_tls_connector`, mirroring `ImapConfig`). A custom connector replaces
+  the default TLS parameters but keeps the mode: Implicit stays a TLS wrapper
+  and StartTls stays required, with the configured host still naming the peer,
+  so a consumer can trust an extra root without weakening verification or
+  falling back to plaintext; with `None` it is unused. `Clone`, not `Eq` or
+  serde. `TlsMode`,
   `ManageSieveTlsMode`, `SubmissionTls` and SMTP `PortTls` name one net type,
   whose `TlsService` port table keeps 993 and 143 for IMAP, 4190 for
   ManageSieve and 465 and 587 for submission.
@@ -71,7 +77,12 @@ have gone, and discarding the draft would destroy the user's only copy.
   `SendRequest::send_as`).
 - **Rendering**: `send_message` uses the shared `bifrost-mime` serializer
   (`send_request_to_rfc5322`), with a controlled-domain `Message-ID` (sender
-  domain, never the host name) and a UTC `Date` first. One instant goes into
+  domain, never the host name) and a UTC `Date` first. A caller-chosen
+  `SendRequest::message_id` (validated by
+  `bifrost_types::message_id::validate_message_id`) replaces the minted id
+  verbatim in both bodies, so the receipt's `imapmsgid1:` correlation names
+  it and a journaling sender can look for exactly that message after a
+  `Reconcile` ending. One instant goes into
   the SMTP body and the Sent copy: `SendRequest::origination_date` (the moment
   the user pressed Send, so an offline outbox's message keeps it, as Outlook
   does) or the submission second.

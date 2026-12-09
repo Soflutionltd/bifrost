@@ -56,6 +56,9 @@ pub struct SmtpSubmissionConfig {
     /// Append sent messages to the Sent folder unless the caller says
     /// otherwise via `SendRequest::save_to_sent`.
     pub save_to_sent_default: bool,
+    /// Caller-built TLS connector for the submission transport, set with
+    /// [`SmtpSubmissionConfig::with_tls_connector`].
+    pub(crate) tls_connector: Option<native_tls::TlsConnector>,
 }
 
 impl SmtpSubmissionConfig {
@@ -74,7 +77,23 @@ impl SmtpSubmissionConfig {
             pool: None,
             default_from,
             save_to_sent_default: true,
+            tls_connector: None,
         }
+    }
+
+    /// Use a caller-built `native_tls::TlsConnector` for the submission
+    /// TLS handshake, mirroring `ImapConfig::with_tls_connector`. This is
+    /// how a consumer trusts an extra root certificate (a development
+    /// relay's self-signed certificate, a corporate CA) without disabling
+    /// verification: the connector's own policy is the whole policy, and
+    /// the configured host still names the peer for SNI and hostname
+    /// checks. It applies to `SubmissionTls::Implicit` and
+    /// `SubmissionTls::StartTls` (STARTTLS stays required); with
+    /// `SubmissionTls::None` there is no handshake and it is unused.
+    #[must_use]
+    pub fn with_tls_connector(mut self, connector: native_tls::TlsConnector) -> Self {
+        self.tls_connector = Some(connector);
+        self
     }
 
     /// Override the port (defaults follow the TLS mode: 465 / 587 / 587).
@@ -194,6 +213,9 @@ impl SubmissionTransport {
         if let Some(pool) = &cfg.pool {
             builder = builder.pool_config(pool.clone());
         }
+        if let Some(tls) = custom_tls(cfg) {
+            builder = builder.tls(tls);
+        }
 
         #[cfg(test)]
         if let Some(connector) = connector {
@@ -220,6 +242,20 @@ impl SubmissionTransport {
             .submit(envelope, raw, hold)
             .await
             .map(|receipt| receipt.recipients_not_accepted)
+    }
+}
+
+/// The SMTP TLS policy for a caller-supplied connector, keeping the mode the
+/// config names: implicit TLS stays a wrapper and STARTTLS stays required, so
+/// a custom connector can widen trust but never downgrade to plaintext.
+fn custom_tls(cfg: &SmtpSubmissionConfig) -> Option<bifrost_smtp::transport::smtp::Tls> {
+    use bifrost_smtp::transport::smtp::{Tls, TlsParameters};
+    let connector = cfg.tls_connector.clone()?;
+    let parameters = || TlsParameters::from_inner(cfg.host.clone(), connector);
+    match cfg.tls {
+        SubmissionTls::Implicit => Some(Tls::Wrapper(parameters())),
+        SubmissionTls::StartTls => Some(Tls::Required(parameters())),
+        _ => None,
     }
 }
 
@@ -845,6 +881,37 @@ mod tests {
             }
             _ => panic!("expected OAuth2 credentials"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_custom_tls_connector_keeps_the_configured_tls_mode() {
+        use bifrost_smtp::transport::smtp::Tls;
+        let connector = native_tls::TlsConnector::builder().build().unwrap();
+        let cfg = |tls| {
+            SmtpSubmissionConfig::new(
+                "smtp.example.com",
+                tls,
+                bifrost_types::Address::bare("user@example.com"),
+            )
+        };
+        assert!(custom_tls(&cfg(SubmissionTls::Implicit)).is_none());
+        let with = |tls| cfg(tls).with_tls_connector(connector.clone());
+        match custom_tls(&with(SubmissionTls::Implicit)) {
+            Some(Tls::Wrapper(parameters)) => assert_eq!(parameters.domain(), "smtp.example.com"),
+            other => panic!("implicit TLS must stay a wrapper: {other:?}"),
+        }
+        match custom_tls(&with(SubmissionTls::StartTls)) {
+            Some(Tls::Required(parameters)) => assert_eq!(parameters.domain(), "smtp.example.com"),
+            other => panic!("STARTTLS must stay required: {other:?}"),
+        }
+        assert!(custom_tls(&with(SubmissionTls::None)).is_none());
+        SubmissionTransport::build(
+            &with(SubmissionTls::StartTls),
+            &Credentials::password("user", "pass"),
+            None,
+            bifrost_net_core::BandwidthBudget::default(),
+        )
+        .unwrap();
     }
 
     #[test]

@@ -371,7 +371,8 @@ submissions once accepted, hides an earlier send from the eligibility check.
 `send_message` sets `sentAt` from `SendRequest::origination_date` (refused
 before any request when out of range, see
 `SendRequest::resolve_origination_date`) and leaves it to the server when
-`None`. RFC 8621 makes a stored Email's Date immutable, so `draft_send` with
+`None`. A caller-chosen `SendRequest::message_id` is validated at the same
+point and written bare as `Email.messageId`. RFC 8621 makes a stored Email's Date immutable, so `draft_send` with
 an origination instant sends a staging Email in the draft's place
 (`sync/pim/staged_send.rs` has the full rules):
 

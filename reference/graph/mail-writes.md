@@ -432,7 +432,11 @@ An immediate `send_message`, `send_raw_message` or `draft_send` returns
 `SubmissionRef::Correlation` of the pre-send draft id: sending moves the
 draft to Sent Items, and without immutable ids that id need not address the
 Sent copy. `save_to_sent` is ignored, since Graph files the Sent copy.
-`origination_date` is unsupported; Exchange owns the date.
+`origination_date` is unsupported; Exchange owns the date. A caller-chosen
+`SendRequest::message_id` is refused `Unsupported(Send)` before any request
+(`pim_methods.caller_message_id` is false): Exchange stamps its own
+`internetMessageId`, and a journal holding the requested one would match
+nothing.
 
 `draft_send` routes by the handle's owner; an unconfigured owner is refused
 before any request. With `scheduled = Some(at)` it stamps (failures are

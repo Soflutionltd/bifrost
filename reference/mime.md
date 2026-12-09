@@ -213,7 +213,11 @@ header (on a send, `SendRequest::origination_date` resolved through
 `SendRequest::resolve_origination_date`: floored to the UTC second, years
 `1900..=9999`, else the current second), RFC 2047 display names and Subject, text/html/`multipart/alternative`
 bodies with a `multipart/mixed` wrapper for inline attachments, and a
-sender-domain `Message-ID` (never a machine hostname). `References` is the
+sender-domain `Message-ID` (never a machine hostname), unless the send
+carries a caller-chosen `SendRequest::message_id`, which
+`send_request_to_rfc5322` validates (`message_id::validate_message_id`: one
+`left@right` id under the References entry rule) and writes verbatim in one
+bracket pair instead. `References` is the
 entries joined by one space, each written as exactly one `<id>`: a bare
 entry (`a@b`) is bracketed, a bracketed one is written as given
 (`reference_id` strips one matched pair), because `HeaderMap::message_ids`

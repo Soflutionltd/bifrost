@@ -100,6 +100,8 @@ pub(crate) fn build_capabilities(
             // origination date is ignored rather than refused - the user's
             // message still goes out.
             origination_date: false,
+            // Exchange stamps its own internetMessageId on a structured send.
+            caller_message_id: false,
             search: true,
             search_messages: true,
             containers_list: true,

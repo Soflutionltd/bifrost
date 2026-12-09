@@ -1128,6 +1128,8 @@ impl Account for GraphAccount {
         let account = self.clone();
         // Graph files the Sent copy server-side; this call does not verify it.
         Box::pin(async move {
+            // `pim_methods.caller_message_id` is false: refused before I/O.
+            request.refuse_caller_message_id(bifrost_types::Protocol::Graph)?;
             pim::send_message(account, request)
                 .await
                 .map(SendReceipt::provider_managed)

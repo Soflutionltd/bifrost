@@ -36,6 +36,14 @@ pub(super) async fn build_email_create_from_send(
         .is_some()
         .then(|| request.resolve_origination_date(bifrost_types::Protocol::Jmap))
         .transpose()?;
+    // A caller-chosen id becomes `Email.messageId` (bare, as JMAP carries
+    // ids), validated before any upload. `None` leaves it to the server.
+    let message_id = bifrost_types::message_id::validate_message_id(
+        request.message_id.as_deref(),
+        bifrost_types::Protocol::Jmap,
+        AccountOperation::Send,
+    )?
+    .map(str::to_owned);
     let mut patch = bifrost_types::DraftPatch::default();
     patch.identity = request.identity;
     patch.from = Some(request.from);
@@ -54,6 +62,9 @@ pub(super) async fn build_email_create_from_send(
         build_email_create_from_draft(mail, patch, mailbox, AccountOperation::Send).await?;
     if let Some(sent_at) = sent_at {
         create.sent_at(sent_at);
+    }
+    if let Some(message_id) = message_id {
+        create.message_id([message_id]);
     }
     if let Some(addr) = read_receipt_to {
         create.header(

@@ -105,6 +105,10 @@ pub struct RenderedMessage {
 /// - `Request(InvalidArgument)` naming `origination_date` when the
 ///   requested `Date` instant is out of range (see
 ///   [`SendRequest::resolve_origination_date`]).
+/// - `Request(InvalidArgument)` naming `message_id` when
+///   `request.message_id` is not one `left@right` id (see
+///   [`bifrost_types::message_id::validate_message_id`]). A valid one is
+///   emitted verbatim in place of a minted id.
 pub fn send_request_to_rfc5322(
     request: &SendRequest,
     default_from: &Address,
@@ -119,7 +123,17 @@ pub fn send_request_to_rfc5322(
     let date = request.resolve_origination_date(bifrost_types::Protocol::Unknown)?;
 
     let from = request.from.clone().unwrap_or_else(|| default_from.clone());
-    let message_id = generate_message_id(&[&from, default_from]);
+    // A caller-chosen id is written verbatim (one bracket pair), so a
+    // journaling sender can later find exactly this message; otherwise mint.
+    let message_id = bifrost_types::message_id::validate_message_id(
+        request.message_id.as_deref(),
+        bifrost_types::Protocol::Unknown,
+        AccountOperation::Send,
+    )?
+    .map_or_else(
+        || generate_message_id(&[&from, default_from]),
+        str::to_owned,
+    );
 
     let mut composed = ComposedMessage {
         date: Some(date),
@@ -795,6 +809,36 @@ mod tests {
         assert!(raw.contains(&format!("Message-ID: <{}>", rendered.message_id)));
         // No Bcc header on the send path.
         assert!(!raw.contains("Bcc:"));
+    }
+
+    #[test]
+    fn a_caller_message_id_is_written_verbatim_into_both_bodies() {
+        let default_from = addr(None, "me@sender.test");
+        for given in ["journal.42@client.test", "<journal.42@client.test>"] {
+            let request = send_request(|r| {
+                r.to = vec![addr(None, "a@example.com")];
+                r.bcc = vec![addr(None, "b@example.com")];
+                r.message_id = Some(given.to_owned());
+            });
+            let rendered = send_request_to_rfc5322(&request, &default_from).expect("renders");
+            assert_eq!(rendered.message_id, "journal.42@client.test");
+            for body in [&rendered.raw, rendered.sent_copy.as_ref().unwrap()] {
+                let headers = crate::split_header_block(body).header;
+                assert_eq!(
+                    crate::HeaderMap::parse(headers).message_ids("message-id"),
+                    ["journal.42@client.test"]
+                );
+            }
+        }
+        let request = send_request(|r| {
+            r.to = vec![addr(None, "a@example.com")];
+            r.message_id = Some("no-at-sign".to_owned());
+        });
+        let err = send_request_to_rfc5322(&request, &default_from).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        );
     }
 
     #[test]
