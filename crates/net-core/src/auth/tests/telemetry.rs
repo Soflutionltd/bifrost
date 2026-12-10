@@ -42,6 +42,12 @@ fn start_capture() {
         )
         .expect("test subscriber");
     });
+    // A parallel test thread can register a callsite this test later hits
+    // (the token_refresh span, the auth events) while the global default is
+    // being installed, and cache `Interest::never` from the empty dispatcher
+    // list. Re-evaluate every registered callsite now that the subscriber is
+    // in place, so a stale cache cannot silently drop lines from the capture.
+    tracing::callsite::rebuild_interest_cache();
     CAPTURE.set(Some(Vec::new()));
 }
 
